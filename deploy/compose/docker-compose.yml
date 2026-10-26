@@ -1,0 +1,193 @@
+services:
+  # ============================================
+  # PostgreSQL 18 - Database Server
+  # ============================================
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-18-alpine}
+    container_name: bkdash-postgres
+    hostname: bkdash-postgres
+    restart: unless-stopped
+    
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ROOT_PASSWORD}
+      PGDATA: /var/lib/postgresql/data
+      
+      # Service database credentials (passed to init script)
+      AUTH_DB_NAME: ${AUTH_DB_NAME}
+      AUTH_DB_USER: ${AUTH_DB_USER}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      
+      INVENTORY_DB_NAME: ${INVENTORY_DB_NAME}
+      INVENTORY_DB_USER: ${INVENTORY_DB_USER}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
+      
+      PROCUREMENT_DB_NAME: ${PROCUREMENT_DB_NAME}
+      PROCUREMENT_DB_USER: ${PROCUREMENT_DB_USER}
+      PROCUREMENT_DB_PASSWORD: ${PROCUREMENT_DB_PASSWORD}
+      
+      PRODUCTION_DB_NAME: ${PRODUCTION_DB_NAME}
+      PRODUCTION_DB_USER: ${PRODUCTION_DB_USER}
+      PRODUCTION_DB_PASSWORD: ${PRODUCTION_DB_PASSWORD}
+      
+      SALES_DB_NAME: ${SALES_DB_NAME}
+      SALES_DB_USER: ${SALES_DB_USER}
+      SALES_DB_PASSWORD: ${SALES_DB_PASSWORD}
+      
+      HR_DB_NAME: ${HR_DB_NAME}
+      HR_DB_USER: ${HR_DB_USER}
+      HR_DB_PASSWORD: ${HR_DB_PASSWORD}
+      
+      FINANCE_DB_NAME: ${FINANCE_DB_NAME}
+      FINANCE_DB_USER: ${FINANCE_DB_USER}
+      FINANCE_DB_PASSWORD: ${FINANCE_DB_PASSWORD}
+      
+      NOTIFICATION_DB_NAME: ${NOTIFICATION_DB_NAME}
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+    
+    ports:
+      # Host port (default 5434) avoids conflicts with other Docker projects
+      # that already occupy host ports 5432 and 5433. Override with POSTGRES_PORT.
+      # The container always listens on its standard port 5432.
+      - "${POSTGRES_PORT:-5434}:5432"
+    
+    volumes:
+      # Data volume mounted at /var/lib/postgresql (not /var/lib/postgresql/data)
+      - postgres-data:/var/lib/postgresql
+      # Init script to create all 8 databases
+      - ./init-postgres.sh:/docker-entrypoint-initdb.d/init-postgres.sh:ro
+    
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    
+    networks:
+      - bkdash-network
+
+  # ============================================
+  # RabbitMQ 4.3 - Message Broker
+  # ============================================
+  rabbitmq:
+    image: rabbitmq:${RABBITMQ_VERSION:-4.3-management-alpine}
+    container_name: bkdash-rabbitmq
+    hostname: bkdash-rabbitmq
+    restart: unless-stopped
+    
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE}
+    
+    ports:
+      - "5672:5672"   # AMQP protocol
+      - "15672:15672" # Management UI
+    
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping && rabbitmq-diagnostics -q check_running"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    
+    networks:
+      - bkdash-network
+
+  # ============================================
+  # Redis - Cache & Session Store
+  # ============================================
+  redis:
+    image: redis:${REDIS_VERSION:-8-alpine}
+    container_name: bkdash-redis
+    hostname: bkdash-redis
+    restart: unless-stopped
+    
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+      --appendfsync everysec
+    
+    ports:
+      - "6380:6379"
+    
+    volumes:
+      - redis-data:/data
+    
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    
+    networks:
+      - bkdash-network
+
+  # ============================================
+  # Mailpit - Email Testing Tool
+  # ============================================
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:-latest}
+    container_name: bkdash-mailpit
+    hostname: bkdash-mailpit
+    restart: unless-stopped
+    
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_DATABASE: /data/mailpit.db
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    
+    ports:
+      - "1025:1025" # SMTP server
+      - "8025:8025" # Web UI
+    
+    volumes:
+      - mailpit-data:/data
+    
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    
+    networks:
+      - bkdash-network
+
+# ============================================
+# Named Volumes
+# ============================================
+volumes:
+  postgres-data:
+    name: bkdash-postgres-data
+    driver: local
+  
+  rabbitmq-data:
+    name: bkdash-rabbitmq-data
+    driver: local
+  
+  redis-data:
+    name: bkdash-redis-data
+    driver: local
+  
+  mailpit-data:
+    name: bkdash-mailpit-data
+    driver: local
+
+# ============================================
+# Networks
+# ============================================
+networks:
+  bkdash-network:
+    name: bkdash-network
+    driver: bridge

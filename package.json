@@ -20,7 +20,13 @@
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
-    "test:e2e": "vitest run --config ./vitest.config.e2e.ts"
+    "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
+    "infra:up": "cd deploy/compose && docker compose up -d",
+    "infra:down": "cd deploy/compose && docker compose down",
+    "infra:reset": "cd deploy/compose && docker compose down -v && docker compose up -d",
+    "infra:ps": "cd deploy/compose && docker compose ps",
+    "infra:logs": "cd deploy/compose && docker compose logs -f"
+
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",
