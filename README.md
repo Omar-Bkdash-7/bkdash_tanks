@@ -1,124 +1,495 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Bkdash ERP
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A comprehensive ERP system for a plastic water-tank factory using rotational molding. Built with NestJS 12, PostgreSQL 18, RabbitMQ 4.3, and modern TypeScript practices.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Overview
 
-## Description
+Bkdash manages the complete factory lifecycle: procurement of raw materials and fuel, production of water tanks (with recipes and fuel tracking), wholesale and retail sales with credit management, human resources with daily/monthly payroll, and financial accounting with dual-currency support.
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+### Business Model
 
-## Project setup
+- **Product**: Plastic water tanks (capacity × shape × color × layers)
+- **Process**: Rotational molding with raw materials and fuel consumption
+- **Channels**: Wholesale (credit with partial payments, price lists) and retail (walk-in cash sales)
+- **Scope**: One location, one tenant, eight services
 
-```bash
-$ npm install
-```
+### Key Features
 
-## Compile and run the project
+- **Dual Currency**: BASE and SECONDARY with exchange rate tracking on every document
+- **Append-Only Ledgers**: Stock and money movements are immutable; corrections use reversing entries
+- **Document State Machines**: Confirmed documents are never edited, only cancelled
+- **Event-Driven**: Transactional outbox pattern with idempotent consumers
+- **Idempotent HTTP**: Financial operations use `Idempotency-Key` headers
+- **Passwordless Auth**: Email OTP (E.164 phone mandatory but not verified in v1)
 
-```bash
-# development
-$ npm run start
+## Architecture
 
-# watch mode
-$ npm run start:dev
+### Services
 
-# production mode
-$ npm run start:prod
-```
+| Service | Responsibility | Database |
+|---------|---------------|----------|
+| **gateway** | REST API entry, JWT verification, permissions, rate limiting | none |
+| **auth** | Users, OTP, sessions, roles, permissions | bkdash_auth |
+| **inventory** | Items, stock ledger, stocktakes | bkdash_inventory |
+| **procurement** | Suppliers, purchase invoices, supplier payments & ledger | bkdash_procurement |
+| **production** | Recipes (BOM), production runs, equipment, fuel usage | bkdash_production |
+| **sales** | Customers, price lists, orders, invoices, payments, returns, customer ledger | bkdash_sales |
+| **hr** | Workers, attendance, advances, deductions, payroll | bkdash_hr |
+| **finance** | Accounts, expenses, money ledger, transfers, FX rates, metrics | bkdash_finance |
+| **notification** | Email delivery (OTP, alerts), delivery log | bkdash_notification |
 
-## Run tests
+### Technology Stack
 
-```bash
-# unit tests
-$ npm run test
+- **Runtime**: Node.js 24 LTS (ESM)
+- **Framework**: NestJS 12 monorepo with Rspack builder
+- **Language**: TypeScript 6 (strict mode)
+- **Database**: PostgreSQL 18 with Prisma 7
+- **Messaging**: RabbitMQ 4.3 series (topic exchange + outbox pattern)
+- **Cache & Sessions**: Redis (ioredis)
+- **Testing**: Vitest (unit), Testcontainers (integration), Supertest (HTTP)
+- **Linting**: oxlint
+- **Local Infra**: Docker Compose
+- **Orchestration**: Kubernetes (kind for local, production-ready for later)
+- **CI/CD**: GitHub Actions → GHCR
 
-# e2e tests
-$ npm run test:e2e
+## Prerequisites
 
-# test coverage
-$ npm run test:cov
-```
+### Required Tools
 
-## Deployment
+- **WSL2** with Ubuntu LTS (Windows users) or native Linux/macOS
+- **Docker**: Docker Desktop with WSL integration OR Docker Engine
+- **Node.js**: 24 LTS (via fnm or nvm)
+- **npm**: Bundled with Node (not pnpm or yarn)
+- **Git**: For version control
+- **GitHub CLI** (`gh`): For pull requests
+- **kubectl, kind, helm**: For Kubernetes (local and production)
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+### System Requirements
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+- Minimum 8 GB RAM allocated to WSL2 (configure in `.wslconfig`)
+- Repository cloned to `~/projects/bkdash` (NOT in `/mnt/c` on Windows)
+- Private GitHub repository with Actions enabled
 
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Observability
-
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
-
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-To add it to this project:
+### Verification
 
 ```bash
-$ npm install @nestjs/observe
+# Check versions
+node -v        # Should show v24.x.x
+npm -v         # Should show 10.x or later
+docker --version
+gh --version
+kubectl version --client
+kind version
+helm version
+
+# Test Docker
+docker run --rm hello-world
+
+# Test kind
+kind create cluster --name probe
+kind delete cluster --name probe
 ```
 
-Then follow the [setup guide](https://docs.nestjs.com/observability/overview) - it takes a single import and an app key.
+## Getting Started
 
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
+### 1. Clone and Install
 
-## Resources
+```bash
+git clone git@github.com:your-org/bkdash.git
+cd bkdash
+npm ci
+```
 
-Check out a few resources that may come in handy when working with NestJS:
+### 2. Start Infrastructure
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+```bash
+# Start PostgreSQL, Redis, RabbitMQ, Mailpit
+npm run infra:up
 
-## Support
+# Verify all services are healthy
+docker compose ps
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+# Access UIs
+# - RabbitMQ Management: http://localhost:15672
+# - Mailpit UI: http://localhost:8025
+```
 
-## Stay in touch
+### 3. Setup Databases
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+```bash
+# Run migrations for a service (example: auth)
+npm run db:migrate -- auth
+
+# Deploy migrations without prompts
+npm run db:deploy -- auth
+```
+
+### 4. Development
+
+```bash
+# Type check
+npm run typecheck
+
+# Lint
+npm run lint
+
+# Run unit tests
+npm test
+
+# Run unit tests in watch mode
+npm run test:watch
+
+# Run integration tests
+npm run test:int
+
+# Build all services
+npm run build
+
+# Start a specific service in dev mode
+npm run start:dev -- auth
+```
+
+## Command Reference
+
+### Infrastructure
+
+| Command | Description |
+|---------|-------------|
+| `npm run infra:up` | Start all infrastructure services (Docker Compose) |
+| `npm run infra:down` | Stop infrastructure services |
+| `npm run infra:reset` | Stop services and remove volumes (fresh start) |
+
+### Development
+
+| Command | Description |
+|---------|-------------|
+| `npm ci` | Clean install dependencies (use in CI and after pull) |
+| `npm run lint` | Lint code with oxlint |
+| `npm run typecheck` | Type check without emitting files |
+| `npm run format` | Format code with Prettier |
+| `npm test` | Run unit tests (Vitest) |
+| `npm run test:watch` | Run unit tests in watch mode |
+| `npm run test:int` | Run integration tests (Testcontainers) |
+| `npm run test:cov` | Run tests with coverage report |
+| `npm run build` | Build all services (production bundles) |
+
+### Prisma
+
+| Command | Description |
+|---------|-------------|
+| `npm run prisma:sync-common` | Copy common.prisma to all services |
+| `npm run prisma:generate` | Generate Prisma clients for all services |
+| `npm run prisma:validate` | Validate all Prisma schemas |
+| `npm run db:migrate -- <service>` | Create and apply migration interactively |
+| `npm run db:deploy -- <service>` | Apply pending migrations without prompts |
+
+### Service Generation
+
+| Command | Description |
+|---------|-------------|
+| `npm run gen:service -- <name>` | Generate a new service from template |
+
+### Application
+
+| Command | Description |
+|---------|-------------|
+| `npm run start` | Start the default app |
+| `npm run start:dev` | Start in watch mode |
+| `npm run start:debug` | Start with debugger attached |
+| `npm run start:prod` | Start built production bundle |
+
+## Project Structure
+
+```
+bkdash/
+├── apps/                      # NestJS applications (services)
+│   └── <service>/
+│       ├── src/
+│       │   ├── <feature>/
+│       │   │   ├── <feature>.module.ts
+│       │   │   ├── <feature>.controller.ts
+│       │   │   ├── <feature>.service.ts
+│       │   │   ├── <feature>.repository.ts
+│       │   │   ├── dto/
+│       │   │   └── domain/
+│       │   └── main.ts
+│       └── prisma/
+│           └── schema/
+│               ├── schema.prisma
+│               └── common.prisma (synced)
+├── libs/                      # Shared libraries
+│   ├── common/               # Config, logging, exceptions, health, business-date
+│   ├── contracts/            # Event envelope types and schemas
+│   ├── messaging/            # RabbitMQ topology, publisher, consumer, RPC
+│   ├── outbox/               # Transactional outbox pattern
+│   ├── money/                # Money and Quantity types with decimal precision
+│   ├── idempotency/          # HTTP idempotency interceptor
+│   └── testing/              # Testcontainers helpers
+├── deploy/
+│   ├── compose/              # Docker Compose for local infrastructure
+│   └── k8s/                  # Kubernetes manifests (base + overlays)
+├── docs/
+│   ├── design/               # Service-by-service design docs (source of truth)
+│   ├── tasks/                # Milestone task breakdowns (m0 - m7)
+│   ├── prompts/              # Ready-to-paste prompts for AI assistants
+│   ├── adr/                  # Architecture Decision Records
+│   └── runbooks/             # Operational procedures
+├── tools/                     # Build and development scripts
+├── .kiro/
+│   ├── steering/             # Context for Kiro AI assistant
+│   └── specs/                # Kiro spec sessions
+├── .github/
+│   └── workflows/            # CI/CD workflows
+├── package.json              # Single root package.json (no workspaces)
+├── package-lock.json         # Committed lockfile
+├── tsconfig.json             # TypeScript config
+├── nest-cli.json             # NestJS CLI config
+├── vitest.config.ts          # Test configuration
+├── .oxlintrc.json            # Linter config
+├── .prettierrc               # Formatter config
+├── .editorconfig             # Editor settings
+├── .nvmrc                    # Node version
+└── .gitignore
+```
+
+## Naming Conventions
+
+- **Files**: kebab-case (`user-profile.service.ts`)
+- **Classes**: PascalCase (`UserProfileService`)
+- **Prisma Models**: PascalCase singular with `@@map` to snake_case plural tables
+- **Prisma Fields**: camelCase with `@map` to snake_case columns
+- **Event Types**: `<producer>.<entity>.<action>.v<N>` (e.g., `sales.invoice.confirmed.v1`)
+- **Routing Keys**: Equal to event type
+
+## Development Workflow
+
+### Creating a New Service
+
+```bash
+# Generate service skeleton
+npm run gen:service -- myservice
+
+# Sync common Prisma schema
+npm run prisma:sync-common
+
+# Create initial migration
+npm run db:migrate -- myservice
+
+# Implement features following the design docs
+# (See docs/design/ for service-specific specifications)
+
+# Run checks
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+### Adding a Feature
+
+1. Read the feature design in `docs/design/<service>.md`
+2. Write domain logic with unit tests first
+3. Implement controller, service, and repository
+4. Add Prisma schema changes (new migration, never edit old ones)
+5. Run verification commands
+6. Record architectural decisions in `docs/adr/` if needed
+
+### Making a Pull Request
+
+```bash
+# Create feature branch
+git checkout -b feature/my-feature
+
+# Make changes and commit
+git add .
+git commit -m "feat(service): add feature description"
+
+# Push and create PR
+git push -u origin feature/my-feature
+gh pr create --fill
+```
+
+## Configuration
+
+### Environment Variables
+
+Create a `.env` file in the repository root (never commit this file):
+
+```bash
+# Database (one per service)
+# NOTE: PostgreSQL is published on host port 5434 (not 5432/5433) because
+# those ports are used by other Docker projects running on this machine.
+AUTH_DATABASE_URL="postgresql://bkdash_auth_user:password@localhost:5434/bkdash_auth"
+INVENTORY_DATABASE_URL="postgresql://bkdash_inventory_user:password@localhost:5434/bkdash_inventory"
+# ... (repeat for each service)
+
+# RabbitMQ
+RABBITMQ_URL="amqp://guest:guest@localhost:5672"
+
+# Redis
+REDIS_URL="redis://localhost:6380"
+
+# Mail (Mailpit for local, real SMTP for production)
+SMTP_HOST="localhost"
+SMTP_PORT="1025"
+SMTP_USER=""
+SMTP_PASS=""
+
+# JWT Keys (generate with openssl)
+JWT_PUBLIC_KEY="..."
+JWT_PRIVATE_KEY="..."
+
+# Application
+BASE_CURRENCY="IQD"
+SECONDARY_CURRENCY="USD"
+FACTORY_TIMEZONE="Asia/Baghdad"
+```
+
+See `deploy/compose/.env.example` for a complete template.
+
+## Key Concepts
+
+### Money Handling
+
+- All amounts use `Decimal` (never Float)
+- Precision: amounts (18,2), prices/costs/FX (18,6), quantities (18,3), valuations (18,4)
+- Every document stores `currency`, `fxRate`, and `totalBase`
+- Party balances are tracked per currency
+- Rounding: `ROUND_HALF_UP`
+
+### Event-Driven Messaging
+
+- Events published to `bkdash.events` topic exchange
+- Transactional outbox ensures at-least-once delivery
+- Consumers are idempotent via `processed_messages` table
+- Retry policy: 1 attempt + 3 retries (delays: 5s, 30s, 5min), then DLQ
+- RPC over RabbitMQ (not HTTP between services)
+
+### Document Lifecycle
+
+1. **DRAFT**: Editable, can be deleted
+2. **CONFIRMING**: Saga in progress (sales invoices only)
+3. **CONFIRMED**: Immutable, produces events
+4. **CANCELLED**: Reversed by a cancellation document
+
+Confirmed documents are never edited or deleted. Lines keep snapshots (SKU, name, unit, price).
+
+### Idempotency
+
+- Financial HTTP operations require `Idempotency-Key` header
+- Key scope: `userId + routePath`
+- 24-hour expiration
+- Responses: `201` (created), `409` (conflict), `422` (different body), cached response (replay)
+
+## Testing Strategy
+
+### Unit Tests (Vitest)
+
+- Test domain logic in isolation
+- Mock external dependencies
+- Run with `npm test`
+
+### Integration Tests (Testcontainers)
+
+- Test with real PostgreSQL, Redis, RabbitMQ containers
+- Verify database operations, messaging flows
+- Run with `npm run test:int`
+
+### Property-Based Tests
+
+- Use `fast-check` for decimal operations
+- Build test data from integers or strings (never floats)
+
+## Troubleshooting
+
+### Infrastructure Issues
+
+```bash
+# Check container status
+docker compose ps
+
+# View logs
+docker compose logs postgres
+docker compose logs rabbitmq
+docker compose logs redis
+
+# Reset everything
+npm run infra:reset
+npm run infra:up
+```
+
+### Database Issues
+
+```bash
+# Check connection
+psql $AUTH_DATABASE_URL -c "SELECT version();"
+
+# Reset a service database
+npm run infra:reset
+npm run db:deploy -- auth
+```
+
+### Build Issues
+
+```bash
+# Clean install
+rm -rf node_modules package-lock.json
+npm install
+
+# Regenerate Prisma clients
+npm run prisma:generate
+
+# Clean build
+rm -rf dist
+npm run build
+```
+
+## Documentation
+
+- **Design**: `docs/design/` — Service specifications, tables, events, business rules
+- **Tasks**: `docs/tasks/` — Milestone breakdowns (m0 through m7)
+- **ADRs**: `docs/adr/` — Architectural decisions with context and consequences
+- **Prompts**: `docs/prompts/` — AI assistant prompts for common tasks
+- **Runbooks**: `docs/runbooks/` — Operational procedures (TBD)
+
+## Contributing
+
+1. Read the relevant design document in `docs/design/`
+2. Check existing ADRs in `docs/adr/`
+3. Follow the coding conventions in `.kiro/steering/structure.md`
+4. Write tests first (TDD for domain logic)
+5. Run all checks before committing
+6. Write clear commit messages (conventional commits)
+7. Create a pull request with a meaningful description
+
+## CI/CD
+
+GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every pull request:
+
+1. Install dependencies (`npm ci`)
+2. Generate Prisma clients
+3. Lint (`npm run lint`)
+4. Type check (`npm run typecheck`)
+5. Unit tests (`npm test`)
+6. Integration tests (`npm run test:int`)
+7. Build (`npm run build`)
+8. Validate Prisma schemas
+
+All checks must pass before merge.
 
 ## License
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+UNLICENSED - Private project
+
+## Support
+
+For questions or issues:
+1. Check `docs/design/` for specifications
+2. Review `docs/adr/` for architectural context
+3. Consult `.kiro/steering/` for development guidelines
+4. Ask in the team channel
+
+---
+
+**Last Updated**: 2026-10-15  
+**Version**: 0.0.1 (M0 Foundation Phase)
