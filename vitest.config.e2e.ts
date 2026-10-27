@@ -6,5 +6,12 @@ export default defineConfig({
     globals: true,
     root: './',
     include: ['**/*.e2e-spec.ts'],
+    // The e2e app boots through ConfigModule.forRoot() (fail-fast validated),
+    // so a minimal valid environment is required for tests.
+    env: {
+      BASE_CURRENCY: 'IQD',
+      SECONDARY_CURRENCY: 'USD',
+      FACTORY_TIMEZONE: 'Asia/Baghdad',
+    },
   },
 });
