@@ -1,0 +1,93 @@
+// Canonical shared tables — synced to `apps/<svc>/prisma/schema/common.prisma`
+// by `npm run prisma:sync-common` (docs/design/03-common-tables.md).
+//
+// Six structural tables repeat across services; written once here. Every model
+// and field maps to snake_case. Ids use `@default(uuid(7)) @db.Uuid` where an
+// id column exists. No foreign keys: these are structural, standalone tables.
+
+model OutboxEvent {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  aggregateType String    @map("aggregate_type") @db.VarChar(40)
+  aggregateId   String    @map("aggregate_id") @db.Uuid
+  type          String    @db.VarChar(120)
+  version       Int
+  payload       Json
+  headers       Json
+  occurredAt    DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz(6)
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime? @map("next_attempt_at") @db.Timestamptz(6)
+  lastError     String?   @map("last_error") @db.Text
+
+  @@index([occurredAt], where: { publishedAt: null })
+  @@map("outbox_events")
+}
+
+model ProcessedMessage {
+  consumer    String   @db.VarChar(80)
+  messageId   String   @map("message_id") @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@id([consumer, messageId])
+  @@map("processed_messages")
+}
+
+model DocumentSequence {
+  scope     String @db.VarChar(20)
+  period    Int
+  nextValue BigInt @map("next_value")
+
+  @@id([scope, period])
+  @@map("document_sequences")
+}
+
+model StatusHistory {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  entityType String   @map("entity_type") @db.VarChar(40)
+  entityId   String   @map("entity_id") @db.Uuid
+  fromStatus String?  @map("from_status") @db.VarChar(30)
+  toStatus   String   @map("to_status") @db.VarChar(30)
+  actorId    String?  @map("actor_id") @db.Uuid
+  reason     String?  @db.Text
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([entityType, entityId, createdAt])
+  @@map("status_history")
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+}
+
+model AuditTrail {
+  id         String      @id @default(uuid(7)) @db.Uuid
+  entityType String      @map("entity_type") @db.VarChar(40)
+  entityId   String      @map("entity_id") @db.Uuid
+  action     AuditAction
+  changes    Json
+  actorId    String?     @map("actor_id") @db.Uuid
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("audit_trail")
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+model IdempotencyKey {
+  scope        String            @db.VarChar(150)
+  key          String            @db.VarChar(100)
+  requestHash  String            @map("request_hash") @db.Char(64)
+  status       IdempotencyStatus @default(IN_PROGRESS)
+  responseCode Int?              @map("response_code")
+  responseBody Json?             @map("response_body")
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt    DateTime          @map("expires_at") @db.Timestamptz(6)
+
+  @@id([scope, key])
+  @@map("idempotency_keys")
+}

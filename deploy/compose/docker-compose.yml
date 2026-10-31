@@ -45,6 +45,11 @@ services:
       NOTIFICATION_DB_NAME: ${NOTIFICATION_DB_NAME}
       NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER}
       NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+
+      # Template app database (M0.6 test app, not one of the 8 domain services)
+      APP_DB_NAME: ${APP_DB_NAME}
+      APP_DB_USER: ${APP_DB_USER}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
     
     ports:
       # Host port (default 5434) avoids conflicts with other Docker projects
