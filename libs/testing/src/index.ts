@@ -10,3 +10,9 @@ export {
   type StartedRedis,
   type StartRedisOptions,
 } from './redis.js';
+export {
+  DEFAULT_RABBIT_MQ_IMAGE,
+  startRabbitMq,
+  type StartedRabbitMq,
+  type StartRabbitMqOptions,
+} from './rabbit.js';
