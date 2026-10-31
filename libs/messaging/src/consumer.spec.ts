@@ -1,0 +1,262 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Channel, ConsumeMessage } from 'amqplib';
+import { EventConsumer } from './consumer.js';
+import type { EventEnvelope } from '@bkdash/contracts';
+
+class TestConsumer extends EventConsumer {
+  public handleEnvelopeMock = vi.fn<
+    (envelope: EventEnvelope) => Promise<void>
+  >();
+
+  protected async handleEnvelope(envelope: EventEnvelope): Promise<void> {
+    await this.handleEnvelopeMock(envelope);
+  }
+}
+
+function createMockChannel(): Channel {
+  return {
+    prefetch: vi.fn().mockResolvedValue(undefined),
+    consume: vi
+      .fn()
+      .mockResolvedValue({ consumerTag: 'test-consumer-tag' } as never),
+    cancel: vi.fn().mockResolvedValue(undefined),
+    ack: vi.fn(),
+    sendToQueue: vi.fn(),
+  } as unknown as Channel;
+}
+
+function createMockMessage(
+  content: string,
+  headers: Record<string, unknown> = {},
+): ConsumeMessage {
+  return {
+    content: Buffer.from(content, 'utf8'),
+    properties: { headers },
+    fields: {},
+  } as ConsumeMessage;
+}
+
+const validEnvelope: EventEnvelope = {
+  id: '01932e5d-5b2e-7890-abcd-0123456789ab',
+  type: 'test.event.created.v1',
+  version: 1,
+  occurredAt: '2025-01-15T12:00:00Z',
+  producer: 'test',
+  correlationId: 'corr-123',
+  actor: {},
+  data: { key: 'value' },
+};
+
+describe('EventConsumer', () => {
+  let channel: Channel;
+  let consumer: TestConsumer;
+  let consumeCallback: (message: ConsumeMessage | null) => void;
+
+  beforeEach(() => {
+    channel = createMockChannel();
+    consumer = new TestConsumer(
+      channel,
+      'test.queue',
+      'test.queue.dlq',
+      [5000, 30000, 300000],
+    );
+
+    // Capture the consume callback
+    vi.mocked(channel.consume).mockImplementation(
+      async (_queue, callback, _options) => {
+        consumeCallback = callback as (message: ConsumeMessage | null) => void;
+        return { consumerTag: 'test-consumer-tag' } as never;
+      },
+    );
+  });
+
+  describe('start', () => {
+    it('sets prefetch 10 and starts consuming', async () => {
+      const tag = await consumer.start();
+
+      expect(channel.prefetch).toHaveBeenCalledWith(10);
+      expect(channel.consume).toHaveBeenCalledWith(
+        'test.queue',
+        expect.any(Function),
+        { noAck: false },
+      );
+      expect(tag).toBe('test-consumer-tag');
+    });
+  });
+
+  describe('stop', () => {
+    it('cancels the consumer by tag', async () => {
+      await consumer.stop('test-consumer-tag');
+
+      expect(channel.cancel).toHaveBeenCalledWith('test-consumer-tag');
+    });
+  });
+
+  describe('message processing', () => {
+    beforeEach(async () => {
+      await consumer.start();
+    });
+
+    it('acks a successfully processed message', async () => {
+      consumer.handleEnvelopeMock.mockResolvedValue(undefined);
+      const message = createMockMessage(JSON.stringify(validEnvelope));
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(consumer.handleEnvelopeMock).toHaveBeenCalledWith(validEnvelope);
+      expect(channel.ack).toHaveBeenCalledWith(message);
+      expect(channel.sendToQueue).not.toHaveBeenCalled();
+    });
+
+    it('sends invalid JSON to DLQ and acks (no retry)', async () => {
+      const message = createMockMessage('not-json');
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(consumer.handleEnvelopeMock).not.toHaveBeenCalled();
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.dlq',
+        message.content,
+        {
+          headers: {
+            'x-retry-count': 0,
+            'x-error-reason': expect.stringContaining(''),
+          },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('sends invalid envelope to DLQ and acks (no retry)', async () => {
+      const invalidEnvelope = { ...validEnvelope, type: 'invalid-type' };
+      const message = createMockMessage(JSON.stringify(invalidEnvelope));
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(consumer.handleEnvelopeMock).not.toHaveBeenCalled();
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.dlq',
+        message.content,
+        {
+          headers: {
+            'x-retry-count': 0,
+            'x-error-reason': expect.stringContaining(''),
+          },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('routes to delay queue on first failure (attempt 0)', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(new Error('Handler error'));
+      const message = createMockMessage(JSON.stringify(validEnvelope));
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.delay.5000',
+        message.content,
+        {
+          headers: { 'x-retry-count': 1 },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('routes to delay queue on second failure (attempt 1)', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(new Error('Handler error'));
+      const message = createMockMessage(JSON.stringify(validEnvelope), {
+        'x-retry-count': 1,
+      });
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.delay.30000',
+        message.content,
+        {
+          headers: { 'x-retry-count': 2 },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('routes to delay queue on third failure (attempt 2)', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(new Error('Handler error'));
+      const message = createMockMessage(JSON.stringify(validEnvelope), {
+        'x-retry-count': 2,
+      });
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.delay.300000',
+        message.content,
+        {
+          headers: { 'x-retry-count': 3 },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('routes to DLQ after fourth failure (attempt 3)', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(new Error('Handler error'));
+      const message = createMockMessage(JSON.stringify(validEnvelope), {
+        'x-retry-count': 3,
+        'original-header': 'preserved',
+      });
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.dlq',
+        message.content,
+        {
+          headers: {
+            'x-retry-count': 3,
+            'original-header': 'preserved',
+            'x-error-reason': 'Handler error',
+          },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('preserves original headers when routing to delay queue', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(new Error('Handler error'));
+      const message = createMockMessage(JSON.stringify(validEnvelope), {
+        'x-retry-count': 1,
+        'custom-header': 'value',
+      });
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.delay.30000',
+        message.content,
+        {
+          headers: {
+            'x-retry-count': 2,
+            'custom-header': 'value',
+          },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+  });
+});
