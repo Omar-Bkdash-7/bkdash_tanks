@@ -1,7 +1,8 @@
 #!/bin/bash
 set -e
 
-# This script initializes all 8 databases and users for the Bkdash ERP system.
+# This script initializes the 8 domain-service databases plus the template app
+# database for the Bkdash ERP system.
 # It runs only once on a fresh PostgreSQL volume (checked via /var/lib/postgresql/.bkdash-initialized marker).
 
 # Marker file to ensure idempotent execution
@@ -26,6 +27,7 @@ SERVICES=(
     "hr"
     "finance"
     "notification"
+    "app"
 )
 
 # Function to create database and user
@@ -50,10 +52,13 @@ create_database() {
     # Create user
     psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" <<-EOSQL
         -- Create user if not exists
+        -- CREATEDB lets `prisma migrate dev` create its shadow database for
+        -- this user (local development only; CD applies migrations via
+        -- `migrate deploy`, which needs no shadow database).
         DO \$\$
         BEGIN
             IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '$db_user') THEN
-                CREATE USER $db_user WITH PASSWORD '$db_pass';
+                CREATE USER $db_user WITH PASSWORD '$db_pass' CREATEDB;
                 RAISE NOTICE 'User $db_user created';
             ELSE
                 RAISE NOTICE 'User $db_user already exists';

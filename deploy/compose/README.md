@@ -6,7 +6,7 @@ Docker Compose configuration for local development infrastructure.
 
 | Service | Image | Host Ports | Purpose |
 |---------|-------|-------|---------|
-| **PostgreSQL 18** | `postgres:18-alpine` | 5434 → 5432 | Database server with 8 service databases |
+| **PostgreSQL 18** | `postgres:18-alpine` | 5434 → 5432 | Database server with 8 domain-service databases + template app database |
 | **RabbitMQ 4.3** | `rabbitmq:4.3-management-alpine` | 5672 (AMQP), 15672 (UI) | Message broker with management UI |
 | **Redis 8** | `redis:8-alpine` | 6380 → 6379 | Cache, sessions, rate limiting |
 | **Mailpit** | `axllent/mailpit:latest` | 1025 (SMTP), 8025 (UI) | Email testing tool |
@@ -77,7 +77,7 @@ Auth: none
 
 ## PostgreSQL Databases
 
-The init script (`init-postgres.sh`) automatically creates 8 databases:
+The init script (`init-postgres.sh`) automatically creates 8 domain-service databases plus the template app database:
 
 1. `bkdash_auth` → user: `bkdash_auth_user`
 2. `bkdash_inventory` → user: `bkdash_inventory_user`
@@ -87,6 +87,7 @@ The init script (`init-postgres.sh`) automatically creates 8 databases:
 6. `bkdash_hr` → user: `bkdash_hr_user`
 7. `bkdash_finance` → user: `bkdash_finance_user`
 8. `bkdash_notification` → user: `bkdash_notification_user`
+9. `bkdash_app` (template app, M0.6) → user: `bkdash_app_user`
 
 Each database has its own user with full privileges. Credentials come from `.env`.
 
