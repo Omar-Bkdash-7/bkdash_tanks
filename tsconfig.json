@@ -21,7 +21,9 @@
     "types": ["vitest/globals", "node"],
     "paths": {
       "@bkdash/common": ["./libs/common/src/index.ts"],
-      "@bkdash/testing": ["./libs/testing/src/index.ts"]
+      "@bkdash/testing": ["./libs/testing/src/index.ts"],
+      "@bkdash/contracts": ["./libs/contracts/src/index.ts"],
+      "@bkdash/messaging": ["./libs/messaging/src/index.ts"]
     }
   }
 }
