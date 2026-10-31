@@ -13,3 +13,6 @@ export {
   type TopologyBinding,
   type TopologyQueue,
 } from './topology.js';
+export { EventConsumer } from './consumer.js';
+export { RpcClient, type RpcRequestOptions } from './rpc-client.js';
+export { RpcServer } from './rpc-server.js';
