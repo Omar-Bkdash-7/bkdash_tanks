@@ -46,13 +46,13 @@ describe('RpcServer', () => {
   });
 
   describe('serve', () => {
-    it('asserts queue with durable false and sets prefetch 1', async () => {
+    it('asserts a durable classic queue with prefetch 1', async () => {
       const handler = vi.fn().mockResolvedValue({ data: 'response' });
 
       const tag = await server.serve('test.rpc.queue', handler);
 
       expect(channel.assertQueue).toHaveBeenCalledWith('test.rpc.queue', {
-        durable: false,
+        durable: true,
       });
       expect(channel.prefetch).toHaveBeenCalledWith(1);
       expect(channel.consume).toHaveBeenCalledWith(

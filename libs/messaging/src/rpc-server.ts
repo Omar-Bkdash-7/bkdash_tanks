@@ -4,7 +4,9 @@ import type { Channel, ConsumeMessage } from 'amqplib';
  * RPC server helper (docs/design/16-libs.md): consumes a request queue,
  * calls the handler, and replies with the same correlationId.
  *
- * - Queue is durable: false (RPC queues are ephemeral).
+ * - Queue is a durable classic queue (16-libs.md). RabbitMQ ≥ 4.2 deprecates
+ *   transient non-exclusive queues and 4.3 closes connections that declare
+ *   one (541 INTERNAL_ERROR), so an ephemeral request queue is not an option.
  * - Prefetch 1 for fair distribution across multiple servers.
  * - Manual ack after replying (even on error).
  * - Error responses send `{ error: message }` and ack the request.
@@ -26,7 +28,7 @@ export class RpcServer {
     queue: string,
     handler: (req: Req) => Promise<Res>,
   ): Promise<string> {
-    await this.channel.assertQueue(queue, { durable: false });
+    await this.channel.assertQueue(queue, { durable: true });
     await this.channel.prefetch(1);
 
     const { consumerTag } = await this.channel.consume(
