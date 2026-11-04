@@ -62,6 +62,15 @@
       "compilerOptions": {
         "tsConfigPath": "libs/outbox/tsconfig.lib.json"
       }
+    },
+    "money": {
+      "type": "library",
+      "root": "libs/money",
+      "entryFile": "index",
+      "sourceRoot": "libs/money/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/money/tsconfig.lib.json"
+      }
     }
   }
 }
