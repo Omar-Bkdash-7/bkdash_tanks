@@ -108,12 +108,15 @@ describe('RpcClient', () => {
         { data: 'request' },
         { correlationId: 'corr-timeout', timeoutMs: 500 },
       );
+      // Attach the rejection expectation synchronously: the timer fires during
+      // advanceTimersByTimeAsync below, before any later await would.
+      const assertion = expect(requestPromise).rejects.toThrow(
+        'RPC request timeout after 500ms (correlationId: corr-timeout)',
+      );
 
       await vi.advanceTimersByTimeAsync(500);
 
-      await expect(requestPromise).rejects.toThrow(
-        'RPC request timeout after 500ms (correlationId: corr-timeout)',
-      );
+      await assertion;
 
       // Verify pending map is cleaned up (late reply should be ignored)
       const lateReply = createMockReply('corr-timeout', {
