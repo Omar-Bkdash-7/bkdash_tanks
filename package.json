@@ -7,7 +7,7 @@
   "license": "UNLICENSED",
   "type": "module",
   "scripts": {
-    "build": "nest build bkdash && nest build common && nest build testing && nest build contracts && nest build messaging && nest build outbox && nest build money",
+    "build": "nest build bkdash && nest build common && nest build testing && nest build contracts && nest build messaging && nest build outbox && nest build money && nest build idempotency",
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
