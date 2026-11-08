@@ -1,0 +1,72 @@
+# Pull-request CI for the bkdash monorepo (docs/tasks/m0.md M0.10.2,
+# docs/design/16-libs.md scripts row).
+#
+# One job, the repository's own script gate in order:
+#   npm ci → prisma:generate → lint → typecheck → test (unit) →
+#   test:int (Testcontainers) → build → prisma:validate
+#
+# - Node 24 comes from .nvmrc via setup-node (the version the whole kit
+#   targets, same as local dev and the runtime image).
+# - `cache: npm` keeps node_modules provisioning cheap between runs.
+# - The integration suite runs Testcontainers against pinned public images —
+#   Docker is preinstalled on GitHub-hosted ubuntu runners, so no service
+#   containers or service credentials are needed here.
+# - There is deliberately no e2e step: CI runs the scripts of 16-libs.md; the
+#   boot smoke (`test:e2e`) stays a local gate until the design adds it to CI.
+#
+# The split between `test` (unit: **/*.spec.ts) and `test:int` (integration:
+# **/*.int-spec.ts, vitest.config.int.ts) is the one the task prescribes and
+# is already encoded in the vitest configs (M0.4 onwards).
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per PR ref; a new push supersedes it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (lint, typecheck, unit, integration, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      # The generated Prisma clients are gitignored (ADR-002): provisioning
+      # in CI regenerates them; the typecheck and the integration suite both
+      # import the generated output, so it must exist before every later step.
+      - name: Generate Prisma clients
+        run: npm run prisma:generate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Integration tests (Testcontainers over real Postgres/Redis/RabbitMQ)
+        run: npm run test:int
+
+      - name: Build
+        run: npm run build
+
+      - name: Validate Prisma schemas
+        run: npm run prisma:validate
