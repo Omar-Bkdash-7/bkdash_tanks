@@ -1,0 +1,35 @@
+# Local-only or non-source content — keeps the build context small and the
+# compiled tree out of the image build (the Dockerfile runs the build itself).
+.git
+.github
+.kiro
+.agents
+.vscode
+.idea
+
+node_modules
+dist
+build
+coverage
+
+# Local configuration and documentation
+.env
+.env.*
+docs
+deploy
+tools
+
+# Logs / caches / diagnostics
+*.log
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# Generated per-service Prisma clients — the Docker build regenerates the
+# wanted service's client itself (npm run prisma:generate-equivalent), they
+# are never copied from the host.
+apps/*/src/generated
+
+# Editor / OS noise
+.DS_Store
+*.md
+!.github/**/*.md

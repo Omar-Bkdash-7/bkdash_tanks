@@ -28,6 +28,7 @@
     "infra:logs": "cd deploy/compose && docker compose logs -f",
     "test:int": "vitest run --config ./vitest.config.int.ts",
     "prisma:sync-common": "node scripts/prisma-sync-common.mjs",
+    "gen:service": "node scripts/gen-service.mjs",
     "prisma:generate": "node scripts/prisma-loop.mjs generate",
     "prisma:validate": "node scripts/prisma-loop.mjs validate",
     "db:migrate": "node scripts/prisma-loop.mjs migrate-dev",

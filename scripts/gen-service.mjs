@@ -1,0 +1,261 @@
+// Generates apps/<name> from the template app (docs/tasks/m0.md M0.10.1).
+//
+// Usage: npm run gen:service -- <name>
+//
+// apps/bkdash IS the template of record (the "template app" of ADR-002):
+// a generated service is exactly what apps/bkdash ships — main, the app
+// module (with the @bkdash/common health/config/logging wiring), the Prisma
+// module and a multi-file schema (with the synced common.prisma), the
+// tsconfig pair and a tests folder (boot smoke + readiness). The Milestone
+// feature tests of apps/bkdash/test (outbox, nextDocNo, idempotency) are
+// deliberately NOT part of a fresh service's template.
+//
+// The new service is workspace-ready with zero file edits: the prisma
+// scripts discover apps/* by filesystem (scripts/prisma-*.mjs), the repo
+// linter/tests/build scripts sweep apps/**, and the Dockerfile builds any
+// service with `--build-arg SERVICE=<name>`. There is deliberately no
+// per-app package.json (one root workspace, README.md).
+//
+// deploy/k8s/base/<name>/gets the deployment/service/kustomization triple
+// M0.10.1 requires for every service.
+import { copyFile, mkdir, readFile, writeFile, access } from 'node:fs/promises';
+import { dirname, join, relative } from 'node:path';
+
+const root = process.cwd();
+
+// ---------------------------------------------------------------------------
+// Argument handling
+// ---------------------------------------------------------------------------
+
+const name = process.argv[2];
+if (!name) {
+  console.error(
+    'Usage: npm run gen:service -- <name>   ' +
+      '(lowercase letters, digits and dashes, starting with a letter)',
+  );
+  process.exit(1);
+}
+if (!/^[a-z][a-z0-9-]{0,38}[a-z0-9]$/.test(name)) {
+  console.error(
+    `gen:service — invalid service name "${name}": use lowercase letters, ` +
+      `digits and single dashes, start with a letter (2–40 chars) so the ` +
+      `name is safe as a Prisma env prefix (<NAME>_DATABASE_URL), a Docker ` +
+      `image tag and a Kubernetes resource name`,
+  );
+  process.exit(1);
+}
+if (name === 'bkdash') {
+  console.error('gen:service — "bkdash" is the template app and cannot be regenerated');
+  process.exit(1);
+}
+
+const appDir = join(root, 'apps', name);
+if (await exists(appDir)) {
+  console.error(`gen:service — apps/${name} already exists; refusing to overwrite`);
+  process.exit(1);
+}
+
+const templateRoot = join(root, 'apps', 'bkdash');
+const templateFiles = [
+  'src/main.ts',
+  'src/app.module.ts',
+  'src/app.controller.ts',
+  'src/app.controller.spec.ts',
+  'src/app.service.ts',
+  'src/prisma/prisma.service.ts',
+  'src/prisma/prisma.module.ts',
+  'prisma.config.ts',
+  'prisma/schema/schema.prisma',
+  'tsconfig.app.json',
+  'tsconfig.spec.json',
+  'test/app.e2e-spec.ts',
+  'test/health.int-spec.ts',
+];
+const commonPrisma = join(root, 'prisma', 'common.prisma');
+
+for (const file of [...templateFiles.map((f) => join('apps/bkdash', f)), 'prisma/common.prisma']) {
+  if (!(await exists(join(root, file)))) {
+    console.error(`gen:service — template source missing: ${file}`);
+    process.exit(1);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: each template file copies verbatim except for the service's own
+// name where it names the service (Prisma DI token, schema header, outDir).
+// @bkdash/* package imports are shared infrastructure and are never renamed.
+// ---------------------------------------------------------------------------
+
+const render = {
+  'src/prisma/prisma.service.ts': (content) =>
+    content.replaceAll('bkdash.prisma.connection', `${name}.prisma.connection`),
+  'prisma/schema/schema.prisma': (content) =>
+    content.replace('// Template app schema.', `// ${name} schema.`),
+  'tsconfig.app.json': (content) =>
+    content.replaceAll('../../dist/apps/bkdash', `../../dist/apps/${name}`),
+  'tsconfig.spec.json': (content) =>
+    content.replaceAll('../../dist/apps/bkdash', `../../dist/apps/${name}`),
+};
+
+const created = [];
+for (const file of templateFiles) {
+  const content = await readFile(join(templateRoot, file), 'utf8');
+  const target = join(appDir, file);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, (render[file] ?? ((c) => c))(content));
+  created.push(relative(root, target));
+}
+
+// The shared structural tables ship pre-synced (the repo's canonical copy).
+const commonTarget = join(appDir, 'prisma', 'schema', 'common.prisma');
+await copyFile(commonPrisma, commonTarget);
+created.push(relative(root, commonTarget));
+
+// ---------------------------------------------------------------------------
+// deploy/k8s/base/<name>: the deployment/service/kustomization triple.
+// ---------------------------------------------------------------------------
+const k8sDir = join(root, 'deploy', 'k8s', 'base', name);
+await mkdir(k8sDir, { recursive: true });
+
+const deployment = `# ${name} — base deployment (generated by \`npm run gen:service\`, M0.10.1).
+# Overlays (M6) tune replicas, resources and environment per stage. A
+# generated service boots WITHOUT its database: the base probes answer even
+# before DATABASE_URL exists, and the client only connects once the Service
+# wires PrismaModule.forRoot().
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${name}
+  labels:
+    app.kubernetes.io/name: ${name}
+    app.kubernetes.io/part-of: bkdash
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ${name}
+  strategy:
+    # Health-checked rolling updates from the start; M6 adds surge flexibility.
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ${name}
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      containers:
+        - name: ${name}
+          # The kustomization pins the tag; the cluster's registry decides
+          # the repository (overlays rewrite both).
+          image: bkdash/${name}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            # 16-libs.md: the environment validates at boot — the config
+            # values are business constants shared by every service; the
+            # database URL is per-service and comes from a secret in this
+            # base (wired per environment in overlays/M6).
+            - name: PORT
+              value: "3000"
+            - name: LOG_LEVEL
+              value: "info"
+            - name: BASE_CURRENCY
+              value: "IQD"
+            - name: SECONDARY_CURRENCY
+              value: "USD"
+            - name: FACTORY_TIMEZONE
+              value: "Asia/Baghdad"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ${name}-db
+                  key: url
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+          # Modest base budget; M6 overlays tune per environment.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+`;
+
+const service = `# ${name} — base Service (generated by \`npm run gen:service\`, M0.10.1).
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${name}
+  labels:
+    app.kubernetes.io/name: ${name}
+    app.kubernetes.io/part-of: bkdash
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ${name}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+`;
+
+const kustomization = `# ${name} — base kustomization (generated by \`npm run gen:service\`, M0.10.1).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: bkdash/${name}
+    newTag: latest
+`;
+
+for (const [file, content] of [
+  ['deployment.yaml', deployment],
+  ['service.yaml', service],
+  ['kustomization.yaml', kustomization],
+]) {
+  await writeFile(join(k8sDir, file), content);
+  created.push(relative(root, join(k8sDir, file)));
+}
+
+// ---------------------------------------------------------------------------
+// Summary
+// ---------------------------------------------------------------------------
+
+console.log(`gen:service — scaffolded apps/${name} (template app: apps/bkdash)`);
+for (const file of created) console.log(`  ${file}`);
+console.log(``);
+console.log(`Next steps (README.md "Creating a New Service"):`);
+console.log(`  npm run prisma:sync-common           # keep common.prisma in sync`);
+console.log(`  npm run prisma:generate && npm run prisma:validate`);
+console.log(`  npm run db:migrate -- ${name}        # needs ${name.toUpperCase()}_DATABASE_URL`);
+console.log(`  npm test && npm run test:int && npm run test:e2e   # includes ${name}`);
+console.log(`  docker build --build-arg SERVICE=${name} -t bkdash/${name} .`);
+
+// ---------------------------------------------------------------------------
+
+async function exists(path) {
+  return access(path)
+    .then(() => true)
+    .catch(() => false);
+}
