@@ -1,0 +1,137 @@
+// auth schema — users, permissions, sessions and audit events
+// (docs/design/04-auth.md, the M1.1 table source of record). The outbox and
+// the other shared structural tables live in common.prisma (synced from the
+// repo root by `npm run prisma:sync-common`).
+//
+// Closed sets are Prisma enums; soft references (no FK) are exactly the ones
+// the design leaves unmarked: auth_events.userId, auth_events.email,
+// refresh_tokens.replacedById and user_permissions.grantedBy survive or point
+// across rows without a database-level foreign key.
+
+// ADMIN, STAFF, CUSTOMER (docs/design/04-auth.md `users.role`).
+enum Role {
+  ADMIN
+  STAFF
+  CUSTOMER
+}
+
+// PENDING (invited or self-registered, not yet activated), ACTIVE, SUSPENDED.
+enum UserStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+// Language of messages: `ar` (default), `en`.
+enum Locale {
+  ar
+  en
+}
+
+enum AuthEventType {
+  OTP_REQUESTED
+  OTP_VERIFIED
+  OTP_FAILED
+  OTP_LOCKED
+  LOGIN
+  LOGOUT
+  TOKEN_REFRESHED
+  TOKEN_REUSE_DETECTED
+  USER_REGISTERED
+  USER_CREATED
+  ROLE_CHANGED
+  PERMISSIONS_CHANGED
+  STATUS_CHANGED
+}
+
+model User {
+  id       String @id @default(uuid(7)) @db.Uuid
+  // Lowercase, trimmed — unique constraint in the migration.
+  email    String @unique @db.VarChar(254)
+  // E.164 — unique constraint in the migration.
+  phone    String @unique @db.VarChar(20)
+  fullName String @map("full_name") @db.VarChar(120)
+  role     Role
+  status   UserStatus @default(PENDING)
+  locale   Locale @default(ar)
+
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  lastLoginAt     DateTime? @map("last_login_at") @db.Timestamptz(6)
+
+  // <audit> columns (docs/design/02-conventions.md).
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  permissions   UserPermission[]
+  refreshTokens RefreshToken[]
+
+  @@index([role, status])
+  @@map("users")
+}
+
+model UserPermission {
+  userId     String   @map("user_id") @db.Uuid
+  permission String   @db.VarChar(60)
+  // Soft reference to the granting user (no FK in the design).
+  grantedBy  String   @map("granted_by") @db.Uuid
+  grantedAt  DateTime @default(now()) @map("granted_at") @db.Timestamptz(6)
+
+  // Cascade delete (docs/design/04-auth.md). The composite PK's leftmost
+  // column is user_id, so the "index every foreign key" rule
+  // (.kiro/steering/prisma.md) is covered by the primary key itself.
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // STAFF only (docs/design/04-auth.md); ADMIN holds everything implicitly.
+  @@id([userId, permission])
+  @@map("user_permissions")
+}
+
+model RefreshToken {
+  // Equals the JWT `jti` (docs/design/04-auth.md).
+  id       String @id @default(uuid(7)) @db.Uuid
+  userId   String @map("user_id") @db.Uuid
+  familyId String @map("family_id") @db.Uuid
+  // SHA-256 of the token — the token itself is never stored.
+  tokenHash String @unique @map("token_hash") @db.Char(64)
+
+  userAgent  String? @map("user_agent") @db.VarChar(300)
+  ip         String? @db.VarChar(45)
+  deviceName String? @map("device_name") @db.VarChar(80)
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(6)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  // Soft reference to the replacement token after rotation (no FK in the
+  // design; also keeps rotation free of circular-insert ordering).
+  replacedById String? @map("replaced_by_id") @db.Uuid
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model AuthEvent {
+  id     String        @id @default(uuid(7)) @db.Uuid
+  // Soft reference — audit rows survive user deletion (no FK in the design).
+  userId String?       @map("user_id") @db.Uuid
+  // As entered, lowercase (docs/design/04-auth.md).
+  email  String?       @db.VarChar(254)
+  type   AuthEventType
+  ip     String?       @db.VarChar(45)
+
+  userAgent String? @map("user_agent") @db.VarChar(300)
+  // Never contains an OTP (docs/design/04-auth.md).
+  metadata  Json?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@map("auth_events")
+}
