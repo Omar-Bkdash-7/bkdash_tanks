@@ -2,7 +2,7 @@
 // (apps/<svc>/prisma/schema/).
 //
 // Usage: node scripts/prisma-loop.mjs <generate | validate | migrate-dev |
-//        migrate-deploy> [svc ...] [-- <prisma args>]
+//        migrate-deploy | db-seed> [svc ...] [-- <prisma args>]
 //
 // Arguments before `--` select services; arguments after `--` are forwarded
 // verbatim to the Prisma CLI (e.g. `db:migrate -- bkdash --name init` —
@@ -29,6 +29,7 @@ const COMMANDS = {
   validate: ['validate'],
   'migrate-dev': ['migrate', 'dev'],
   'migrate-deploy': ['migrate', 'deploy'],
+  'db-seed': ['db', 'seed'],
 };
 
 const command = process.argv[2];
@@ -39,7 +40,7 @@ if (!(command in COMMANDS)) {
   process.exit(1);
 }
 const [prismaCommand, ...prismaArgs] = COMMANDS[command];
-const wantsDatabaseUrl = command.startsWith('migrate-');
+const wantsDatabaseUrl = command === 'db-seed' || command.startsWith('migrate-');
 
 // `--` splits service selection from arguments forwarded verbatim to Prisma:
 // node scripts/prisma-loop.mjs <command> [svc ...] [-- <prisma args ...>]

@@ -275,6 +275,9 @@ npm run prisma:sync-common
 # Create initial migration
 npm run db:migrate -- myservice
 
+# Optional: run the service's bootstrap seed (if it carries prisma/seed)
+npm run db:seed -- myservice
+
 # Implement features following the design docs
 # (See docs/design/ for service-specific specifications)
 

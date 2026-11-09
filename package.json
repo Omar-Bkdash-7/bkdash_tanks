@@ -32,7 +32,8 @@
     "prisma:generate": "node scripts/prisma-loop.mjs generate",
     "prisma:validate": "node scripts/prisma-loop.mjs validate",
     "db:migrate": "node scripts/prisma-loop.mjs migrate-dev",
-    "db:deploy": "node scripts/prisma-loop.mjs migrate-deploy"
+    "db:deploy": "node scripts/prisma-loop.mjs migrate-deploy",
+    "db:seed": "node scripts/prisma-loop.mjs db-seed"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",
