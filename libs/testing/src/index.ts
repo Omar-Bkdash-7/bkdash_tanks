@@ -16,3 +16,8 @@ export {
   type StartedRabbitMq,
   type StartRabbitMqOptions,
 } from './rabbit.js';
+export {
+  DEFAULT_MAILPIT_IMAGE,
+  startMailpit,
+  type StartedMailpit,
+} from './mailpit.js';

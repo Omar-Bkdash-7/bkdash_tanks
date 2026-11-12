@@ -1,0 +1,74 @@
+// notification schema — the `notifications` delivery ledger
+// (docs/design/11-notification.md, the M1.3 table source of record). The
+// outbox and the other shared structural tables live in common.prisma
+// (synced from the repo root by `npm run prisma:sync-common`).
+//
+// Closed sets are Prisma enums; soft references are exactly the ones the
+// design leaves unmarked: notifications rows are a delivery LEDGER — they
+// record what was attempted against which source event, without owning any
+// foreign key into other services.
+
+// EMAIL (default), SMS, WHATSAPP, PUSH (docs/design/11-notification.md).
+enum Channel {
+  EMAIL
+  SMS
+  WHATSAPP
+  PUSH
+}
+
+// QUEUED, SENT, FAILED, SUPPRESSED (docs/design/11-notification.md). A
+// FAILED row stays visible for review after the retries are exhausted.
+enum NotificationStatus {
+  QUEUED
+  SENT
+  FAILED
+  SUPPRESSED
+}
+
+// Language of messages: `ar` (default), `en` — mirrors the auth service's
+// Locale (per-service schemas carry their own copy).
+enum Locale {
+  ar
+  en
+}
+
+model Notification {
+  id       String  @id @default(uuid(7)) @db.Uuid
+  channel  Channel @default(EMAIL)
+  template String  @db.VarChar(60)
+  locale   Locale  @default(ar)
+  toAddress String @map("to_address") @db.VarChar(254)
+  toUserId String? @map("to_user_id") @db.Uuid
+
+  subject String? @db.VarChar(200)
+  // Template variables with secrets removed. NEVER contains an OTP
+  // (docs/design/11-notification.md) — the code travels the command and the
+  // rendered email only, never this column.
+  params Json?
+
+  status   NotificationStatus @default(QUEUED)
+  attempts Int                @default(0)
+  lastError String?           @map("last_error") @db.Text
+
+  // From the SMTP provider's accept response (e.g. Mailpit's message id).
+  providerMessageId String?  @map("provider_message_id") @db.VarChar(120)
+  sentAt            DateTime? @map("sent_at") @db.Timestamptz(6)
+
+  // Soft references for dedup and tracing (no FK in the design): the source
+  // event that asked for this notification and the correlation id of the
+  // request that produced it.
+  sourceEventId String? @map("source_event_id") @db.Uuid
+  correlationId String? @map("correlation_id") @db.Uuid
+
+  // <audit> columns (docs/design/02-conventions.md).
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // Prevents duplicate sends (docs/design/11-notification.md). Rows without
+  // a sourceEventId (ad-hoc sends, e.g. every OTP request) are never
+  // deduplicated: Postgres treats NULLs as distinct in unique indexes.
+  @@unique([sourceEventId, template, toAddress])
+  @@index([status, createdAt])
+  @@index([toUserId])
+  @@map("notifications")
+}
