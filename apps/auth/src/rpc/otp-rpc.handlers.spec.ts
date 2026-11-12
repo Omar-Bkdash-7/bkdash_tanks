@@ -1,0 +1,408 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Logger } from 'pino';
+import { AUTH_OTP_REQUEST_RPC, AUTH_OTP_VERIFY_RPC } from '@bkdash/contracts';
+import { ALL_PERMISSIONS } from '@bkdash/common';
+import { OtpRpcHandlers, type OtpCommandPublisher } from './otp-rpc.handlers.js';
+import type { PrismaService } from '../prisma/prisma.service.js';
+import type { OtpService } from '../otp/otp.service.js';
+import type { TokenService } from '../token/token.service.js';
+import type { OtpConfig } from '../config/otp.config.js';
+
+interface UserRow {
+  id: string;
+  email: string;
+  role: 'ADMIN' | 'STAFF' | 'CUSTOMER';
+  status: 'PENDING' | 'ACTIVE' | 'SUSPENDED';
+  locale: 'ar' | 'en';
+  emailVerifiedAt: Date | null;
+}
+
+interface EventRow {
+  userId: string | null;
+  email: string | null;
+  type: string;
+  ip: string | null;
+  userAgent: string | null;
+  metadata: unknown;
+}
+
+interface FakeDb {
+  users: Map<string, UserRow>;
+  permissions: Map<string, string[]>;
+  events: EventRow[];
+}
+
+function makePrisma(db: FakeDb): PrismaService {
+  const prisma = {
+    user: {
+      findUnique: async (args: { where: { email: string } }) =>
+        db.users.get(args.where.email) ?? null,
+      update: async (args: {
+        where: { id: string };
+        data: Record<string, unknown>;
+      }) => {
+        for (const user of db.users.values()) {
+          if (user.id === args.where.id) {
+            Object.assign(user, args.data);
+            return user;
+          }
+        }
+        throw new Error('user not found');
+      },
+    },
+    authEvent: {
+      create: async (args: { data: EventRow }) => {
+        db.events.push(args.data);
+        return args.data;
+      },
+    },
+    userPermission: {
+      findMany: async (args: { where: { userId: string } }) =>
+        (db.permissions.get(args.where.userId) ?? []).map((permission) => ({
+          permission,
+        })),
+    },
+    $transaction: async (operations: Array<Promise<unknown>>) => {
+      for (const operation of operations) {
+        await operation;
+      }
+    },
+  };
+  return prisma as unknown as PrismaService;
+}
+
+function makeOtp(
+  issue: OtpService['issue'],
+  verify: OtpService['verify'],
+): OtpService {
+  return { issue, verify } as unknown as OtpService;
+}
+
+function makeTokens(): TokenService & { sign: ReturnType<typeof vi.fn> } {
+  const tokens = {
+    sign: vi.fn().mockResolvedValue({
+      accessToken: 'signed.jwt.token',
+      expiresInSeconds: 900,
+    }),
+  };
+  return tokens as unknown as TokenService & { sign: ReturnType<typeof vi.fn> };
+}
+
+function makeLogger(): Logger & { lines: Array<{ obj: object; msg: string }> } {
+  const lines: Array<{ obj: object; msg: string }> = [];
+  const push =
+    () =>
+    (obj: object, msg?: string): unknown => {
+      lines.push({ obj, msg: msg ?? '' });
+      return obj;
+    };
+  return {
+    lines,
+    debug: push(),
+    info: push(),
+    warn: push(),
+    error: push(),
+  } as unknown as Logger & { lines: Array<{ obj: object; msg: string }> };
+}
+
+const otpConfig: OtpConfig = {
+  pepper: 'x'.repeat(32),
+  codeTtlSeconds: 300,
+  resendIntervalSeconds: 60,
+  maxAttempts: 5,
+  codeLength: 6,
+};
+
+function makeHandlers(input: {
+  db: FakeDb;
+  issue?: OtpService['issue'];
+  verify?: OtpService['verify'];
+  publish?: OtpCommandPublisher;
+  logger?: Logger;
+}): { handlers: OtpRpcHandlers; publish: OtpCommandPublisher } {
+  const publish: OtpCommandPublisher =
+    input.publish ?? (vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher);
+  const handlers = new OtpRpcHandlers({
+    prisma: makePrisma(input.db),
+    otp: makeOtp(
+      input.issue ?? (async () => ({ status: 'issued', code: '483920', expiresAtMs: Date.now() + 300_000 })),
+      input.verify ?? (async () => ({ status: 'ok' })),
+    ),
+    otpConfig,
+    tokens: makeTokens(),
+    publishOtp: publish,
+    ...(input.logger ? { logger: input.logger } : {}),
+  });
+  return { handlers, publish };
+}
+
+function adminDb(): FakeDb {
+  return {
+    users: new Map([
+      [
+        'admin@bkdash.local',
+        {
+          id: '018f0000-0000-7cc2-9d3e-000000000001',
+          email: 'admin@bkdash.local',
+          role: 'ADMIN',
+          status: 'ACTIVE',
+          locale: 'ar',
+          emailVerifiedAt: new Date('2026-01-01T00:00:00Z'),
+        },
+      ],
+    ]),
+    permissions: new Map(),
+    events: [],
+  };
+}
+
+describe('OtpRpcHandlers — auth.otp.request', () => {
+  let db: FakeDb;
+
+  beforeEach(() => {
+    db = adminDb();
+  });
+
+  it('issues, publishes the ephemeral command and audits for an existing account', async () => {
+    const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
+    const { handlers } = makeHandlers({ db, publish });
+    const response = await handlers.handleRequest({ email: 'Admin@BKDash.local' });
+
+    expect(response).toEqual({ ok: true });
+    // The lookup and the send use the canonical address.
+    expect(db.users.has('admin@bkdash.local')).toBe(true);
+    const command = vi.mocked(publish as never as { mock: { calls: unknown[][] } })
+      .mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    expect(command?.['code']).toBe('483920');
+    expect(command?.['toAddress']).toBe('admin@bkdash.local');
+    expect(command?.['locale']).toBe('ar');
+    expect(command?.['ttlSeconds']).toBe(300);
+    const ttlMs = vi.mocked(publish as never as { mock: { calls: unknown[][] } })
+      .mock.calls[0]?.[1];
+    expect(ttlMs).toBe(300_000);
+
+    const event = db.events[0];
+    expect(event?.type).toBe('OTP_REQUESTED');
+    expect(JSON.stringify(event)).not.toContain('483920');
+  });
+
+  it('answers identically for an unknown account — with NO side effects', async () => {
+    const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
+    const issue = vi.fn(async () => ({ status: 'issued', code: '1', expiresAtMs: 0 }) as never);
+    const { handlers } = makeHandlers({ db, publish, issue });
+
+    const response = await handlers.handleRequest({
+      email: 'ghost@bkdash.local',
+    });
+
+    expect(response).toEqual({ ok: true });
+    expect(issue).not.toHaveBeenCalled();
+    expect((publish as never as { mock: { calls: unknown[] } }).mock.calls).toHaveLength(0);
+    expect(db.events).toHaveLength(0);
+  });
+
+  it('answers identically for a suspended account', async () => {
+    const user = db.users.get('admin@bkdash.local')!;
+    user.status = 'SUSPENDED';
+    const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
+    const issue = vi.fn(async () => ({ status: 'issued', code: '1', expiresAtMs: 0 }) as never);
+    const { handlers } = makeHandlers({ db, publish, issue });
+
+    const response = await handlers.handleRequest({ email: 'admin@bkdash.local' });
+
+    expect(response).toEqual({ ok: true });
+    expect(issue).not.toHaveBeenCalled();
+    expect(db.events).toHaveLength(0);
+  });
+
+  it('answers identically during the resend cooldown', async () => {
+    const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
+    const issue = vi.fn(async () => ({ status: 'cooldown', retryAfterMs: 42_000 }) as never);
+    const { handlers } = makeHandlers({ db, publish, issue });
+
+    const response = await handlers.handleRequest({ email: 'admin@bkdash.local' });
+
+    expect(response).toEqual({ ok: true });
+    expect((publish as never as { mock: { calls: unknown[] } }).mock.calls).toHaveLength(0);
+    expect(db.events).toHaveLength(0);
+  });
+
+  it('rejects a malformed request message', async () => {
+    const { handlers } = makeHandlers({ db });
+    await expect(handlers.handleRequest({ email: 'nope' })).rejects.toThrow();
+    await expect(handlers.handleRequest('nonsense')).rejects.toThrow();
+  });
+});
+
+describe('OtpRpcHandlers — auth.otp.verify', () => {
+  let db: FakeDb;
+  let tokens: ReturnType<typeof makeTokens>;
+
+  beforeEach(() => {
+    db = adminDb();
+    tokens = makeTokens();
+  });
+
+  function make(
+    overrides: { verify?: OtpService['verify']; publish?: OtpCommandPublisher; logger?: Logger } = {},
+  ): { handlers: OtpRpcHandlers; publish: OtpCommandPublisher } {
+    const publish: OtpCommandPublisher =
+      overrides.publish ?? (vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher);
+    const handlers = new OtpRpcHandlers({
+      prisma: makePrisma(db),
+      otp: makeOtp(
+        async () => ({ status: 'issued', code: '483920', expiresAtMs: 0 }),
+        overrides.verify ?? (async () => ({ status: 'ok' }) as never),
+      ),
+      otpConfig,
+      tokens,
+      publishOtp: publish,
+      ...(overrides.logger ? { logger: overrides.logger } : {}),
+    });
+    return { handlers, publish };
+  }
+
+  it('verifies ok, activates PENDING→ACTIVE and returns a bearer token', async () => {
+    const pending: UserRow = {
+      id: '018f0000-0000-7cc2-9d3e-000000000002',
+      email: 'newbie@bkdash.local',
+      role: 'CUSTOMER',
+      status: 'PENDING',
+      locale: 'ar',
+      emailVerifiedAt: null,
+    };
+    db.users.set(pending.email, pending);
+    const { handlers } = make();
+
+    const response = await handlers.handleVerify({
+      email: 'newbie@bkdash.local',
+      code: '483920',
+    });
+
+    expect(response).toMatchObject({
+      ok: true,
+      tokenType: 'Bearer',
+      expiresInSeconds: 900,
+    });
+    expect(pending.status).toBe('ACTIVE');
+    expect(pending.emailVerifiedAt).toBeInstanceOf(Date);
+    // Audit rows: OTP_VERIFIED + LOGIN with the sid in metadata.
+    const types = db.events.map((event) => event.type);
+    expect(types).toEqual(['OTP_VERIFIED', 'LOGIN']);
+    const loginEvent = db.events[1];
+    const sid = (loginEvent?.metadata as { sid?: string })?.sid;
+    expect(typeof sid).toBe('string');
+
+    const signedClaims = vi.mocked(tokens.sign).mock.calls[0]?.[0] as {
+      sub: string;
+      role: string;
+      permissions: string[];
+      sid: string;
+    };
+    expect(signedClaims).toMatchObject({
+      sub: pending.id,
+      role: 'CUSTOMER',
+      permissions: [],
+      sid,
+    });
+  });
+
+  it('keeps an existing emailVerifiedAt (first verification is the proof)', async () => {
+    const user = db.users.get('admin@bkdash.local')!;
+    const original = user.emailVerifiedAt;
+    const { handlers } = make();
+    await handlers.handleVerify({ email: 'admin@bkdash.local', code: '483920' });
+    expect(user.emailVerifiedAt).toBe(original);
+  });
+
+  it('resolves permissions: ADMIN all, STAFF rows, CUSTOMER none', async () => {
+    const { handlers } = make();
+    await handlers.handleVerify({ email: 'admin@bkdash.local', code: '483920' });
+    expect(vi.mocked(tokens.sign).mock.calls[0]?.[0]).toMatchObject({
+      role: 'ADMIN',
+      permissions: [...ALL_PERMISSIONS],
+    });
+
+    const staff: UserRow = {
+      id: '018f0000-0000-7cc2-9d3e-000000000003',
+      email: 'staff@bkdash.local',
+      role: 'STAFF',
+      status: 'ACTIVE',
+      locale: 'en',
+      emailVerifiedAt: new Date(),
+    };
+    db.users.set(staff.email, staff);
+    db.permissions.set(staff.id, ['sales:read', 'sales:write']);
+    await handlers.handleVerify({ email: staff.email, code: '483920' });
+    expect(vi.mocked(tokens.sign).mock.calls[1]?.[0]).toMatchObject({
+      role: 'STAFF',
+      permissions: ['sales:read', 'sales:write'],
+    });
+  });
+
+  it('a wrong code audits OTP_FAILED and reports attemptsLeft', async () => {
+    const { handlers } = make({
+      verify: async () => ({ status: 'invalid', attemptsLeft: 4 }) as never,
+    });
+    const response = await handlers.handleVerify({
+      email: 'admin@bkdash.local',
+      code: '000000',
+    });
+
+    expect(response).toEqual({ ok: false, reason: 'invalid', attemptsLeft: 4 });
+    const event = db.events[0];
+    expect(event?.type).toBe('OTP_FAILED');
+    expect(event?.metadata).toEqual({ attemptsLeft: 4 });
+  });
+
+  it('lockout audits OTP_LOCKED and answers locked', async () => {
+    const { handlers } = make({
+      verify: async () => ({ status: 'locked' }) as never,
+    });
+    const response = await handlers.handleVerify({
+      email: 'admin@bkdash.local',
+      code: '000000',
+    });
+
+    expect(response).toEqual({ ok: false, reason: 'locked' });
+    expect(db.events.map((event) => event.type)).toEqual(['OTP_LOCKED']);
+  });
+
+  it('an expired/never-issued code answers not_found without an audit row', async () => {
+    const { handlers } = make({
+      verify: async () => ({ status: 'not_found' }) as never,
+    });
+    const response = await handlers.handleVerify({
+      email: 'admin@bkdash.local',
+      code: '483920',
+    });
+
+    expect(response).toEqual({ ok: false, reason: 'not_found' });
+    expect(db.events).toHaveLength(0);
+  });
+
+  it('an unknown account answers not_found', async () => {
+    const { handlers } = make();
+    const response = await handlers.handleVerify({
+      email: 'ghost@bkdash.local',
+      code: '483920',
+    });
+    expect(response).toEqual({ ok: false, reason: 'not_found' });
+  });
+
+  it('never logs the code or the address', async () => {
+    const logger = makeLogger();
+    const { handlers } = make({ logger });
+    await handlers.handleRequest({ email: 'admin@bkdash.local' });
+    await handlers.handleVerify({ email: 'admin@bkdash.local', code: '483920' });
+
+    const line = JSON.stringify(logger.lines);
+    expect(line).not.toContain('483920');
+    expect(line).not.toContain('admin@bkdash');
+  });
+
+  it('the queue names are the message names (wired by the runner)', async () => {
+    expect(AUTH_OTP_REQUEST_RPC).toBe('auth.otp.request');
+    expect(AUTH_OTP_VERIFY_RPC).toBe('auth.otp.verify');
+  });
+});

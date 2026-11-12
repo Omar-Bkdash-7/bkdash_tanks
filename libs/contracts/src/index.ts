@@ -21,3 +21,21 @@ export {
   parseOtpSendCommand,
   type OtpSendCommand,
 } from './commands.js';
+export {
+  AUTH_OTP_REQUEST_RPC,
+  AUTH_OTP_VERIFY_RPC,
+  authOtpRequestMessageSchema,
+  authOtpRequestResponseSchema,
+  authOtpVerifyFailureSchema,
+  authOtpVerifyMessageSchema,
+  authOtpVerifyResponseSchema,
+  authOtpVerifySuccessSchema,
+  parseOtpRequestMessage,
+  parseOtpVerifyMessage,
+  type AuthOtpRequestMessage,
+  type AuthOtpRequestResponse,
+  type AuthOtpVerifyFailure,
+  type AuthOtpVerifyMessage,
+  type AuthOtpVerifyResponse,
+  type AuthOtpVerifySuccess,
+} from './rpc.js';

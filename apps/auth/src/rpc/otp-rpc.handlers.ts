@@ -1,0 +1,314 @@
+import { ALL_PERMISSIONS, type Permission } from '@bkdash/common';
+import {
+  newEventId,
+  parseOtpRequestMessage,
+  parseOtpSendCommand,
+  parseOtpVerifyMessage,
+  type AuthOtpRequestResponse,
+  type AuthOtpVerifyResponse,
+  type OtpSendCommand,
+} from '@bkdash/contracts';
+import type { Logger } from 'pino';
+import type { Prisma } from '../generated/prisma/client.js';
+import { normalizeEmail } from '../contact/normalize.js';
+import type { OtpConfig } from '../config/otp.config.js';
+import type { OtpService } from '../otp/otp.service.js';
+import type { PrismaService } from '../prisma/prisma.service.js';
+import type { TokenService } from '../token/token.service.js';
+
+/**
+ * The publish side-channel of the ephemeral `notification.otp.send`
+ * command: the runner owns the amqplib channel and hands the handlers this
+ * closure, so the RPC layer never touches amqplib directly.
+ */
+export type OtpCommandPublisher = (
+  command: OtpSendCommand,
+  ttlMs: number,
+) => Promise<void>;
+
+export interface OtpRpcHandlersOptions {
+  prisma: PrismaService;
+  otp: OtpService;
+  otpConfig: OtpConfig;
+  tokens: TokenService;
+  publishOtp: OtpCommandPublisher;
+  logger?: Logger;
+}
+
+/**
+ * The handlers behind the `auth.otp.request` and `auth.otp.verify` queues
+ * (docs/tasks/m1.md M1.4; docs/design/04-auth.md OTP rules 1-3, session
+ * rules 4 and 6):
+ *
+ * - **anti-enumeration is about the response, not the side effects**: a
+ *   missing (or suspended) account answers the same `{ ok: true }` as a
+ *   successful send, but gets NO code, NO Redis record, NO email — issuing
+ *   OTPs for dead inboxes would be an email-bombing vector. A resend
+ *   cooldown also answers `{ ok: true }` (rule 3 verbatim), logged
+ *   internally only.
+ * - the code is delivered by publishing the ephemeral command with a TTL
+ *   equal to the OTP lifetime; the code is never logged here either — the
+ *   audit rows carry counters and outcomes only.
+ * - the first successful verification activates PENDING → ACTIVE (rule 6),
+ *   stamps `emailVerifiedAt` (first time only)/`lastLoginAt`, writes the
+ *   OTP_VERIFIED and LOGIN audit rows in one transaction, and mints the
+ *   access token with `sub`/`role`/`permissions`/`sid`.
+ */
+export class OtpRpcHandlers {
+  private readonly prisma: PrismaService;
+  private readonly otp: OtpService;
+  private readonly otpConfig: OtpConfig;
+  private readonly tokens: TokenService;
+  private readonly publishOtp: OtpCommandPublisher;
+  private readonly logger?: Logger;
+
+  constructor(options: OtpRpcHandlersOptions) {
+    this.prisma = options.prisma;
+    this.otp = options.otp;
+    this.otpConfig = options.otpConfig;
+    this.tokens = options.tokens;
+    this.publishOtp = options.publishOtp;
+    this.logger = options.logger;
+  }
+
+  /**
+   * `auth.otp.request`: issues a login code for an existing, non-suspended
+   * account and publishes the ephemeral command; every other path answers
+   * the same `{ ok: true }`.
+   */
+  async handleRequest(raw: unknown): Promise<AuthOtpRequestResponse> {
+    const message = parseOtpRequestMessage(raw);
+    const email = normalizeEmail(message.email);
+
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, status: true, locale: true },
+    });
+
+    // Rule 3: the response shape is fixed. The side effects are not: no
+    // user → nothing at all (a code for a dead inbox is an attack vector);
+    // suspended → no login path either.
+    if (!user || user.status === 'SUSPENDED') {
+      this.logger?.info(
+        {
+          rpc: 'auth.otp.request',
+          outcome: user ? 'suspended' : 'unknown_account',
+        },
+        'auth.otp.request.handled',
+      );
+      return { ok: true };
+    }
+
+    const issued = await this.otp.issue('login', email);
+
+    if (issued.status === 'cooldown') {
+      // Same response as a fresh send — the cooldown must not leak either.
+      this.logger?.debug(
+        {
+          rpc: 'auth.otp.request',
+          outcome: 'cooldown',
+          retryAfterMs: issued.retryAfterMs,
+        },
+        'auth.otp.request.handled',
+      );
+      return { ok: true };
+    }
+
+    const ttlMs = this.otpConfig.codeTtlSeconds * 1000;
+    const command = parseOtpSendCommand({
+      code: issued.code,
+      toAddress: email,
+      locale: user.locale,
+      ttlSeconds: this.otpConfig.codeTtlSeconds,
+      correlationId: newEventId(),
+    });
+    await this.publishOtp(command, ttlMs);
+
+    await this.prisma.authEvent.create({
+      data: {
+        userId: user.id,
+        email,
+        type: 'OTP_REQUESTED',
+        ip: message.ip ?? null,
+        userAgent: message.userAgent ?? null,
+        // Counters only — never the code (docs/design/04-auth.md).
+        metadata: { ttlSeconds: this.otpConfig.codeTtlSeconds },
+      },
+    });
+
+    this.logger?.info(
+      { rpc: 'auth.otp.request', outcome: 'issued', ttlMs },
+      'auth.otp.request.handled',
+    );
+    return { ok: true };
+  }
+
+  /**
+   * `auth.otp.verify`: claims the code atomically; on success activates
+   * PENDING → ACTIVE, audits, and mints the access token.
+   */
+  async handleVerify(raw: unknown): Promise<AuthOtpVerifyResponse> {
+    const message = parseOtpVerifyMessage(raw);
+    const email = normalizeEmail(message.email);
+
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, status: true, role: true, emailVerifiedAt: true },
+    });
+    if (!user) {
+      // No OTP exists for a missing account — say so, without an audit row
+      // (nothing to audit for an address that was never invited).
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const verdict = await this.otp.verify('login', email, message.code);
+
+    switch (verdict.status) {
+      case 'invalid': {
+        await this.audit('OTP_FAILED', user.id, email, message, {
+          attemptsLeft: verdict.attemptsLeft,
+        });
+        this.logger?.info(
+          {
+            rpc: 'auth.otp.verify',
+            outcome: 'invalid',
+            attemptsLeft: verdict.attemptsLeft,
+          },
+          'auth.otp.verify.handled',
+        );
+        return { ok: false, reason: 'invalid', attemptsLeft: verdict.attemptsLeft };
+      }
+      case 'locked': {
+        await this.audit('OTP_LOCKED', user.id, email, message, {});
+        this.logger?.warn(
+          { rpc: 'auth.otp.verify', outcome: 'locked' },
+          'auth.otp.verify.handled',
+        );
+        return { ok: false, reason: 'locked' };
+      }
+      case 'not_found': {
+        this.logger?.debug(
+          { rpc: 'auth.otp.verify', outcome: 'not_found' },
+          'auth.otp.verify.handled',
+        );
+        return { ok: false, reason: 'not_found' };
+      }
+      case 'ok': {
+        return this.grantSession(user.id, user.role, user.emailVerifiedAt, email, message);
+      }
+    }
+  }
+
+  /**
+   * The success path of one verification: activate the account, stamp the
+   * login, write the audit rows in one transaction, resolve the permission
+   * set and mint the token.
+   */
+  private async grantSession(
+    userId: string,
+    role: 'ADMIN' | 'STAFF' | 'CUSTOMER',
+    verifiedAt: Date | null,
+    email: string,
+    message: { ip?: string; userAgent?: string },
+  ): Promise<AuthOtpVerifyResponse> {
+    const now = new Date();
+    // The session id of this login (uuid v7, time-ordered). M1.5 binds the
+    // refresh-token family to it; M1.8 revokes it via auth.session.revoked.
+    const sid = newEventId();
+
+    await this.prisma.$transaction([
+      // PENDING → ACTIVE on the first successful verification (rule 6);
+      // ACTIVE stays ACTIVE. emailVerifiedAt is written once — the first
+      // verification is the proof of the address.
+      this.prisma.user.update({
+        where: { id: userId },
+        data: {
+          status: 'ACTIVE',
+          ...(verifiedAt ? {} : { emailVerifiedAt: now }),
+          lastLoginAt: now,
+        },
+      }),
+      this.prisma.authEvent.create({
+        data: {
+          userId,
+          email,
+          type: 'OTP_VERIFIED',
+          ip: message.ip ?? null,
+          userAgent: message.userAgent ?? null,
+          metadata: {},
+        },
+      }),
+      this.prisma.authEvent.create({
+        data: {
+          userId,
+          email,
+          type: 'LOGIN',
+          ip: message.ip ?? null,
+          userAgent: message.userAgent ?? null,
+          metadata: { sid },
+        },
+      }),
+    ]);
+
+    const permissions = await this.resolvePermissions(userId, role);
+    const issued = await this.tokens.sign({
+      sub: userId,
+      role,
+      permissions,
+      sid,
+    });
+
+    this.logger?.info(
+      {
+        rpc: 'auth.otp.verify',
+        outcome: 'ok',
+        role,
+        permissionCount: permissions.length,
+      },
+      'auth.otp.verify.handled',
+    );
+    return {
+      ok: true,
+      accessToken: issued.accessToken,
+      tokenType: 'Bearer',
+      expiresInSeconds: issued.expiresInSeconds,
+    };
+  }
+
+  /** ADMIN holds the catalog implicitly; STAFF its rows; CUSTOMER none. */
+  private async resolvePermissions(
+    userId: string,
+    role: 'ADMIN' | 'STAFF' | 'CUSTOMER',
+  ): Promise<Permission[]> {
+    if (role === 'ADMIN') {
+      return [...ALL_PERMISSIONS];
+    }
+    if (role === 'CUSTOMER') {
+      return [];
+    }
+    const rows = await this.prisma.userPermission.findMany({
+      where: { userId },
+      select: { permission: true },
+    });
+    return rows.map((row) => row.permission as Permission);
+  }
+
+  private async audit(
+    type: 'OTP_FAILED' | 'OTP_LOCKED',
+    userId: string,
+    email: string,
+    message: { ip?: string; userAgent?: string },
+    metadata: Record<string, unknown>,
+  ): Promise<void> {
+    await this.prisma.authEvent.create({
+      data: {
+        userId,
+        email,
+        type,
+        ip: message.ip ?? null,
+        userAgent: message.userAgent ?? null,
+        metadata: metadata as Prisma.InputJsonValue,
+      },
+    });
+  }
+}
