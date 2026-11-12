@@ -14,5 +14,13 @@ export {
   type TopologyQueue,
 } from './topology.js';
 export { EventConsumer } from './consumer.js';
+export {
+  EphemeralCommandConsumer,
+  assertEphemeralQueue,
+  publishEphemeralCommand,
+  type EphemeralProcessingErrorContext,
+  type EphemeralPublishResult,
+  type PublishEphemeralCommandOptions,
+} from './ephemeral.js';
 export { RpcClient, type RpcRequestOptions } from './rpc-client.js';
 export { RpcServer } from './rpc-server.js';
