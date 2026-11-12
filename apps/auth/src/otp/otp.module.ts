@@ -59,7 +59,8 @@ export class OtpModule {
           { provide: OTP_STORE, useValue: options.store },
           serviceProvider,
         ],
-        exports: [OtpService],
+        // The RPC runner (M1.4) reads the policy to size the command TTL.
+        exports: [OtpService, OTP_CONFIG],
       };
     }
 
@@ -77,7 +78,7 @@ export class OtpModule {
         { provide: OTP_STORE, useExisting: RedisOtpStore },
         serviceProvider,
       ],
-      exports: [OtpService, RedisOtpStore],
+      exports: [OtpService, RedisOtpStore, OTP_CONFIG],
     };
   }
 }
