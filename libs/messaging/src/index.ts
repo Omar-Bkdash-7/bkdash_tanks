@@ -23,4 +23,4 @@ export {
   type PublishEphemeralCommandOptions,
 } from './ephemeral.js';
 export { RpcClient, type RpcRequestOptions } from './rpc-client.js';
-export { RpcServer } from './rpc-server.js';
+export { RpcServer, type RpcHandlerContext } from './rpc-server.js';

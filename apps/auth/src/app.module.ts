@@ -21,6 +21,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
 import {
   AUTH_RPC_RABBIT_URL,
   AuthRpcRunner,
+  REFRESH_CONFIG,
   TOKEN_SERVICE,
 } from './rpc/auth-rpc.runner.js';
 import { TokenService } from './token/token.service.js';
@@ -70,6 +71,7 @@ export class AppModule implements NestModule {
       };
       providers.push(
         tokenProvider,
+        { provide: REFRESH_CONFIG, useValue: options.auth.refresh },
         { provide: AUTH_RPC_RABBIT_URL, useValue: options.auth.rabbitUrl },
         AuthRpcRunner,
       );

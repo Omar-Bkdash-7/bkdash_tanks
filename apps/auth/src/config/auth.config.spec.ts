@@ -29,8 +29,32 @@ describe('loadAuthRuntimeConfig', () => {
 
     expect(config.otp).toEqual(otpConfig);
     expect(config.jwt.kid).toBe('k-1');
+    expect(config.refresh).toEqual({ ttlSeconds: 2_592_000 }); // 30 days default
     expect(config.rabbitUrl).toContain('amqp://');
     expect(Object.isFrozen(config)).toBe(true);
+  });
+
+  it('carries the refresh TTL from its variable within the bounds', () => {
+    const config = loadAuthRuntimeConfig({
+      ...otpEnv(otpConfig),
+      AUTH_JWT_PRIVATE_KEY: PRIVATE_PEM,
+      AUTH_JWT_PUBLIC_KEY: PUBLIC_PEM,
+      AUTH_JWT_KID: 'k-1',
+      AUTH_RABBITMQ_URL: 'amqp://x',
+      AUTH_REFRESH_TTL_SECONDS: '86400',
+    });
+    expect(config.refresh.ttlSeconds).toBe(86_400);
+
+    expect(() =>
+      loadAuthRuntimeConfig({
+        ...otpEnv(otpConfig),
+        AUTH_JWT_PRIVATE_KEY: PRIVATE_PEM,
+        AUTH_JWT_PUBLIC_KEY: PUBLIC_PEM,
+        AUTH_JWT_KID: 'k-1',
+        AUTH_RABBITMQ_URL: 'amqp://x',
+        AUTH_REFRESH_TTL_SECONDS: '599',
+      }),
+    ).toThrow(/AUTH_REFRESH_TTL_SECONDS/);
   });
 
   it('requires the broker URL — the queues and the command live there', () => {
