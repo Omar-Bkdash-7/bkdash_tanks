@@ -7,6 +7,7 @@ import type { PrismaService } from '../prisma/prisma.service.js';
 import type { OtpService } from '../otp/otp.service.js';
 import type { TokenService } from '../token/token.service.js';
 import type { OtpConfig } from '../config/otp.config.js';
+import type { SessionService } from '../session/session.service.js';
 
 interface UserRow {
   id: string;
@@ -30,6 +31,7 @@ interface FakeDb {
   users: Map<string, UserRow>;
   permissions: Map<string, string[]>;
   events: EventRow[];
+  refreshTokens: Array<Record<string, unknown>>;
 }
 
 function makePrisma(db: FakeDb): PrismaService {
@@ -62,10 +64,23 @@ function makePrisma(db: FakeDb): PrismaService {
           permission,
         })),
     },
-    $transaction: async (operations: Array<Promise<unknown>>) => {
-      for (const operation of operations) {
-        await operation;
+    refreshToken: {
+      create: async (args: { data: Record<string, unknown> }) => {
+        db.refreshTokens.push(args.data);
+        return args.data;
+      },
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    $transaction: async (arg: unknown) => {
+      // Both forms: the M1.4 array form and the M1.5 interactive form (the
+      // interactive callback receives the fake itself as the tx client).
+      if (Array.isArray(arg)) {
+        for (const operation of arg) {
+          await operation;
+        }
+        return undefined;
       }
+      return await (arg as (tx: unknown) => Promise<unknown>)(prisma);
     },
   };
   return prisma as unknown as PrismaService;
@@ -78,14 +93,40 @@ function makeOtp(
   return { issue, verify } as unknown as OtpService;
 }
 
-function makeTokens(): TokenService & { sign: ReturnType<typeof vi.fn> } {
+function makeTokens(): TokenService & {
+  sign: ReturnType<typeof vi.fn>;
+  signRefreshToken: ReturnType<typeof vi.fn>;
+} {
   const tokens = {
     sign: vi.fn().mockResolvedValue({
       accessToken: 'signed.jwt.token',
       expiresInSeconds: 900,
     }),
+    signRefreshToken: vi.fn().mockResolvedValue('refresh.jwt.token'),
   };
-  return tokens as unknown as TokenService & { sign: ReturnType<typeof vi.fn> };
+  return tokens as unknown as TokenService & {
+    sign: ReturnType<typeof vi.fn>;
+    signRefreshToken: ReturnType<typeof vi.fn>;
+  };
+}
+
+function makeSessions(): SessionService & {
+  startSession: ReturnType<typeof vi.fn>;
+} {
+  const sessions = {
+    // Mirrors the real startSession: writes the refresh row INSIDE the tx.
+    startSession: vi.fn(
+      async (tx: { refreshToken: { create: (args: unknown) => Promise<unknown> } }, input: { userId: string }) => {
+        await tx.refreshToken.create({
+          data: { id: 'row-1', userId: input.userId, familyId: 'fam-1' },
+        });
+        return { refreshToken: 'refresh.jwt.token', familyId: 'fam-1' };
+      },
+    ),
+  };
+  return sessions as unknown as SessionService & {
+    startSession: ReturnType<typeof vi.fn>;
+  };
 }
 
 function makeLogger(): Logger & { lines: Array<{ obj: object; msg: string }> } {
@@ -119,9 +160,16 @@ function makeHandlers(input: {
   verify?: OtpService['verify'];
   publish?: OtpCommandPublisher;
   logger?: Logger;
-}): { handlers: OtpRpcHandlers; publish: OtpCommandPublisher } {
+}): {
+  handlers: OtpRpcHandlers;
+  publish: OtpCommandPublisher;
+  tokens: ReturnType<typeof makeTokens>;
+  sessions: ReturnType<typeof makeSessions>;
+} {
   const publish: OtpCommandPublisher =
     input.publish ?? (vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher);
+  const tokens = makeTokens();
+  const sessions = makeSessions();
   const handlers = new OtpRpcHandlers({
     prisma: makePrisma(input.db),
     otp: makeOtp(
@@ -129,11 +177,12 @@ function makeHandlers(input: {
       input.verify ?? (async () => ({ status: 'ok' })),
     ),
     otpConfig,
-    tokens: makeTokens(),
+    tokens,
+    sessions,
     publishOtp: publish,
     ...(input.logger ? { logger: input.logger } : {}),
   });
-  return { handlers, publish };
+  return { handlers, publish, tokens, sessions };
 }
 
 function adminDb(): FakeDb {
@@ -153,6 +202,7 @@ function adminDb(): FakeDb {
     ]),
     permissions: new Map(),
     events: [],
+    refreshTokens: [],
   };
 }
 
@@ -237,10 +287,12 @@ describe('OtpRpcHandlers — auth.otp.request', () => {
 describe('OtpRpcHandlers — auth.otp.verify', () => {
   let db: FakeDb;
   let tokens: ReturnType<typeof makeTokens>;
+  let sessions: ReturnType<typeof makeSessions>;
 
   beforeEach(() => {
     db = adminDb();
     tokens = makeTokens();
+    sessions = makeSessions();
   });
 
   function make(
@@ -256,13 +308,14 @@ describe('OtpRpcHandlers — auth.otp.verify', () => {
       ),
       otpConfig,
       tokens,
+      sessions,
       publishOtp: publish,
       ...(overrides.logger ? { logger: overrides.logger } : {}),
     });
     return { handlers, publish };
   }
 
-  it('verifies ok, activates PENDING→ACTIVE and returns a bearer token', async () => {
+  it('verifies ok, activates PENDING→ACTIVE and returns the token pair', async () => {
     const pending: UserRow = {
       id: '018f0000-0000-7cc2-9d3e-000000000002',
       email: 'newbie@bkdash.local',
@@ -283,6 +336,7 @@ describe('OtpRpcHandlers — auth.otp.verify', () => {
       ok: true,
       tokenType: 'Bearer',
       expiresInSeconds: 900,
+      refreshToken: 'refresh.jwt.token',
     });
     expect(pending.status).toBe('ACTIVE');
     expect(pending.emailVerifiedAt).toBeInstanceOf(Date);
@@ -292,6 +346,17 @@ describe('OtpRpcHandlers — auth.otp.verify', () => {
     const loginEvent = db.events[1];
     const sid = (loginEvent?.metadata as { sid?: string })?.sid;
     expect(typeof sid).toBe('string');
+
+    // The session opened INSIDE the login transaction: same sid in, one
+    // refresh row created for the pending user.
+    expect(sessions.startSession).toHaveBeenCalledTimes(1);
+    const startInput = vi.mocked(sessions.startSession).mock.calls[0]?.[1] as {
+      userId: string;
+      sid: string;
+    };
+    expect(startInput).toMatchObject({ userId: pending.id, sid });
+    expect(db.refreshTokens).toHaveLength(1);
+    expect(db.refreshTokens[0]).toMatchObject({ userId: pending.id });
 
     const signedClaims = vi.mocked(tokens.sign).mock.calls[0]?.[0] as {
       sub: string;

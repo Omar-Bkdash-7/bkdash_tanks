@@ -39,3 +39,31 @@ export {
   type AuthOtpVerifyResponse,
   type AuthOtpVerifySuccess,
 } from './rpc.js';
+export {
+  AUTH_LOGOUT_RPC,
+  AUTH_REFRESH_RPC,
+  AUTH_REGISTER_RPC,
+  authLogoutMessageSchema,
+  authLogoutResponseSchema,
+  authRefreshMessageSchema,
+  authRefreshResponseSchema,
+  authRegisterMessageSchema,
+  authRegisterResponseSchema,
+  parseLogoutMessage,
+  parseRefreshMessage,
+  parseRegisterMessage,
+  type AuthLogoutMessage,
+  type AuthLogoutResponse,
+  type AuthRefreshMessage,
+  type AuthRefreshResponse,
+  type AuthRegisterMessage,
+  type AuthRegisterResponse,
+} from './rpc.js';
+export {
+  AUTH_SESSION_REVOKED_EVENT,
+  AUTH_USER_REGISTERED_EVENT,
+  authSessionRevokedDataSchema,
+  authUserRegisteredDataSchema,
+  type AuthSessionRevokedData,
+  type AuthUserRegisteredData,
+} from './events.js';

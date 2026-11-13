@@ -1,15 +1,18 @@
 import { z } from 'zod';
 import { loadOtpConfig, type OtpConfig } from './otp.config.js';
 import { loadTokenConfig, type TokenConfig } from '../token/token.config.js';
+import { loadRefreshConfig, type RefreshConfig } from '../session/session.config.js';
 
 /**
- * The runtime environment of the auth service for the M1.4 flows: the OTP
- * policy (Redis-backed), the JWT material and the broker that carries both
- * the login RPC queues and the ephemeral `notification.otp.send` command.
+ * The runtime environment of the auth service for the M1.4/M1.5 flows: the
+ * OTP policy (Redis-backed), the JWT material, the refresh/rotation policy
+ * and the broker that carries the login RPC queues, the ephemeral
+ * `notification.otp.send` command and the outbox-published events.
  */
 export interface AuthRuntimeConfig {
   otp: OtpConfig;
   jwt: TokenConfig;
+  refresh: RefreshConfig;
   rabbitUrl: string;
 }
 
@@ -45,6 +48,7 @@ export function loadAuthRuntimeConfig(
   return Object.freeze({
     otp: loadOtpConfig(env),
     jwt: loadTokenConfig(env),
+    refresh: loadRefreshConfig(env),
     rabbitUrl: parsed.data.AUTH_RABBITMQ_URL,
   });
 }
