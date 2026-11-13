@@ -5,6 +5,11 @@ import {
   AUTH_OTP_VERIFY_RPC,
   AUTH_REFRESH_RPC,
   AUTH_REGISTER_RPC,
+  AUTH_USER_CREATE_RPC,
+  AUTH_USER_SET_PERMISSIONS_RPC,
+  AUTH_USER_SET_STATUS_RPC,
+  AUTH_USERS_BY_PERMISSION_RPC,
+  AUTH_USERS_LIST_RPC,
   authLogoutMessageSchema,
   authLogoutResponseSchema,
   authOtpRequestMessageSchema,
@@ -15,13 +20,31 @@ import {
   authRefreshResponseSchema,
   authRegisterMessageSchema,
   authRegisterResponseSchema,
+  authUserCreateMessageSchema,
+  authUserCreateResponseSchema,
+  authUserSetPermissionsMessageSchema,
+  authUserSetPermissionsResponseSchema,
+  authUserSetStatusMessageSchema,
+  authUserSetStatusResponseSchema,
+  authUserSummarySchema,
+  authUsersByPermissionMessageSchema,
+  authUsersByPermissionResponseSchema,
+  authUsersListMessageSchema,
+  authUsersListResponseSchema,
 } from './rpc.js';
 import {
   AUTH_SESSION_REVOKED_EVENT,
+  AUTH_USER_CREATED_EVENT,
   AUTH_USER_REGISTERED_EVENT,
+  AUTH_USER_STATUS_CHANGED_EVENT,
   authSessionRevokedDataSchema,
+  authUserCreatedDataSchema,
   authUserRegisteredDataSchema,
+  authUserStatusChangedDataSchema,
 } from './events.js';
+
+const ACTOR = { actor: { userId: '018f0000-0000-7cc2-9d3e-000000000001' } };
+const TARGET_ID = '018f0000-0000-7cc2-9d3e-000000000002';
 describe('auth OTP RPC messages', () => {
   it('the message names are the queue names', () => {
     expect(AUTH_OTP_REQUEST_RPC).toBe('auth.otp.request');
@@ -342,5 +365,282 @@ describe('auth catalog events (M1.5)', () => {
       }).success,
     ).toBe(false);
     expect(authSessionRevokedDataSchema.safeParse({}).success).toBe(false);
+  });
+});
+
+describe('auth user-management RPC messages (M1.6)', () => {
+  it('the message names are the queue names (catalog naming)', () => {
+    expect(AUTH_USER_CREATE_RPC).toBe('auth.user.create');
+    expect(AUTH_USER_SET_PERMISSIONS_RPC).toBe('auth.user.set-permissions');
+    expect(AUTH_USER_SET_STATUS_RPC).toBe('auth.user.set-status');
+    expect(AUTH_USERS_LIST_RPC).toBe('auth.users.list');
+    expect(AUTH_USERS_BY_PERMISSION_RPC).toBe('auth.users.by-permission');
+  });
+
+  it('create STAFF: defaults, permission shape and the ADMIN refinement', () => {
+    const parsed = authUserCreateMessageSchema.parse({
+      ...ACTOR,
+      email: 'staff@bkdash.local',
+      phone: '+9647701234568',
+      fullName: 'Staff Member',
+      permissions: ['sales:read', 'inventory:read'],
+    });
+    expect(parsed.role).toBe('STAFF'); // the default
+    expect(parsed.permissions).toEqual(['sales:read', 'inventory:read']);
+
+    // The wire shape is `module:action`, ≤ 60 chars.
+    expect(
+      authUserCreateMessageSchema.safeParse({
+        ...ACTOR,
+        email: 'x@example.com',
+        phone: '+9647701234568',
+        fullName: 'X',
+        permissions: ['Sales:read'],
+      }).success,
+    ).toBe(false);
+
+    // ADMIN holds the catalog implicitly — explicit permissions are nonsense.
+    expect(
+      authUserCreateMessageSchema.safeParse({
+        ...ACTOR,
+        email: 'x@example.com',
+        phone: '+9647701234568',
+        fullName: 'X',
+        role: 'ADMIN',
+        permissions: ['sales:read'],
+      }).success,
+    ).toBe(false);
+
+    // CUSTOMER accounts self-register — the management RPC creates staff.
+    expect(
+      authUserCreateMessageSchema.safeParse({
+        ...ACTOR,
+        email: 'x@example.com',
+        phone: '+9647701234568',
+        fullName: 'X',
+        role: 'CUSTOMER',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('the create response carries the actor check and typed duplicates', () => {
+    expect(
+      authUserCreateResponseSchema.parse({
+        ok: true,
+        userId: TARGET_ID,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      authUserCreateResponseSchema.parse({
+        ok: false,
+        reason: 'forbidden',
+      }),
+    ).toMatchObject({ ok: false, reason: 'forbidden' });
+    expect(
+      authUserCreateResponseSchema.safeParse({
+        ok: false,
+        reason: 'exploded',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('set-permissions is a full replacement including the empty set', () => {
+    expect(
+      authUserSetPermissionsMessageSchema.parse({
+        ...ACTOR,
+        userId: TARGET_ID,
+        permissions: [],
+      }).permissions,
+    ).toEqual([]);
+    expect(
+      authUserSetPermissionsMessageSchema.safeParse({
+        ...ACTOR,
+        userId: TARGET_ID,
+      }).success,
+    ).toBe(false); // permissions is required — replacement, not patch
+
+    const response = {
+      ok: true,
+      userId: TARGET_ID,
+      permissions: ['sales:read'],
+    } as const;
+    expect(authUserSetPermissionsResponseSchema.parse(response)).toMatchObject({
+      ok: true,
+    });
+    expect(
+      authUserSetPermissionsResponseSchema.safeParse({
+        ok: false,
+        reason: 'not_staff',
+      }).success,
+    ).toBe(true);
+    expect(
+      authUserSetPermissionsResponseSchema.safeParse({
+        ok: false,
+        reason: 'exploded',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('set-status takes an end state and answers pending_activation', () => {
+    expect(
+      authUserSetStatusMessageSchema.parse({
+        ...ACTOR,
+        userId: TARGET_ID,
+        status: 'SUSPENDED',
+      }).status,
+    ).toBe('SUSPENDED');
+    // PENDING is NOT an end state — activation happens via the first OTP.
+    expect(
+      authUserSetStatusMessageSchema.safeParse({
+        ...ACTOR,
+        userId: TARGET_ID,
+        status: 'PENDING',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      authUserSetStatusResponseSchema.parse({
+        ok: true,
+        userId: TARGET_ID,
+        status: 'SUSPENDED',
+      }),
+    ).toMatchObject({ ok: true, status: 'SUSPENDED' });
+    expect(
+      authUserSetStatusResponseSchema.safeParse({
+        ok: false,
+        reason: 'pending_activation',
+      }).success,
+    ).toBe(true);
+    expect(
+      authUserSetStatusResponseSchema.safeParse({
+        ok: false,
+        reason: 'exploded',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('users.list paginates and the summary carries the effective permission set', () => {
+    const parsed = authUsersListMessageSchema.parse({ ...ACTOR });
+    expect(parsed).toMatchObject({ limit: 20, offset: 0 });
+    expect(
+      authUsersListMessageSchema.safeParse({
+        ...ACTOR,
+        limit: 101,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      authUserSummarySchema.parse({
+        id: TARGET_ID,
+        email: 'staff@bkdash.local',
+        phone: '+9647701234568',
+        fullName: 'Staff Member',
+        role: 'STAFF',
+        status: 'ACTIVE',
+        locale: 'ar',
+        permissions: ['sales:read'],
+      }),
+    ).toMatchObject({ role: 'STAFF' });
+    // Unknown enum values fail.
+    expect(
+      authUserSummarySchema.safeParse({
+        id: TARGET_ID,
+        email: 's@example.com',
+        phone: '+1555000000001',
+        fullName: 'X',
+        role: 'SUPERUSER',
+        status: 'ACTIVE',
+        locale: 'ar',
+        permissions: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      authUsersListResponseSchema.parse({
+        ok: true,
+        users: [],
+        total: 0,
+        limit: 20,
+        offset: 0,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      authUsersListResponseSchema.safeParse({ ok: false, reason: 'exploded' })
+        .success,
+    ).toBe(false);
+  });
+
+  it('by-permission is actor-less and answers the email list', () => {
+    expect(
+      authUsersByPermissionMessageSchema.parse({
+        permission: 'sales:read',
+      }).permission,
+    ).toBe('sales:read');
+    expect(
+      authUsersByPermissionMessageSchema.safeParse({
+        permission: 'sales:read',
+        actor: ACTOR.actor,
+      }).success,
+    ).toBe(false); // .strict() — no actor on a service-to-service read
+
+    expect(
+      authUsersByPermissionResponseSchema.parse({
+        ok: true,
+        permission: 'sales:read',
+        emails: ['staff@bkdash.local'],
+      }),
+    ).toMatchObject({ ok: true, emails: ['staff@bkdash.local'] });
+    expect(
+      authUsersByPermissionResponseSchema.safeParse({
+        ok: true,
+        permission: 'sales:read',
+        emails: [],
+        userIds: ['x'],
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe('auth catalog events (M1.6)', () => {
+  it('the names follow the catalog rows', () => {
+    expect(AUTH_USER_CREATED_EVENT).toBe('auth.user.created.v1');
+    expect(AUTH_USER_STATUS_CHANGED_EVENT).toBe('auth.user.status-changed.v1');
+  });
+
+  it('auth.user.created data is exactly the invitation fields', () => {
+    const data = {
+      userId: TARGET_ID,
+      email: 'staff@bkdash.local',
+      role: 'STAFF',
+      locale: 'en',
+    } as const;
+    expect(authUserCreatedDataSchema.parse(data)).toEqual(data);
+    // The catalog row has NO fullName/phone — a producer adding them is a
+    // contract violation.
+    expect(
+      authUserCreatedDataSchema.safeParse({
+        ...data,
+        fullName: 'Staff Member',
+      }).success,
+    ).toBe(false);
+    expect(
+      authUserCreatedDataSchema.safeParse({ ...data, role: 'CUSTOMER' })
+        .success,
+    ).toBe(true); // the enum is the users-table set
+  });
+
+  it('auth.user.status-changed data carries the transition', () => {
+    const data = { userId: TARGET_ID, from: 'ACTIVE', to: 'SUSPENDED' } as const;
+    expect(authUserStatusChangedDataSchema.parse(data)).toEqual(data);
+    expect(
+      authUserStatusChangedDataSchema.safeParse({
+        userId: TARGET_ID,
+        from: 'PENDING',
+        to: 'BANNED',
+      }).success,
+    ).toBe(false);
+    expect(
+      authUserStatusChangedDataSchema.safeParse({ userId: TARGET_ID }).success,
+    ).toBe(false);
   });
 });

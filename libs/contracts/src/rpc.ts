@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { userRoleSchema, userStatusSchema } from './events.js';
 
 /**
  * The auth login RPC messages (docs/tasks/m1.md M1.4): `auth.otp.request`
@@ -218,4 +219,241 @@ export function parseRefreshMessage(value: unknown): AuthRefreshMessage {
 
 export function parseLogoutMessage(value: unknown): AuthLogoutMessage {
   return authLogoutMessageSchema.parse(value);
+}
+
+/*
+ * ─── M1.6: user and permission management (ADMIN only) ─────────────────────
+ */
+
+/** Queue names — the message name IS the queue name (RPC convention). */
+export const AUTH_USER_CREATE_RPC = 'auth.user.create';
+export const AUTH_USER_SET_PERMISSIONS_RPC = 'auth.user.set-permissions';
+export const AUTH_USER_SET_STATUS_RPC = 'auth.user.set-status';
+export const AUTH_USERS_LIST_RPC = 'auth.users.list';
+/** Named in the catalog (12-events.md): notification to auth. */
+export const AUTH_USERS_BY_PERMISSION_RPC = 'auth.users.by-permission';
+
+/** A catalog permission string on the wire (`module:action`, ≤ 60 chars).
+ * Catalog MEMBERSHIP is validated by the handler against the shared
+ * `@bkdash/common` catalog — the single source of truth lives there, and
+ * this contracts library stays free of it. */
+export const permissionWireSchema = z
+  .string()
+  .regex(/^[a-z]+:[a-z-]+$/, 'must be `module:action` (e.g. sales:read)')
+  .max(60);
+
+/** Who performs a management RPC — auth re-verifies the role from its OWN
+ * database on every call (the broker is not a trust boundary). */
+const actorField = z.object({ userId: z.uuid() }).strict();
+
+/**
+ * Creates a STAFF (or ADMIN) account: PENDING until the first successful
+ * OTP (rule 6). ADMIN holds the whole catalog implicitly, so explicit
+ * `permissions` are a STAFF-only concept — the refinement rejects the
+ * combination up front.
+ */
+export const authUserCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    email: z.email().max(254),
+    phone: z.string().regex(E164_PATTERN, 'must be E.164 (e.g. +9647701234567)'),
+    fullName: z.string().trim().min(1).max(120),
+    role: z.enum(['ADMIN', 'STAFF']).default('STAFF'),
+    /** Language of messages; the users row defaults to `ar`. */
+    locale: z.enum(['ar', 'en']).optional(),
+    /** STAFF only — granted to the new account verbatim. */
+    permissions: z.array(permissionWireSchema).max(30).optional(),
+    ...requestContext,
+  })
+  .strict()
+  .refine(
+    (message) => message.role !== 'ADMIN' || !message.permissions?.length,
+    'permissions apply to STAFF only — ADMIN holds the catalog implicitly',
+  );
+
+export type AuthUserCreateMessage = z.infer<typeof authUserCreateMessageSchema>;
+
+/** The same typed duplicate answers as self-registration, plus the actor
+ * check: only an ACTIVE ADMIN manages users (auth re-verifies from the DB). */
+export const authUserCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), userId: z.uuid() }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['forbidden', 'duplicate_email', 'duplicate_phone']),
+    })
+    .strict(),
+]);
+
+export type AuthUserCreateResponse = z.infer<typeof authUserCreateResponseSchema>;
+
+/** FULL replacement of a STAFF account's permission set (an empty array
+ * revokes everything). The response echoes the applied set. */
+export const authUserSetPermissionsMessageSchema = z
+  .object({
+    actor: actorField,
+    userId: z.uuid(),
+    permissions: z.array(permissionWireSchema).max(30),
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthUserSetPermissionsMessage = z.infer<
+  typeof authUserSetPermissionsMessageSchema
+>;
+
+export const authUserSetPermissionsResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      userId: z.uuid(),
+      permissions: z.array(permissionWireSchema),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['forbidden', 'not_found', 'not_staff']),
+    })
+    .strict(),
+]);
+
+export type AuthUserSetPermissionsResponse = z.infer<
+  typeof authUserSetPermissionsResponseSchema
+>;
+
+/** Desired END state: `SUSPENDED` revokes every live session of the user
+ * (through the outbox, with the events); `ACTIVE` re-activates a suspended
+ * one. A PENDING user can only be activated by the first successful OTP
+ * (rule 6) — answering `pending_activation`. Idempotent: the end state
+ * already held answers `{ ok: true }` without events. */
+export const authUserSetStatusMessageSchema = z
+  .object({
+    actor: actorField,
+    userId: z.uuid(),
+    status: z.enum(['ACTIVE', 'SUSPENDED']),
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthUserSetStatusMessage = z.infer<
+  typeof authUserSetStatusMessageSchema
+>;
+
+export const authUserSetStatusResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      userId: z.uuid(),
+      status: z.enum(['ACTIVE', 'SUSPENDED']),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['forbidden', 'not_found', 'pending_activation']),
+    })
+    .strict(),
+]);
+
+export type AuthUserSetStatusResponse = z.infer<
+  typeof authUserSetStatusResponseSchema
+>;
+
+/** Paged listing for an admin UI. Defaults: newest first, 20 per page. */
+export const authUsersListMessageSchema = z
+  .object({
+    actor: actorField,
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+    role: userRoleSchema.optional(),
+    status: userStatusSchema.optional(),
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthUsersListMessage = z.infer<typeof authUsersListMessageSchema>;
+
+/** One listed user. `permissions` is the EFFECTIVE set: empty for ADMIN
+ * (implicit catalog) and CUSTOMER (none), the rows for STAFF. */
+export const authUserSummarySchema = z
+  .object({
+    id: z.uuid(),
+    email: z.string().max(254),
+    phone: z.string().max(20),
+    fullName: z.string().min(1).max(120),
+    role: userRoleSchema,
+    status: userStatusSchema,
+    locale: z.enum(['ar', 'en']),
+    permissions: z.array(permissionWireSchema),
+  })
+  .strict();
+
+export type AuthUserSummary = z.infer<typeof authUserSummarySchema>;
+
+export const authUsersListResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      users: z.array(authUserSummarySchema),
+      total: z.number().int().min(0),
+      limit: z.number().int().min(1).max(100),
+      offset: z.number().int().min(0),
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('forbidden') }).strict(),
+]);
+
+export type AuthUsersListResponse = z.infer<typeof authUsersListResponseSchema>;
+
+/**
+ * Service-to-service (`notification to auth`, 12-events.md): the email
+ * addresses of ACTIVE holders of a permission — STAFF by explicit row,
+ * ADMIN implicitly. NO actor: this is a broker-internal read, not user
+ * management.
+ */
+export const authUsersByPermissionMessageSchema = z
+  .object({ permission: permissionWireSchema })
+  .strict();
+
+export type AuthUsersByPermissionMessage = z.infer<
+  typeof authUsersByPermissionMessageSchema
+>;
+
+export const authUsersByPermissionResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    permission: permissionWireSchema,
+    emails: z.array(z.string().max(254)),
+  })
+  .strict();
+
+export type AuthUsersByPermissionResponse = z.infer<
+  typeof authUsersByPermissionResponseSchema
+>;
+
+export function parseUserCreateMessage(value: unknown): AuthUserCreateMessage {
+  return authUserCreateMessageSchema.parse(value);
+}
+
+export function parseUserSetPermissionsMessage(
+  value: unknown,
+): AuthUserSetPermissionsMessage {
+  return authUserSetPermissionsMessageSchema.parse(value);
+}
+
+export function parseUserSetStatusMessage(
+  value: unknown,
+): AuthUserSetStatusMessage {
+  return authUserSetStatusMessageSchema.parse(value);
+}
+
+export function parseUsersListMessage(value: unknown): AuthUsersListMessage {
+  return authUsersListMessageSchema.parse(value);
+}
+
+export function parseUsersByPermissionMessage(
+  value: unknown,
+): AuthUsersByPermissionMessage {
+  return authUsersByPermissionMessageSchema.parse(value);
 }

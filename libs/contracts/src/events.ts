@@ -36,3 +36,43 @@ export const authSessionRevokedDataSchema = z.union([
 ]);
 
 export type AuthSessionRevokedData = z.infer<typeof authSessionRevokedDataSchema>;
+
+/** Staff/admin account created by an ADMIN (M1.6) — consumer: notification. */
+export const AUTH_USER_CREATED_EVENT = 'auth.user.created.v1';
+
+/** The closed role set of the users table (docs/design/04-auth.md). */
+export const userRoleSchema = z.enum(['ADMIN', 'STAFF', 'CUSTOMER']);
+
+/** The closed status set of the users table. */
+export const userStatusSchema = z.enum(['PENDING', 'ACTIVE', 'SUSPENDED']);
+
+/**
+ * Data of the catalog row: `userId, email, role, locale (staff invitation)`.
+ * Deliberately NO fullName/phone — the invitation email needs the address
+ * and the language only.
+ */
+export const authUserCreatedDataSchema = z
+  .object({
+    userId: z.uuid(),
+    email: z.string().max(254),
+    role: userRoleSchema,
+    locale: z.enum(['ar', 'en']),
+  })
+  .strict();
+
+export type AuthUserCreatedData = z.infer<typeof authUserCreatedDataSchema>;
+
+/** Status transitions (M1.6 suspend/activate) — consumers: sales, gateway. */
+export const AUTH_USER_STATUS_CHANGED_EVENT = 'auth.user.status-changed.v1';
+
+export const authUserStatusChangedDataSchema = z
+  .object({
+    userId: z.uuid(),
+    from: userStatusSchema,
+    to: userStatusSchema,
+  })
+  .strict();
+
+export type AuthUserStatusChangedData = z.infer<
+  typeof authUserStatusChangedDataSchema
+>;
