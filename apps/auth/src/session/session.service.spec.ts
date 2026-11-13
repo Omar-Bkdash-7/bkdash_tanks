@@ -83,12 +83,18 @@ function makePrisma(db: Db): unknown {
         return args.data;
       },
       updateMany: async (args: {
-        where: { id?: string; familyId?: string; revokedAt?: null };
+        where: { id?: string; userId?: string; familyId?: string; revokedAt?: null };
         data: Record<string, unknown>;
       }) => {
         let count = 0;
         for (const row of db.refreshTokens) {
           if (args.where.id !== undefined && row.id !== args.where.id) continue;
+          if (
+            args.where.userId !== undefined &&
+            row.userId !== args.where.userId
+          ) {
+            continue;
+          }
           if (
             args.where.familyId !== undefined &&
             row.familyId !== args.where.familyId
@@ -363,5 +369,47 @@ describe('SessionService', () => {
     expect(db.events).toHaveLength(0);
     // A legitimate rotation emits NOTHING through the outbox.
     expect(db.outbox).toHaveLength(0);
+  });
+
+  it('revokeAllSessions (M1.6 suspension) revokes EVERY live row of the user in the caller tx', async () => {
+    // Two families for the user + one of another user.
+    const { sessions } = makeService(db);
+    await sessions.rotate(PRESENTED); // family 1: 2 rows
+    const strangerRow: RefreshRow = {
+      id: '018f0000-0000-7cc2-9d3e-0000000000ff',
+      userId: '018f0000-0000-7cc2-9d3e-0000000000fe',
+      familyId: '018f0000-0000-7cc2-9d3e-0000000000fd',
+      tokenHash: sha256('stranger-token'),
+      revokedAt: null,
+      replacedById: null,
+      lastUsedAt: null,
+    };
+    db.refreshTokens.push(strangerRow);
+
+    const revoked = await sessions.revokeAllSessions(
+      makePrisma(db) as never,
+      USER_ID,
+      { correlationId: 'corr-3', actorId: 'admin-id' },
+    );
+
+    expect(revoked).toBe(1); // only the user's LIVE rows (rotation
+    // already revoked the first; the new one dies here)
+    for (const row of db.refreshTokens) {
+      if (row.userId === USER_ID) {
+        expect(row.revokedAt).toBeInstanceOf(Date);
+      }
+    }
+    expect(strangerRow.revokedAt).toBeNull(); // the stranger: untouched
+    // The user-wide variant of the event, scoped to the user.
+    expect(db.outbox).toHaveLength(1);
+    expect(db.outbox[0]?.envelope.type).toBe(AUTH_SESSION_REVOKED_EVENT);
+    expect(db.outbox[0]?.envelope.data).toEqual({ userId: USER_ID });
+    expect(db.outbox[0]?.envelope.actor).toEqual({ userId: 'admin-id' });
+    expect(db.outbox[0]?.scope).toEqual({
+      aggregateType: 'User',
+      aggregateId: USER_ID,
+    });
+    // The STATUS_CHANGED audit belongs to the CALLER — nothing here.
+    expect(db.events).toHaveLength(0);
   });
 });

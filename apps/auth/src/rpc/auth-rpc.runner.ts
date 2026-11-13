@@ -6,6 +6,11 @@ import {
   AUTH_OTP_VERIFY_RPC,
   AUTH_REFRESH_RPC,
   AUTH_REGISTER_RPC,
+  AUTH_USER_CREATE_RPC,
+  AUTH_USER_SET_PERMISSIONS_RPC,
+  AUTH_USER_SET_STATUS_RPC,
+  AUTH_USERS_BY_PERMISSION_RPC,
+  AUTH_USERS_LIST_RPC,
   OTP_SEND_COMMAND,
   newEventId,
 } from '@bkdash/contracts';
@@ -29,6 +34,7 @@ import { TokenService } from '../token/token.service.js';
 import { OtpRpcHandlers, type OtpCommandPublisher } from './otp-rpc.handlers.js';
 import { RegisterRpcHandlers } from './register-rpc.handlers.js';
 import { SessionRpcHandlers } from './session-rpc.handlers.js';
+import { UserAdminRpcHandlers } from './user-admin-rpc.handlers.js';
 
 /** DI tokens wired by AppModule (the values Nest cannot resolve alone). */
 export const TOKEN_SERVICE = Symbol('bkdash.auth.token.service');
@@ -37,15 +43,17 @@ export const REFRESH_CONFIG = Symbol('bkdash.auth.refresh.config');
 export const AUTH_RPC_RABBIT_URL = Symbol('bkdash.auth.rpc.rabbitUrl');
 
 /**
- * Runs the auth service's five RPC queues for the lifetime of the app
- * (docs/tasks/m1.md M1.4 + M1.5): one amqplib connection at bootstrap —
- * a serving channel for `auth.otp.request` / `auth.otp.verify` /
- * `auth.register` / `auth.refresh` / `auth.logout`, the ephemeral OTP
- * command published through it, and a CONFIRM channel feeding the
- * transactional outbox worker that publishes `auth.user.registered` /
- * `auth.session.revoked` (with broker confirms). A missing broker token
- * makes it all a no-op — bare boots (the generated e2e, unit tests) are
- * legitimate.
+ * Runs the auth service's ten RPC queues for the lifetime of the app
+ * (docs/tasks/m1.md M1.4 + M1.5 + M1.6): one amqplib connection at
+ * bootstrap — a serving channel for the login trio, `auth.register` /
+ * `auth.refresh` / `auth.logout`, the five management queues
+ * (`auth.user.create`, `auth.user.set-permissions`, `auth.user.set-status`,
+ * `auth.users.list`, `auth.users.by-permission`), the ephemeral OTP command
+ * published through it, and a CONFIRM channel feeding the transactional
+ * outbox worker that publishes `auth.user.registered` / `auth.user.created`
+ * / `auth.user.status-changed` / `auth.session.revoked` (with broker
+ * confirms). A missing broker token makes it all a no-op — bare boots (the
+ * generated e2e, unit tests) are legitimate.
  */
 @Injectable()
 export class AuthRpcRunner {
@@ -114,6 +122,12 @@ export class AuthRpcRunner {
       sessions,
       ...(this.logger ? { logger: this.logger } : {}),
     });
+    const userAdminHandlers = new UserAdminRpcHandlers({
+      prisma: this.prisma,
+      sessions,
+      outbox,
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
 
     const server = new RpcServer(channel);
     this.consumerTags.push(
@@ -139,6 +153,31 @@ export class AuthRpcRunner {
     this.consumerTags.push(
       await server.serve(AUTH_LOGOUT_RPC, (raw, ctx) =>
         sessionHandlers.handleLogout(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_USER_CREATE_RPC, (raw, ctx) =>
+        userAdminHandlers.handleCreate(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_USER_SET_PERMISSIONS_RPC, (raw, ctx) =>
+        userAdminHandlers.handleSetPermissions(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_USER_SET_STATUS_RPC, (raw, ctx) =>
+        userAdminHandlers.handleSetStatus(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_USERS_LIST_RPC, (raw, ctx) =>
+        userAdminHandlers.handleList(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_USERS_BY_PERMISSION_RPC, (raw, ctx) =>
+        userAdminHandlers.handleByPermission(raw, ctx),
       ),
     );
 
@@ -175,6 +214,11 @@ export class AuthRpcRunner {
           AUTH_REGISTER_RPC,
           AUTH_REFRESH_RPC,
           AUTH_LOGOUT_RPC,
+          AUTH_USER_CREATE_RPC,
+          AUTH_USER_SET_PERMISSIONS_RPC,
+          AUTH_USER_SET_STATUS_RPC,
+          AUTH_USERS_LIST_RPC,
+          AUTH_USERS_BY_PERMISSION_RPC,
         ],
       },
       'auth.rpc.serving',
