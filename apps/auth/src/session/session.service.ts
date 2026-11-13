@@ -29,6 +29,8 @@ export interface SessionRequestContext {
   userAgent?: string;
   /** The RPC request's correlationId — propagated into emitted events. */
   correlationId?: string;
+  /** The acting user (e.g. the ADMIN suspending someone else). */
+  actorId?: string;
 }
 
 export interface StartedSession {
@@ -353,6 +355,42 @@ export class SessionService {
         { aggregateType: 'User', aggregateId: claims.sub },
       );
     });
+  }
+
+  /**
+   * M1.6 suspension: revokes EVERY live refresh token of the user and
+   * emits `auth.session.revoked { userId }` (the user-wide variant of the
+   * contract) — INSIDE the CALLER's transaction, so the status change and
+   * the revocation commit atomically. The STATUS_CHANGED audit row is the
+   * caller's (the status change owns it); this method owns the revocation
+   * and its event. Returns the number of rows revoked.
+   */
+  async revokeAllSessions(
+    db: Prisma.TransactionClient,
+    userId: string,
+    ctx: SessionRequestContext = {},
+  ): Promise<number> {
+    const now = new Date();
+    const revoked = await db.refreshToken.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    await this.outbox.add(
+      db,
+      makeEventEnvelope({
+        type: AUTH_SESSION_REVOKED_EVENT,
+        version: 1,
+        producer: 'auth',
+        occurredAt: now.toISOString(),
+        correlationId: ctx.correlationId ?? newEventId(),
+        // The ADMIN performed the suspension — the actor is theirs, the
+        // aggregate is the suspended user.
+        actor: ctx.actorId ? { userId: ctx.actorId } : { userId },
+        data: { userId },
+      }),
+      { aggregateType: 'User', aggregateId: userId },
+    );
+    return revoked.count;
   }
 }
 
