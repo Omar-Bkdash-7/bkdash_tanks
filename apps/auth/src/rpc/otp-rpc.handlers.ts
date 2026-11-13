@@ -1,4 +1,3 @@
-import { ALL_PERMISSIONS, type Permission } from '@bkdash/common';
 import {
   newEventId,
   parseOtpRequestMessage,
@@ -9,12 +8,15 @@ import {
   type OtpSendCommand,
 } from '@bkdash/contracts';
 import type { Logger } from 'pino';
+import type { RpcHandlerContext } from '@bkdash/messaging';
 import type { Prisma } from '../generated/prisma/client.js';
 import { normalizeEmail } from '../contact/normalize.js';
 import type { OtpConfig } from '../config/otp.config.js';
 import type { OtpService } from '../otp/otp.service.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import type { TokenService } from '../token/token.service.js';
+import { resolveUserPermissions, type Role } from '../session/permissions.js';
+import type { SessionService } from '../session/session.service.js';
 
 /**
  * The publish side-channel of the ephemeral `notification.otp.send`
@@ -31,6 +33,7 @@ export interface OtpRpcHandlersOptions {
   otp: OtpService;
   otpConfig: OtpConfig;
   tokens: TokenService;
+  sessions: SessionService;
   publishOtp: OtpCommandPublisher;
   logger?: Logger;
 }
@@ -59,6 +62,7 @@ export class OtpRpcHandlers {
   private readonly otp: OtpService;
   private readonly otpConfig: OtpConfig;
   private readonly tokens: TokenService;
+  private readonly sessions: SessionService;
   private readonly publishOtp: OtpCommandPublisher;
   private readonly logger?: Logger;
 
@@ -67,6 +71,7 @@ export class OtpRpcHandlers {
     this.otp = options.otp;
     this.otpConfig = options.otpConfig;
     this.tokens = options.tokens;
+    this.sessions = options.sessions;
     this.publishOtp = options.publishOtp;
     this.logger = options.logger;
   }
@@ -76,7 +81,10 @@ export class OtpRpcHandlers {
    * account and publishes the ephemeral command; every other path answers
    * the same `{ ok: true }`.
    */
-  async handleRequest(raw: unknown): Promise<AuthOtpRequestResponse> {
+  async handleRequest(
+    raw: unknown,
+    ctx: RpcHandlerContext = {},
+  ): Promise<AuthOtpRequestResponse> {
     const message = parseOtpRequestMessage(raw);
     const email = normalizeEmail(message.email);
 
@@ -131,8 +139,12 @@ export class OtpRpcHandlers {
         type: 'OTP_REQUESTED',
         ip: message.ip ?? null,
         userAgent: message.userAgent ?? null,
-        // Counters only — never the code (docs/design/04-auth.md).
-        metadata: { ttlSeconds: this.otpConfig.codeTtlSeconds },
+        // Counters and trace ids only — never the code
+        // (docs/design/04-auth.md).
+        metadata: {
+          ttlSeconds: this.otpConfig.codeTtlSeconds,
+          ...(ctx.correlationId ? { correlationId: ctx.correlationId } : {}),
+        },
       },
     });
 
@@ -147,7 +159,10 @@ export class OtpRpcHandlers {
    * `auth.otp.verify`: claims the code atomically; on success activates
    * PENDING → ACTIVE, audits, and mints the access token.
    */
-  async handleVerify(raw: unknown): Promise<AuthOtpVerifyResponse> {
+  async handleVerify(
+    raw: unknown,
+    ctx: RpcHandlerContext = {},
+  ): Promise<AuthOtpVerifyResponse> {
     const message = parseOtpVerifyMessage(raw);
     const email = normalizeEmail(message.email);
 
@@ -167,7 +182,7 @@ export class OtpRpcHandlers {
       case 'invalid': {
         await this.audit('OTP_FAILED', user.id, email, message, {
           attemptsLeft: verdict.attemptsLeft,
-        });
+        }, ctx.correlationId);
         this.logger?.info(
           {
             rpc: 'auth.otp.verify',
@@ -179,7 +194,7 @@ export class OtpRpcHandlers {
         return { ok: false, reason: 'invalid', attemptsLeft: verdict.attemptsLeft };
       }
       case 'locked': {
-        await this.audit('OTP_LOCKED', user.id, email, message, {});
+        await this.audit('OTP_LOCKED', user.id, email, message, {}, ctx.correlationId);
         this.logger?.warn(
           { rpc: 'auth.otp.verify', outcome: 'locked' },
           'auth.otp.verify.handled',
@@ -194,41 +209,45 @@ export class OtpRpcHandlers {
         return { ok: false, reason: 'not_found' };
       }
       case 'ok': {
-        return this.grantSession(user.id, user.role, user.emailVerifiedAt, email, message);
+        return this.grantSession(user.id, user.role, user.emailVerifiedAt, email, message, ctx);
       }
     }
   }
 
   /**
    * The success path of one verification: activate the account, stamp the
-   * login, write the audit rows in one transaction, resolve the permission
-   * set and mint the token.
+   * login, write the audit rows AND open the session (the first refresh
+   * token) in one transaction, then resolve the permission set and mint
+   * both tokens.
    */
   private async grantSession(
     userId: string,
-    role: 'ADMIN' | 'STAFF' | 'CUSTOMER',
+    role: Role,
     verifiedAt: Date | null,
     email: string,
     message: { ip?: string; userAgent?: string },
+    ctx: RpcHandlerContext = {},
   ): Promise<AuthOtpVerifyResponse> {
     const now = new Date();
-    // The session id of this login (uuid v7, time-ordered). M1.5 binds the
-    // refresh-token family to it; M1.8 revokes it via auth.session.revoked.
+    // The session id of this login (uuid v7, time-ordered). The refresh
+    // family binds to it; M1.8 revokes it via auth.session.revoked.
     const sid = newEventId();
 
-    await this.prisma.$transaction([
+    // ONE transaction: activation + audit + the session's first refresh
+    // row commit atomically (M1.5).
+    const { refreshToken } = await this.prisma.$transaction(async (tx) => {
       // PENDING → ACTIVE on the first successful verification (rule 6);
       // ACTIVE stays ACTIVE. emailVerifiedAt is written once — the first
       // verification is the proof of the address.
-      this.prisma.user.update({
+      await tx.user.update({
         where: { id: userId },
         data: {
           status: 'ACTIVE',
           ...(verifiedAt ? {} : { emailVerifiedAt: now }),
           lastLoginAt: now,
         },
-      }),
-      this.prisma.authEvent.create({
+      });
+      await tx.authEvent.create({
         data: {
           userId,
           email,
@@ -237,20 +256,31 @@ export class OtpRpcHandlers {
           userAgent: message.userAgent ?? null,
           metadata: {},
         },
-      }),
-      this.prisma.authEvent.create({
+      });
+      await tx.authEvent.create({
         data: {
           userId,
           email,
           type: 'LOGIN',
           ip: message.ip ?? null,
           userAgent: message.userAgent ?? null,
-          metadata: { sid },
+          metadata: {
+            sid,
+            ...(ctx.correlationId ? { correlationId: ctx.correlationId } : {}),
+          },
         },
-      }),
-    ]);
+      });
+      return this.sessions.startSession(tx, {
+        userId,
+        sid,
+        ip: message.ip,
+        userAgent: message.userAgent,
+      });
+    });
 
-    const permissions = await this.resolvePermissions(userId, role);
+    // Fresh reads + signing outside the transaction (CPU-bound crypto and
+    // reads never hold row locks).
+    const permissions = await resolveUserPermissions(this.prisma, userId, role);
     const issued = await this.tokens.sign({
       sub: userId,
       role,
@@ -270,27 +300,10 @@ export class OtpRpcHandlers {
     return {
       ok: true,
       accessToken: issued.accessToken,
+      refreshToken,
       tokenType: 'Bearer',
       expiresInSeconds: issued.expiresInSeconds,
     };
-  }
-
-  /** ADMIN holds the catalog implicitly; STAFF its rows; CUSTOMER none. */
-  private async resolvePermissions(
-    userId: string,
-    role: 'ADMIN' | 'STAFF' | 'CUSTOMER',
-  ): Promise<Permission[]> {
-    if (role === 'ADMIN') {
-      return [...ALL_PERMISSIONS];
-    }
-    if (role === 'CUSTOMER') {
-      return [];
-    }
-    const rows = await this.prisma.userPermission.findMany({
-      where: { userId },
-      select: { permission: true },
-    });
-    return rows.map((row) => row.permission as Permission);
   }
 
   private async audit(
@@ -299,6 +312,7 @@ export class OtpRpcHandlers {
     email: string,
     message: { ip?: string; userAgent?: string },
     metadata: Record<string, unknown>,
+    correlationId?: string,
   ): Promise<void> {
     await this.prisma.authEvent.create({
       data: {
@@ -307,7 +321,10 @@ export class OtpRpcHandlers {
         type,
         ip: message.ip ?? null,
         userAgent: message.userAgent ?? null,
-        metadata: metadata as Prisma.InputJsonValue,
+        metadata: {
+          ...metadata,
+          ...(correlationId ? { correlationId } : {}),
+        } as Prisma.InputJsonValue,
       },
     });
   }

@@ -73,10 +73,12 @@ describe('RpcServer', () => {
   });
 
   describe('request processing', () => {
-    let handler: ReturnType<typeof vi.fn<(req: unknown) => Promise<unknown>>>;
+    let handler: ReturnType<
+      typeof vi.fn<(req: unknown, ctx: unknown) => Promise<unknown>>
+    >;
 
     beforeEach(async () => {
-      handler = vi.fn<(req: unknown) => Promise<unknown>>();
+      handler = vi.fn<(req: unknown, ctx: unknown) => Promise<unknown>>();
       await server.serve('test.rpc.queue', handler);
     });
 
@@ -92,7 +94,11 @@ describe('RpcServer', () => {
       consumeCallback(request);
       await new Promise((resolve) => setImmediate(resolve));
 
-      expect(handler).toHaveBeenCalledWith({ data: 'request' });
+      // The handler receives the request AND the trace context.
+      expect(handler).toHaveBeenCalledWith(
+        { data: 'request' },
+        { correlationId: 'corr-123', messageId: undefined },
+      );
       expect(channel.sendToQueue).toHaveBeenCalledWith(
         'reply.queue',
         Buffer.from(JSON.stringify({ result: { data: 'response' } }), 'utf8'),
@@ -116,7 +122,10 @@ describe('RpcServer', () => {
       consumeCallback(request);
       await new Promise((resolve) => setImmediate(resolve));
 
-      expect(handler).toHaveBeenCalledWith({ data: 'request' });
+      expect(handler).toHaveBeenCalledWith(
+        { data: 'request' },
+        { correlationId: 'corr-456', messageId: undefined },
+      );
       expect(channel.sendToQueue).toHaveBeenCalledWith(
         'reply.queue',
         Buffer.from(JSON.stringify({ error: 'Handler failed' }), 'utf8'),

@@ -97,6 +97,66 @@ export class TokenService {
       exp: payload['exp'] ?? 0,
     };
   }
+
+  /**
+   * Mints ONE refresh token (docs/design/04-auth.md session rule 5; the
+   * `refresh_tokens` table of record): a JWT whose `jti` EQUALS the table's
+   * row id, carrying `sub` (the user), `sid` (the session the family
+   * belongs to) and `fam` (the rotation family id). The token itself is
+   * NEVER stored — only its SHA-256 (the `SessionService` hashes it).
+   *
+   * `fam` is deliberately absent from access tokens and `permissions`/
+   * `role` are deliberately absent from refresh tokens: the two token kinds
+   * are distinguishable by their claims alone.
+   */
+  async signRefreshToken(input: {
+    sub: string;
+    sid: string;
+    familyId: string;
+    jti: string;
+    ttlSeconds: number;
+  }): Promise<string> {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    return new SignJWT({
+      sid: input.sid,
+      fam: input.familyId,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: this.config.kid, typ: 'JWT' })
+      .setSubject(input.sub)
+      .setJti(input.jti)
+      .setIssuer(this.config.issuer)
+      .setIssuedAt(nowSeconds)
+      .setExpirationTime(nowSeconds + input.ttlSeconds)
+      .sign(this.privateKey);
+  }
+
+  /**
+   * Verifies a refresh token's signature, expiry, issuer AND the `fam`
+   * claim that only refresh tokens carry (an access token presented to the
+   * rotation endpoint fails here). Returns the verified claims.
+   */
+  async verifyRefreshToken(
+    token: string,
+  ): Promise<{ sub: string; sid: string; familyId: string; jti: string; exp: number }> {
+    const { payload } = await jwtVerify(token, this.publicKey, {
+      algorithms: ['RS256'],
+      issuer: this.config.issuer,
+    });
+
+    const familyId = payload['fam'];
+    if (typeof familyId !== 'string' || familyId.length === 0) {
+      // Not a refresh token (an access token has no `fam`).
+      throw new Error('token is not a refresh token (missing fam claim)');
+    }
+
+    return {
+      sub: zodString(payload['sub']),
+      sid: zodString(payload['sid']),
+      familyId,
+      jti: zodString(payload['jti']),
+      exp: payload['exp'] ?? 0,
+    };
+  }
 }
 
 function zodString(value: unknown): string {

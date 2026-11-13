@@ -1,45 +1,66 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { LOGGER } from '@bkdash/common';
 import {
+  AUTH_LOGOUT_RPC,
   AUTH_OTP_REQUEST_RPC,
   AUTH_OTP_VERIFY_RPC,
+  AUTH_REFRESH_RPC,
+  AUTH_REGISTER_RPC,
   OTP_SEND_COMMAND,
   newEventId,
 } from '@bkdash/contracts';
-import { publishEphemeralCommand, RpcServer } from '@bkdash/messaging';
+import { OutboxService, OutboxWorker } from '@bkdash/outbox';
+import {
+  EventPublisher,
+  RpcServer,
+  setupTopology,
+  publishEphemeralCommand,
+} from '@bkdash/messaging';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import type { OtpConfig } from '../config/otp.config.js';
+import type { RefreshConfig } from '../session/session.config.js';
+import { SessionService } from '../session/session.service.js';
 import { OTP_CONFIG } from '../otp/otp.tokens.js';
 import { OtpService } from '../otp/otp.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TokenService } from '../token/token.service.js';
 import { OtpRpcHandlers, type OtpCommandPublisher } from './otp-rpc.handlers.js';
+import { RegisterRpcHandlers } from './register-rpc.handlers.js';
+import { SessionRpcHandlers } from './session-rpc.handlers.js';
 
 /** DI tokens wired by AppModule (the values Nest cannot resolve alone). */
 export const TOKEN_SERVICE = Symbol('bkdash.auth.token.service');
-/** The RabbitMQ URL serving the `auth.otp.*` queues (optional → brokerless). */
+export const REFRESH_CONFIG = Symbol('bkdash.auth.refresh.config');
+/** The RabbitMQ URL serving the `auth.*` queues (optional → brokerless). */
 export const AUTH_RPC_RABBIT_URL = Symbol('bkdash.auth.rpc.rabbitUrl');
 
 /**
- * Runs the `auth.otp.request` / `auth.otp.verify` RPC queues for the
- * lifetime of the app (docs/tasks/m1.md M1.4): one amqplib connection +
- * channel at bootstrap, `RpcServer.serve` per queue, and the ephemeral OTP
- * command published through the same channel. A missing broker token makes
- * it a no-op — bare boots (the generated e2e, unit tests) are legitimate.
+ * Runs the auth service's five RPC queues for the lifetime of the app
+ * (docs/tasks/m1.md M1.4 + M1.5): one amqplib connection at bootstrap —
+ * a serving channel for `auth.otp.request` / `auth.otp.verify` /
+ * `auth.register` / `auth.refresh` / `auth.logout`, the ephemeral OTP
+ * command published through it, and a CONFIRM channel feeding the
+ * transactional outbox worker that publishes `auth.user.registered` /
+ * `auth.session.revoked` (with broker confirms). A missing broker token
+ * makes it all a no-op — bare boots (the generated e2e, unit tests) are
+ * legitimate.
  */
 @Injectable()
 export class AuthRpcRunner {
   private connection?: ChannelModel;
   private channel?: Channel;
+  private eventsChannel?: amqp.ConfirmChannel;
   private consumerTags: string[] = [];
+  private outboxWorker?: OutboxWorker;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly otp: OtpService,
     @Inject(OTP_CONFIG) private readonly otpConfig: OtpConfig,
     @Inject(TOKEN_SERVICE) private readonly tokens: TokenService,
+    @Inject(REFRESH_CONFIG) private readonly refreshConfig: RefreshConfig,
     @Optional() @Inject(AUTH_RPC_RABBIT_URL)
     private readonly rabbitUrl?: string,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
@@ -67,30 +88,102 @@ export class AuthRpcRunner {
       });
     };
 
-    const handlers = new OtpRpcHandlers({
+    const outbox = new OutboxService();
+    const sessions = new SessionService({
+      prisma: this.prisma,
+      tokens: this.tokens,
+      refreshConfig: this.refreshConfig,
+      outbox,
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
+    const otpHandlers = new OtpRpcHandlers({
       prisma: this.prisma,
       otp: this.otp,
       otpConfig: this.otpConfig,
       tokens: this.tokens,
+      sessions,
       publishOtp,
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
+    const registerHandlers = new RegisterRpcHandlers({
+      prisma: this.prisma,
+      outbox,
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
+    const sessionHandlers = new SessionRpcHandlers({
+      sessions,
       ...(this.logger ? { logger: this.logger } : {}),
     });
 
     const server = new RpcServer(channel);
     this.consumerTags.push(
-      await server.serve(AUTH_OTP_REQUEST_RPC, (raw) => handlers.handleRequest(raw)),
+      await server.serve(AUTH_OTP_REQUEST_RPC, (raw, ctx) =>
+        otpHandlers.handleRequest(raw, ctx),
+      ),
     );
     this.consumerTags.push(
-      await server.serve(AUTH_OTP_VERIFY_RPC, (raw) => handlers.handleVerify(raw)),
+      await server.serve(AUTH_OTP_VERIFY_RPC, (raw, ctx) =>
+        otpHandlers.handleVerify(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_REGISTER_RPC, (raw, ctx) =>
+        registerHandlers.handleRegister(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_REFRESH_RPC, (raw, ctx) =>
+        sessionHandlers.handleRefresh(raw, ctx),
+      ),
+    );
+    this.consumerTags.push(
+      await server.serve(AUTH_LOGOUT_RPC, (raw, ctx) =>
+        sessionHandlers.handleLogout(raw, ctx),
+      ),
     );
 
+    // The outbox side: assert the events exchange (idempotent), then publish
+    // due rows on a CONFIRM channel — the worker resolves per-row only after
+    // the broker confirms.
+    this.eventsChannel = await this.connection.createConfirmChannel();
+    this.eventsChannel.on('error', (err: Error) => {
+      this.logger?.error({ err: err.message }, 'auth.outbox.channel_error');
+    });
+    await setupTopology(this.eventsChannel, { bindings: [] });
+    const publisher = new EventPublisher({ channel: this.eventsChannel });
+    this.outboxWorker = new OutboxWorker({
+      client: this.prisma,
+      publisher,
+      ...(this.logger
+        ? {
+            onError: (error: unknown) => {
+              this.logger?.error(
+                { err: error instanceof Error ? error.message : String(error) },
+                'auth.outbox.worker_error',
+              );
+            },
+          }
+        : {}),
+    });
+    this.outboxWorker.start();
+
     this.logger?.info(
-      { queues: [AUTH_OTP_REQUEST_RPC, AUTH_OTP_VERIFY_RPC] },
+      {
+        queues: [
+          AUTH_OTP_REQUEST_RPC,
+          AUTH_OTP_VERIFY_RPC,
+          AUTH_REGISTER_RPC,
+          AUTH_REFRESH_RPC,
+          AUTH_LOGOUT_RPC,
+        ],
+      },
       'auth.rpc.serving',
     );
   }
 
   async onApplicationShutdown(): Promise<void> {
+    await this.outboxWorker?.stop().catch(() => undefined);
+    this.outboxWorker = undefined;
     for (const tag of this.consumerTags) {
       await this.channel?.cancel(tag).catch(() => undefined);
     }
@@ -101,6 +194,7 @@ export class AuthRpcRunner {
       this.channel?.close().catch(() => undefined),
       new Promise((resolve) => setTimeout(resolve, 1_000)),
     ]);
+    await this.eventsChannel?.close().catch(() => undefined);
     await this.connection?.close().catch(() => undefined);
   }
 }

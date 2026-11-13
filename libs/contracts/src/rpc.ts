@@ -65,13 +65,15 @@ export const authOtpVerifyMessageSchema = z
 
 export type AuthOtpVerifyMessage = z.infer<typeof authOtpVerifyMessageSchema>;
 
-/** Success: a bearer access token the gateway verifies locally. */
+/** Success: a bearer access token the gateway verifies locally, plus the
+ * refresh token that opens the session's rotation family (M1.5). */
 export const authOtpVerifySuccessSchema = z
   .object({
     ok: z.literal(true),
     accessToken: z.string().min(1),
+    refreshToken: z.string().min(1),
     tokenType: z.literal('Bearer'),
-    /** Seconds the token lives (10-15 minutes per design rule 4). */
+    /** Seconds the ACCESS token lives (10-15 minutes per design rule 4). */
     expiresInSeconds: z.number().int().min(1),
   })
   .strict();
@@ -101,4 +103,119 @@ export function parseOtpRequestMessage(value: unknown): AuthOtpRequestMessage {
 
 export function parseOtpVerifyMessage(value: unknown): AuthOtpVerifyMessage {
   return authOtpVerifyMessageSchema.parse(value);
+}
+
+/*
+ * ─── M1.5: registration, refresh and logout ────────────────────────────────
+ */
+
+/** Queue names — the message name IS the queue name (RPC convention). */
+export const AUTH_REGISTER_RPC = 'auth.register';
+export const AUTH_REFRESH_RPC = 'auth.refresh';
+export const AUTH_LOGOUT_RPC = 'auth.logout';
+
+/** ITU-T E.164: "+" then 1–15 digits, first digit 1–9. */
+const E164_PATTERN = /^\+[1-9]\d{1,14}$/;
+
+export const authRegisterMessageSchema = z
+  .object({
+    email: z.email().max(254),
+    phone: z.string().regex(E164_PATTERN, 'must be E.164 (e.g. +9647701234567)'),
+    fullName: z.string().trim().min(1).max(120),
+    /** Language of messages; the users row defaults to `ar`. */
+    locale: z.enum(['ar', 'en']).optional(),
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthRegisterMessage = z.infer<typeof authRegisterMessageSchema>;
+
+/**
+ * Success carries the created user's id (a CUSTOMER in PENDING, activated by
+ * the first successful OTP — rule 6). A duplicate email or phone is a typed
+ * failure, not a transport error: the caller can render a field-level
+ * message (the M1.5 verify item demands a CLEAR error).
+ */
+export const authRegisterResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), userId: z.uuid() })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['duplicate_email', 'duplicate_phone']),
+    })
+    .strict(),
+]);
+
+export type AuthRegisterResponse = z.infer<typeof authRegisterResponseSchema>;
+
+/**
+ * The presented refresh token rides the message in full (the server stores
+ * only its SHA-256); size-capped to keep a hostile queue payload bounded.
+ */
+const refreshTokenField = z.string().min(20).max(2_000);
+
+export const authRefreshMessageSchema = z
+  .object({
+    refreshToken: refreshTokenField,
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthRefreshMessage = z.infer<typeof authRefreshMessageSchema>;
+
+/**
+ * Success rotates the family: a NEW refresh token rides back with the fresh
+ * access token. `revoked` means the presented token was already rotated or
+ * revoked — possible theft, the whole family has been revoked (rule 5).
+ */
+export const authRefreshResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      accessToken: z.string().min(1),
+      refreshToken: z.string().min(1),
+      tokenType: z.literal('Bearer'),
+      expiresInSeconds: z.number().int().min(1),
+    })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['invalid', 'revoked']) })
+    .strict(),
+]);
+
+export type AuthRefreshResponse = z.infer<typeof authRefreshResponseSchema>;
+
+export const authLogoutMessageSchema = z
+  .object({
+    refreshToken: refreshTokenField,
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthLogoutMessage = z.infer<typeof authLogoutMessageSchema>;
+
+/**
+ * The constant logout response (the OTP rule 3 discipline applied to
+ * logouts): whether the token was valid, already rotated or unknown, the
+ * answer is `{ ok: true }` — logout is idempotent and must not leak session
+ * state. The `auth.session.revoked` event is the real result.
+ */
+export const authLogoutResponseSchema = z
+  .object({ ok: z.literal(true) })
+  .strict();
+
+export type AuthLogoutResponse = z.infer<typeof authLogoutResponseSchema>;
+
+export function parseRegisterMessage(value: unknown): AuthRegisterMessage {
+  return authRegisterMessageSchema.parse(value);
+}
+
+export function parseRefreshMessage(value: unknown): AuthRefreshMessage {
+  return authRefreshMessageSchema.parse(value);
+}
+
+export function parseLogoutMessage(value: unknown): AuthLogoutMessage {
+  return authLogoutMessageSchema.parse(value);
 }
