@@ -60,6 +60,11 @@ export {
   type AuthRegisterResponse,
 } from './rpc.js';
 export {
+  accessTokenClaimsSchema,
+  parseAccessTokenClaims,
+  type AccessTokenClaims,
+} from './jwt.js';
+export {
   AUTH_USER_CREATE_RPC,
   AUTH_USER_SET_PERMISSIONS_RPC,
   AUTH_USER_SET_STATUS_RPC,
@@ -109,4 +114,5 @@ export {
   type AuthUserCreatedData,
   type AuthUserRegisteredData,
   type AuthUserStatusChangedData,
+  type UserRole,
 } from './events.js';
