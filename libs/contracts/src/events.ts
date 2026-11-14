@@ -43,6 +43,9 @@ export const AUTH_USER_CREATED_EVENT = 'auth.user.created.v1';
 /** The closed role set of the users table (docs/design/04-auth.md). */
 export const userRoleSchema = z.enum(['ADMIN', 'STAFF', 'CUSTOMER']);
 
+/** The role values, for consumers typing claims and role metadata. */
+export type UserRole = z.infer<typeof userRoleSchema>;
+
 /** The closed status set of the users table. */
 export const userStatusSchema = z.enum(['PENDING', 'ACTIVE', 'SUSPENDED']);
 
