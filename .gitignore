@@ -63,6 +63,10 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 # type-checks). Pattern: docs/adr/002-prisma-pattern.md
 /apps/*/src/generated/
 
+# Kubernetes development secrets — generated from secrets.example.yaml by
+# `npm run k8s:up`; only the example is versioned (docs/adr/019-*).
+/deploy/k8s/overlays/dev/secrets.yaml
+
 # Project kit (kept from the initial repository setup)
 .kiro
 docs/

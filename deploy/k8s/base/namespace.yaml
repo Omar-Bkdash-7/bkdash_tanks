@@ -1,0 +1,12 @@
+# The bkdash namespace every workload of the platform lives in (M1.11).
+#
+# Separate from `default` on purpose: the overlay can then be deleted as one
+# unit, and M6's NetworkPolicies get a namespace to deny by default.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bkdash
+  labels:
+    app.kubernetes.io/part-of: bkdash
+    # The development cluster runs on kind, so nothing here is production.
+    bkdash.io/stage: development
