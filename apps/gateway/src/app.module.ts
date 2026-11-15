@@ -24,6 +24,9 @@ import { RolesGuard } from './auth/roles.guard.js';
 import type { GatewayAuthConfig } from './auth/gateway-auth.config.js';
 import type { GatewayRuntimeConfig } from './gateway-runtime.config.js';
 import { AppController } from './app.controller.js';
+import { AuthController } from './identity/auth.controller.js';
+import { AuthRpcClient } from './identity/auth-rpc.client.js';
+import { UsersController } from './identity/users.controller.js';
 import {
   GatewayThrottlerGuard,
   buildThrottlerOptions,
@@ -33,6 +36,7 @@ import type { SessionRevocationStore } from './revocation/revocation.store.js';
 import { RedisRevocationStore } from './revocation/redis-revocation.store.js';
 import { SessionRevocationRunner } from './revocation/session-revocation.runner.js';
 import {
+  AUTH_RPC,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
   SESSION_REVOCATIONS,
@@ -40,11 +44,12 @@ import {
 } from './tokens.js';
 
 /**
- * The gateway (docs/tasks/m1.md M1.7 + M1.8): the ONLY REST entry of bkdash.
- * It verifies JWTs locally with the auth public key — it has NO database
- * and registers NO readiness indicator (docs/design/16-libs.md) — and since
- * M1.8 it rate-limits through a SHARED Redis store and rejects sessions
- * revoked via `auth.session.revoked`.
+ * The gateway (docs/tasks/m1.md M1.7 + M1.8 + M1.9): the ONLY REST entry of
+ * bkdash. It verifies JWTs locally with the auth public key — it has NO
+ * database and registers NO readiness indicator (docs/design/16-libs.md) —
+ * rate-limits through a SHARED Redis store, rejects sessions revoked via
+ * `auth.session.revoked`, and since M1.9 exposes the identity surface
+ * (`/v1/auth/*`, `/v1/users/*`) as RPC calls into auth.
  *
  * The security stack is global by construction: JwtAuthGuard →
  * GatewayThrottlerGuard → RolesGuard → PermissionsGuard run on EVERY route
@@ -116,6 +121,11 @@ export class AppModule implements NestModule {
       RolesGuard,
       PermissionsGuard,
       SessionRevocationRunner,
+      // M1.9: the identity routes' door to auth. Registered as the class so
+      // its bootstrap/shutdown hooks own the broker channel, and exposed
+      // under the port token the controllers inject.
+      AuthRpcClient,
+      { provide: AUTH_RPC, useExisting: AuthRpcClient },
       // Global, in this order: identity first (the throttler's per-user
       // scope reads request.auth), then rate limit, then role, then
       // permission — each one narrows what the previous one let in.
@@ -144,7 +154,7 @@ export class AppModule implements NestModule {
           }),
         ),
       ],
-      controllers: [AppController],
+      controllers: [AppController, AuthController, UsersController],
       providers,
     };
   }
