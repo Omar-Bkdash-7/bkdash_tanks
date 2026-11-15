@@ -75,6 +75,38 @@ Port: 1025
 Auth: none
 ```
 
+## Running the applications (M1.10)
+
+The three services run from the repository's one `Dockerfile`, behind the
+`apps` profile — only the gateway is published:
+
+```bash
+# From deploy/compose (builds the images on first run)
+docker compose --profile apps up -d
+
+# From the repository root: the whole M1 login flow over HTTP
+scripts/smoke-m1.sh
+```
+
+| Service | Container | Port | Notes |
+|---------|-----------|------|-------|
+| **gateway** | `bkdash-gateway` | `8080 → 3000` | the only published app port |
+| **auth** | `bkdash-auth` | internal `3000` | RPC over RabbitMQ, Redis, `bkdash_auth` |
+| **notification** | `bkdash-notification` | internal `3000` | consumes `notification.otp.send`, sends through Mailpit |
+| **migrate** | `bkdash-migrate` | — | one-shot: replays the committed migrations of auth + notification, then exits |
+
+`auth` and `notification` start only after `apps-migrate` completes, so a
+fresh volume never serves a query against a missing schema. The `migrate`
+job uses the `migrate` Dockerfile stage because Prisma's CLI is a
+devDependency and the slim runtime image cannot apply migrations.
+
+The JWT pair and the OTP pepper come from `.env` (see `.env.example` for
+the `openssl`/`base64` commands); in a cluster they come from a Secret.
+
+The smoke script drives the real flow — register, OTP request, the code
+read back from the Mailpit API, verify, `/me`, refresh, logout, and a
+refresh that must fail — and exits non-zero on the first surprise.
+
 ## PostgreSQL Databases
 
 The init script (`init-postgres.sh`) automatically creates 8 domain-service databases plus the template app database:
