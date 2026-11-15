@@ -169,6 +169,160 @@ services:
     networks:
       - bkdash-network
 
+  # ============================================
+  # Applications (M1.10 — profile `apps`)
+  # ============================================
+  # The three services run from the repository's ONE Dockerfile (one SERVICE
+  # build argument each) and talk to the infrastructure above by container
+  # name:
+  #
+  #   docker compose --profile apps up -d
+  #   scripts/smoke-m1.sh
+  #
+  # The migration job runs FIRST and to completion: Prisma's CLI is a
+  # devDependency, so the slim runtime image cannot apply migrations — this
+  # job builds the `migrate` stage and replays the committed migrations of
+  # both ledger services through the repo's own loop script.
+  apps-migrate:
+    profiles: ["apps"]
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: migrate
+    image: bkdash/migrate:local
+    container_name: bkdash-migrate
+    restart: "no"
+    command:
+      ["node", "scripts/prisma-loop.mjs", "migrate-deploy", "auth", "notification"]
+    environment:
+      # The loop script maps <SVC>_DATABASE_URL onto the DATABASE_URL the
+      # per-app prisma.config.ts reads (scripts/prisma-loop.mjs).
+      AUTH_DATABASE_URL: postgresql://${AUTH_DB_USER}:${AUTH_DB_PASSWORD}@postgres:5432/${AUTH_DB_NAME}
+      NOTIFICATION_DATABASE_URL: postgresql://${NOTIFICATION_DB_USER}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - bkdash-network
+
+  auth:
+    profiles: ["apps"]
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        SERVICE: auth
+    image: bkdash/auth:local
+    container_name: bkdash-auth
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      # PrismaModule reads DATABASE_URL when no explicit url is passed.
+      DATABASE_URL: postgresql://${AUTH_DB_USER}:${AUTH_DB_PASSWORD}@postgres:5432/${AUTH_DB_NAME}
+      AUTH_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      AUTH_RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-admin}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
+      # The dev secret; `:?` fails `up` with this message instead of booting
+      # an auth service that cannot mint or hash anything.
+      AUTH_OTP_PEPPER: ${AUTH_OTP_PEPPER:?set AUTH_OTP_PEPPER in deploy/compose/.env}
+      AUTH_OTP_CODE_TTL_SECONDS: ${AUTH_OTP_CODE_TTL_SECONDS:-300}
+      AUTH_OTP_RESEND_INTERVAL_SECONDS: ${AUTH_OTP_RESEND_INTERVAL_SECONDS:-60}
+      AUTH_OTP_MAX_ATTEMPTS: ${AUTH_OTP_MAX_ATTEMPTS:-5}
+      AUTH_OTP_CODE_LENGTH: ${AUTH_OTP_CODE_LENGTH:-6}
+      # Base64-encoded PEMs: one line each, from the development Secret.
+      AUTH_JWT_PRIVATE_KEY: ${AUTH_JWT_PRIVATE_KEY:?set the base64 JWT pair in deploy/compose/.env}
+      AUTH_JWT_PUBLIC_KEY: ${AUTH_JWT_PUBLIC_KEY:?set the base64 JWT pair in deploy/compose/.env}
+      AUTH_JWT_KID: ${AUTH_JWT_KID:-bkdash-auth-1}
+      AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:-bkdash-auth}
+      AUTH_JWT_ACCESS_TTL_SECONDS: ${AUTH_JWT_ACCESS_TTL_SECONDS:-900}
+      AUTH_REFRESH_TTL_SECONDS: ${AUTH_REFRESH_TTL_SECONDS:-2592000}
+    depends_on:
+      apps-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - bkdash-network
+
+  notification:
+    profiles: ["apps"]
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        SERVICE: notification
+    image: bkdash/notification:local
+    container_name: bkdash-notification
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      # The app passes this to its Prisma module directly (no DATABASE_URL).
+      NOTIFICATION_DATABASE_URL: postgresql://${NOTIFICATION_DB_USER}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME}
+      NOTIFICATION_SMTP_HOST: mailpit
+      NOTIFICATION_SMTP_PORT: 1025
+      NOTIFICATION_SMTP_FROM: ${NOTIFICATION_SMTP_FROM:-no-reply@bkdash.local}
+      NOTIFICATION_RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-admin}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
+    depends_on:
+      apps-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    networks:
+      - bkdash-network
+
+  gateway:
+    profiles: ["apps"]
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        SERVICE: gateway
+    image: bkdash/gateway:local
+    container_name: bkdash-gateway
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      # The PUBLIC half only — the gateway never holds the signing key.
+      GATEWAY_JWT_PUBLIC_KEY: ${AUTH_JWT_PUBLIC_KEY:?set the base64 JWT pair in deploy/compose/.env}
+      GATEWAY_JWT_KID: ${AUTH_JWT_KID:-bkdash-auth-1}
+      GATEWAY_JWT_ISSUER: ${AUTH_JWT_ISSUER:-bkdash-auth}
+      GATEWAY_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      GATEWAY_RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-admin}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
+      GATEWAY_CORS_ORIGINS: ${GATEWAY_CORS_ORIGINS:-}
+    ports:
+      # The only published application port: everything enters through here.
+      - "${GATEWAY_PORT:-8080}:3000"
+    depends_on:
+      auth:
+        condition: service_healthy
+      notification:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - bkdash-network
+
 # ============================================
 # Named Volumes
 # ============================================

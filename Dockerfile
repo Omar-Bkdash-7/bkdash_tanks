@@ -23,16 +23,17 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 # ---------------------------------------------------------------------------
-# build — compile the whole monorepo, then the SERVICE, then assemble
+# build-base — the monorepo compiled as far as the shared libraries: full
+# node_modules, the generated Prisma clients and dist/libs. The service image
+# and the migration job both start from here.
 # ---------------------------------------------------------------------------
-FROM node:24-slim AS build
+FROM node:24-slim AS build-base
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci
 # The rest of the sources (apps, libs, prisma schemas, scripts); node_modules
 # and dist are handled above/by the parts that exist.
 COPY . .
-ARG SERVICE
 
 # The generated Prisma clients must exist before anything compiles: every
 # service the repo has gets its client (per-service output at
@@ -40,9 +41,20 @@ ARG SERVICE
 RUN npm run prisma:generate
 
 # The shared libraries compile first (their dist is what the runtime image
-# materializes into node_modules), then the service compiles with the
-# repository typescript configuration (same emission as `nest build`).
-RUN npm run build
+# materializes into node_modules) — with the repository TypeScript
+# configuration directly, NOT `nest build`: the Nest CLI's tsconfig-paths
+# hook rewrites `@bkdash/*` into source-relative specifiers
+# (`../../contracts/src/index.js`), which only resolve in the source tree.
+# Plain tsc keeps the aliases, which is exactly what the runtime layout of
+# ADR-007 assumes (`node_modules/@bkdash/<lib>` packages).
+RUN for lib in $(ls libs); do npx tsc -p "libs/$lib/tsconfig.lib.json" || exit 1; done
+
+# ---------------------------------------------------------------------------
+# build — the SERVICE compiles with the repository typescript configuration
+# (same emission as `nest build`), then the runtime tree is assembled
+# ---------------------------------------------------------------------------
+FROM build-base AS build
+ARG SERVICE
 RUN npx tsc -p "apps/$SERVICE/tsconfig.app.json"
 
 # Assemble the runtime tree:
@@ -65,6 +77,16 @@ RUN mkdir -p /out/node_modules/@bkdash \
        done \
     && node -e "require('fs').writeFileSync('/out/package.json', \
         JSON.stringify({ name: 'bkdash-$SERVICE', type: 'module', private: true }))"
+
+# ---------------------------------------------------------------------------
+# migrate — the one-shot schema job (M1.10). Prisma's CLI is a devDependency,
+# so the slim runtime image cannot apply migrations; this stage keeps the
+# build tree — CLI, the committed migrations and the repo's own loop script —
+# and compose runs it to completion before a service starts:
+#   node scripts/prisma-loop.mjs migrate-deploy auth notification
+# ---------------------------------------------------------------------------
+FROM build-base AS migrate
+CMD ["node", "scripts/prisma-loop.mjs", "migrate-deploy"]
 
 # ---------------------------------------------------------------------------
 # runtime — node:24-slim, production dependencies only, /health/live by node
