@@ -25,9 +25,15 @@ import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import type { OtpConfig } from '../config/otp.config.js';
+import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
 import type { RefreshConfig } from '../session/session.config.js';
 import { SessionService } from '../session/session.service.js';
 import { OTP_CONFIG } from '../otp/otp.tokens.js';
+import {
+  RATE_LIMIT_CONFIG,
+  RATE_LIMIT_STORE,
+} from '../ratelimit/rate-limit.tokens.js';
+import type { AuthRateLimitStore } from '../ratelimit/rate-limit.store.js';
 import { OtpService } from '../otp/otp.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TokenService } from '../token/token.service.js';
@@ -69,6 +75,10 @@ export class AuthRpcRunner {
     @Inject(OTP_CONFIG) private readonly otpConfig: OtpConfig,
     @Inject(TOKEN_SERVICE) private readonly tokens: TokenService,
     @Inject(REFRESH_CONFIG) private readonly refreshConfig: RefreshConfig,
+    @Optional() @Inject(RATE_LIMIT_STORE)
+    private readonly rateLimit?: AuthRateLimitStore,
+    @Optional() @Inject(RATE_LIMIT_CONFIG)
+    private readonly rateLimitConfig?: AuthRateLimitConfig,
     @Optional() @Inject(AUTH_RPC_RABBIT_URL)
     private readonly rabbitUrl?: string,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
@@ -111,11 +121,20 @@ export class AuthRpcRunner {
       tokens: this.tokens,
       sessions,
       publishOtp,
+      // M1.8: the per-identity dampers (absent in bare boots → unlimited).
+      ...(this.rateLimit ? { rateLimit: this.rateLimit } : {}),
+      ...(this.rateLimitConfig
+        ? { rateLimitConfig: this.rateLimitConfig }
+        : {}),
       ...(this.logger ? { logger: this.logger } : {}),
     });
     const registerHandlers = new RegisterRpcHandlers({
       prisma: this.prisma,
       outbox,
+      ...(this.rateLimit ? { rateLimit: this.rateLimit } : {}),
+      ...(this.rateLimitConfig
+        ? { rateLimitConfig: this.rateLimitConfig }
+        : {}),
       ...(this.logger ? { logger: this.logger } : {}),
     });
     const sessionHandlers = new SessionRpcHandlers({

@@ -1,0 +1,145 @@
+import { z } from 'zod';
+
+/**
+ * The gateway's M1.8 runtime: the broker that carries `auth.session.revoked`,
+ * the access-token lifetime that sizes every revocation key, and the rate
+ * limits of the shared Redis store (docs/tasks/m1.md M1.8; docs/design/
+ * 04-auth.md Redis keys — `rl:{scope}:{key}`, `revoked:sid:{sid}`).
+ *
+ * Everything has a DEFAULT so a bare boot (M1.7's unit/e2e specs) stays
+ * valid; production fails fast only on garbage VALUES, not absence.
+ */
+export interface GatewayRuntimeConfig {
+  /**
+   * `amqp://…` — consumed for `auth.session.revoked` (M1.5's outbox publishes
+   * it). Absent = brokerless boot: the revocation consumer simply never
+   * starts (the M1.7 bare boots and every test without a broker).
+   */
+  readonly rabbitUrl?: string;
+  /**
+   * The lifetime of an auth access token (docs/design/04-auth.md rule 4:
+   * 10-15 minutes; auth's `AUTH_TOKEN_TTL_SECONDS`). The TTL of every
+   * revocation key — a key living exactly this long covers the remaining
+   * validity of any token minted before the revocation.
+   */
+  readonly accessTokenTtlSeconds: number;
+  /** The rate limits, keyed per scope (`rl:{scope}:{key}`). */
+  readonly rateLimit: GatewayRateLimitConfig;
+}
+
+export interface GatewayRateLimitConfig {
+  /**
+   * The GENERAL window limit per IP (unauthenticated requests — Swagger
+   * probing, the M1.9 OTP routes — and everything not keyed to a user).
+   */
+  readonly ipLimit: number;
+  /**
+   * The GENERAL window limit per USER (the token's `sub`): the tracker of
+   * every authenticated request. One limit for both scopes' window.
+   */
+  readonly userLimit: number;
+  /** The window (seconds) of the general limits. */
+  readonly windowSeconds: number;
+  /**
+   * The STRICTER limit on OTP routes (the `@OtpRoute` marker; M1.9 hangs it
+   * on `/v1/auth/*` OTP paths). Independent counter, keyed per IP — OTP
+   * routes are unauthenticated.
+   */
+  readonly otpLimit: number;
+  /** The window (seconds) of the OTP limit. */
+  readonly otpWindowSeconds: number;
+}
+
+const gatewayRuntimeSchema = z.object({
+  GATEWAY_RABBITMQ_URL: z
+    .string()
+    .trim()
+    .min(1, 'amqp://user:password@host:port')
+    .optional()
+    .describe(
+      'RabbitMQ consumed for auth.session.revoked; absent = brokerless boot',
+    ),
+  GATEWAY_ACCESS_TOKEN_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(10)
+    .max(3_600)
+    .default(900)
+    .describe(
+      'Auth access-token lifetime (rule 4: 600-900s) — the TTL of revocation keys',
+    ),
+  GATEWAY_RATE_LIMIT_IP: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1_000_000)
+    .default(120)
+    .describe('General window limit per IP'),
+  GATEWAY_RATE_LIMIT_USER: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1_000_000)
+    .default(60)
+    .describe('General window limit per user (the token sub)'),
+  GATEWAY_RATE_LIMIT_WINDOW_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(86_400)
+    .default(60)
+    .describe('Window of the general limits'),
+  GATEWAY_RATE_LIMIT_OTP: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1_000_000)
+    .default(10)
+    .describe('The stricter limit on OTP routes (per IP)'),
+  GATEWAY_RATE_LIMIT_OTP_WINDOW_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(86_400)
+    .default(60)
+    .describe('Window of the OTP limit'),
+});
+
+/**
+ * Parses and validates the `GATEWAY_*` runtime environment with the same
+ * aggregated fail-fast pass as every loader (all offending variables in one
+ * error). Every value has a default; only garbage values fail.
+ */
+export function loadGatewayRuntimeConfig(
+  env: Record<string, string | undefined> = process.env as Record<
+    string,
+    string | undefined
+  >,
+): GatewayRuntimeConfig {
+  const parsed = gatewayRuntimeSchema.safeParse(env);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map(
+        (issue) =>
+          `  - ${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`,
+      )
+      .join('\n');
+    throw new Error(
+      `Invalid gateway runtime configuration, fix before boot:\n${issues}`,
+    );
+  }
+  const variables = parsed.data;
+  return Object.freeze({
+    ...(variables.GATEWAY_RABBITMQ_URL
+      ? { rabbitUrl: variables.GATEWAY_RABBITMQ_URL }
+      : {}),
+    accessTokenTtlSeconds: variables.GATEWAY_ACCESS_TOKEN_TTL_SECONDS,
+    rateLimit: Object.freeze({
+      ipLimit: variables.GATEWAY_RATE_LIMIT_IP,
+      userLimit: variables.GATEWAY_RATE_LIMIT_USER,
+      windowSeconds: variables.GATEWAY_RATE_LIMIT_WINDOW_SECONDS,
+      otpLimit: variables.GATEWAY_RATE_LIMIT_OTP,
+      otpWindowSeconds: variables.GATEWAY_RATE_LIMIT_OTP_WINDOW_SECONDS,
+    } satisfies GatewayRateLimitConfig),
+  } satisfies GatewayRuntimeConfig);
+}

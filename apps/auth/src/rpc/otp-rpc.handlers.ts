@@ -12,7 +12,10 @@ import type { RpcHandlerContext } from '@bkdash/messaging';
 import type { Prisma } from '../generated/prisma/client.js';
 import { normalizeEmail } from '../contact/normalize.js';
 import type { OtpConfig } from '../config/otp.config.js';
+import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
 import type { OtpService } from '../otp/otp.service.js';
+import { identityHash } from '../otp/otp.store.js';
+import type { AuthRateLimitStore } from '../ratelimit/rate-limit.store.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import type { TokenService } from '../token/token.service.js';
 import { resolveUserPermissions, type Role } from '../session/permissions.js';
@@ -35,6 +38,13 @@ export interface OtpRpcHandlersOptions {
   tokens: TokenService;
   sessions: SessionService;
   publishOtp: OtpCommandPublisher;
+  /**
+   * M1.8: the per-EMAIL damper of the request flow (docs/tasks/m1.md:
+   * "an extra limit per email ... inside auth"). Absent in bare boots —
+   * the flow then runs unlimited (tests without Redis).
+   */
+  rateLimit?: AuthRateLimitStore;
+  rateLimitConfig?: AuthRateLimitConfig;
   logger?: Logger;
 }
 
@@ -64,6 +74,8 @@ export class OtpRpcHandlers {
   private readonly tokens: TokenService;
   private readonly sessions: SessionService;
   private readonly publishOtp: OtpCommandPublisher;
+  private readonly rateLimit?: AuthRateLimitStore;
+  private readonly rateLimitConfig?: AuthRateLimitConfig;
   private readonly logger?: Logger;
 
   constructor(options: OtpRpcHandlersOptions) {
@@ -73,7 +85,44 @@ export class OtpRpcHandlers {
     this.tokens = options.tokens;
     this.sessions = options.sessions;
     this.publishOtp = options.publishOtp;
+    this.rateLimit = options.rateLimit;
+    this.rateLimitConfig = options.rateLimitConfig;
     this.logger = options.logger;
+  }
+
+  /**
+   * M1.8: the per-EMAIL limit BEFORE any lookup (docs/tasks/m1.md: the
+   * limit is the damper, not the flow). A breach answers the SAME
+   * `{ ok: true }` as a fresh send (rule 3 verbatim — the same UX as the
+   * resend cooldown, zero enumeration surface) but issues NOTHING: no
+   * code, no Redis record, no email, no audit row. Logged internally only.
+   *
+   * The store itself fails open (Redis outage → allowed) so the limiter
+   * can never turn an outage into a login outage.
+   */
+  private async otpRequestLimited(email: string): Promise<boolean> {
+    if (!this.rateLimit || !this.rateLimitConfig) {
+      return false; // No store wired (bare boots): the flow runs unlimited.
+    }
+    const verdict = await this.rateLimit.hit(
+      'otp-email',
+      identityHash(email),
+      this.rateLimitConfig.otpEmailLimit,
+      this.rateLimitConfig.windowSeconds * 1000,
+    );
+    if (verdict.allowed) {
+      return false;
+    }
+    this.logger?.info(
+      {
+        rpc: 'auth.otp.request',
+        outcome: 'rate_limited',
+        totalHits: verdict.totalHits,
+        retryAfterMs: verdict.retryAfterMs,
+      },
+      'auth.otp.request.handled',
+    );
+    return true;
   }
 
   /**
@@ -87,6 +136,12 @@ export class OtpRpcHandlers {
   ): Promise<AuthOtpRequestResponse> {
     const message = parseOtpRequestMessage(raw);
     const email = normalizeEmail(message.email);
+
+    // M1.8: the damper BEFORE the user lookup — the cheapest rejection
+    // possible (no database round-trip for a flood).
+    if (await this.otpRequestLimited(email)) {
+      return { ok: true };
+    }
 
     const user = await this.prisma.user.findUnique({
       where: { email },

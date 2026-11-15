@@ -12,16 +12,24 @@ import type { Request } from 'express';
 import type { Logger as PinoLogger } from 'pino';
 import { IS_PUBLIC_KEY } from './auth.constants.js';
 import { JwtVerifier } from './jwt-verifier.js';
+import { SESSION_REVOCATIONS } from '../tokens.js';
+import type { SessionRevocationStore } from '../revocation/revocation.store.js';
 
 /** The shared-lib health routes the guard must always let through. */
 const ALWAYS_PUBLIC = /^\/health\/(live|ready)\/?$/;
 
 /**
- * The global authentication guard (docs/tasks/m1.md M1.7): verifies the
- * `Authorization: Bearer` access token LOCALLY with the auth public key
+ * The global authentication guard (docs/tasks/m1.md M1.7 + M1.8): verifies
+ * the `Authorization: Bearer` access token LOCALLY with the auth public key
  * (and the `kid`) and attaches the claims to the request for the route
  * (`request.auth`). Every failure — missing, malformed, expired, bad
  * signature, wrong `kid`/issuer, wrong claims shape — is 401.
+ *
+ * M1.8 adds the revocation check: a VERIFIED token whose session (or whose
+ * whole user) was revoked via `auth.session.revoked` is rejected too, for
+ * as long as the revocation keys live (the access-token lifetime). The
+ * check runs after verification — only valid tokens can be revoked; the
+ * store fails open on a Redis outage (availability first).
  *
  * `@Public` routes skip it, and so do the `/health/live` + `/health/ready`
  * probes (they live in the shared health module, which cannot carry the
@@ -32,6 +40,8 @@ const ALWAYS_PUBLIC = /^\/health\/(live|ready)\/?$/;
 export class JwtAuthGuard implements CanActivate {
   constructor(
     private readonly verifier: JwtVerifier,
+    @Inject(SESSION_REVOCATIONS)
+    private readonly revocations: SessionRevocationStore,
     private readonly reflector: Reflector,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
   ) {}
@@ -57,10 +67,39 @@ export class JwtAuthGuard implements CanActivate {
 
     try {
       const claims = await this.verifier.verify(token);
+      // M1.8: a session revoked while its token is still valid dies HERE —
+      // the event consumer wrote the key, this check reads it (both the
+      // sid shape and the whole-user shape of the event). Fails open: the
+      // store already swallows Redis errors; an unexpected store failure
+      // must not take the whole API down either (availability first).
+      let revoked = false;
+      try {
+        revoked = await this.revocations.isRevoked(claims.sid, claims.sub);
+      } catch (storeError) {
+        this.logger?.warn(
+          {
+            err:
+              storeError instanceof Error
+                ? storeError.message
+                : String(storeError),
+          },
+          'gateway.auth.revocation_check_failed',
+        );
+      }
+      if (revoked) {
+        this.logger?.info(
+          { userIdHash: claims.sub.slice(0, 8), sidHash: claims.sid.slice(0, 8) },
+          'gateway.auth.revoked_session',
+        );
+        throw new UnauthorizedException('Session revoked');
+      }
       // The decorators and the services downstream read the claims here.
       request.auth = claims;
       return true;
     } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error; // The deliberate revocation verdict — rethrow as-is.
+      }
       // Never leak WHY a token failed beyond the 401 itself; the reason is
       // logged without the token bytes (redacted field `authorization`).
       this.logger?.warn(
