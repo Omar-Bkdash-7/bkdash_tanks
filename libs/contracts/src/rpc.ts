@@ -118,10 +118,19 @@ export const AUTH_LOGOUT_RPC = 'auth.logout';
 /** ITU-T E.164: "+" then 1–15 digits, first digit 1–9. */
 const E164_PATTERN = /^\+[1-9]\d{1,14}$/;
 
+/**
+ * The phone shape every message and every HTTP surface that accepts a phone
+ * uses — one rule, not one copy per caller (M1.9's REST bodies omit the
+ * message's audit fields but must not restate the format).
+ */
+export const e164PhoneSchema = z
+  .string()
+  .regex(E164_PATTERN, 'must be E.164 (e.g. +9647701234567)');
+
 export const authRegisterMessageSchema = z
   .object({
     email: z.email().max(254),
-    phone: z.string().regex(E164_PATTERN, 'must be E.164 (e.g. +9647701234567)'),
+    phone: e164PhoneSchema,
     fullName: z.string().trim().min(1).max(120),
     /** Language of messages; the users row defaults to `ar`. */
     locale: z.enum(['ar', 'en']).optional(),
@@ -250,25 +259,35 @@ export const permissionWireSchema = z
 const actorField = z.object({ userId: z.uuid() }).strict();
 
 /**
- * Creates a STAFF (or ADMIN) account: PENDING until the first successful
- * OTP (rule 6). ADMIN holds the whole catalog implicitly, so explicit
- * `permissions` are a STAFF-only concept — the refinement rejects the
- * combination up front.
+ * The account fields of a creation, WITHOUT the actor and the audit context:
+ * the gateway's `POST /v1/users` body (M1.9) is exactly this shape, and it
+ * is exported so the REST surface derives from the contract instead of
+ * restating the rules (the E.164 phone above is the case that matters).
  */
-export const authUserCreateMessageSchema = z
+export const authUserCreateFieldsSchema = z
   .object({
-    actor: actorField,
     email: z.email().max(254),
-    phone: z.string().regex(E164_PATTERN, 'must be E.164 (e.g. +9647701234567)'),
+    phone: e164PhoneSchema,
     fullName: z.string().trim().min(1).max(120),
     role: z.enum(['ADMIN', 'STAFF']).default('STAFF'),
     /** Language of messages; the users row defaults to `ar`. */
     locale: z.enum(['ar', 'en']).optional(),
     /** STAFF only — granted to the new account verbatim. */
     permissions: z.array(permissionWireSchema).max(30).optional(),
+  })
+  .strict();
+
+/**
+ * Creates a STAFF (or ADMIN) account: PENDING until the first successful
+ * OTP (rule 6). ADMIN holds the whole catalog implicitly, so explicit
+ * `permissions` are a STAFF-only concept — the refinement rejects the
+ * combination up front.
+ */
+export const authUserCreateMessageSchema = authUserCreateFieldsSchema
+  .extend({
+    actor: actorField,
     ...requestContext,
   })
-  .strict()
   .refine(
     (message) => message.role !== 'ADMIN' || !message.permissions?.length,
     'permissions apply to STAFF only — ADMIN holds the catalog implicitly',
