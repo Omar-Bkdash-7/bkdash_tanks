@@ -6,6 +6,11 @@ import {
 } from '@bkdash/contracts';
 import type { OutboxService } from '@bkdash/outbox';
 import { RegisterRpcHandlers } from './register-rpc.handlers.js';
+import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
+import type {
+  AuthRateLimitStore,
+  RateLimitVerdict,
+} from '../ratelimit/rate-limit.store.js';
 
 interface UserRow {
   id: string;
@@ -103,6 +108,47 @@ function makeHandlers(db: Db, logger?: Logger): RegisterRpcHandlers {
     ...(logger ? { logger } : {}),
   });
 }
+
+function makeLimitedHandlers(
+  db: Db,
+  store: AuthRateLimitStore,
+  config: AuthRateLimitConfig,
+): RegisterRpcHandlers {
+  return new RegisterRpcHandlers({
+    prisma: makePrisma(db) as never,
+    outbox: makeOutbox(db),
+    rateLimit: store,
+    rateLimitConfig: config,
+  });
+}
+
+/** A scripted store: every hit rules by the given verdicts in order. */
+function scriptedRateLimit(
+  verdicts: RateLimitVerdict[],
+): AuthRateLimitStore & {
+  hits: Array<{ scope: string; identity: string; limit: number; windowMs: number }>;
+} {
+  let call = 0;
+  const hits: Array<{
+    scope: string;
+    identity: string;
+    limit: number;
+    windowMs: number;
+  }> = [];
+  return {
+    hits,
+    hit: async (scope, identity, limit, windowMs) => {
+      hits.push({ scope, identity, limit, windowMs });
+      return verdicts[Math.min(call++, verdicts.length - 1)]!;
+    },
+  };
+}
+
+const RATE_LIMIT_CONFIG: AuthRateLimitConfig = {
+  otpEmailLimit: 5,
+  registerLimit: 5,
+  windowSeconds: 900,
+};
 
 const VALID = {
   email: 'New@Example.com',
@@ -240,5 +286,63 @@ describe('RegisterRpcHandlers — auth.register', () => {
       'connection reset',
     );
     expect(db.outbox).toHaveLength(0);
+  });
+
+  it('M1.8: BOTH counters count one request — register-email (hashed) then register-phone (E.164)', async () => {
+    const store = scriptedRateLimit([
+      { allowed: true, totalHits: 1, retryAfterMs: 0 },
+      { allowed: true, totalHits: 1, retryAfterMs: 0 },
+    ]);
+    const handlers = makeLimitedHandlers(makeDb(), store, RATE_LIMIT_CONFIG);
+
+    await handlers.handleRegister(VALID);
+
+    expect(store.hits.map((hit) => hit.scope)).toEqual([
+      'register-email',
+      'register-phone',
+    ]);
+    expect(store.hits[0]?.limit).toBe(5);
+    expect(store.hits[0]?.windowMs).toBe(900_000);
+    // The phone identity is the canonical E.164, not the raw input.
+    expect(store.hits[1]?.identity).toBe('+9647701234567');
+  });
+
+  it('M1.8: a breached per-EMAIL budget answers {ok:false, reason:rate_limited} — no user row, no event, no outbox', async () => {
+    const db = makeDb();
+    const store = scriptedRateLimit([
+      { allowed: false, totalHits: 6, retryAfterMs: 456_000 },
+    ]);
+    const handlers = makeLimitedHandlers(db, store, RATE_LIMIT_CONFIG);
+
+    expect(await handlers.handleRegister(VALID)).toEqual({
+      ok: false,
+      reason: 'rate_limited',
+    });
+    expect(db.users).toHaveLength(0);
+    expect(db.events).toHaveLength(0);
+    expect(db.outbox).toHaveLength(0);
+  });
+
+  it('M1.8: a breached per-PHONE budget trips the damper even with fresh emails', async () => {
+    const db = makeDb();
+    // Email allowed, phone spent.
+    const store = scriptedRateLimit([
+      { allowed: true, totalHits: 1, retryAfterMs: 0 },
+      { allowed: false, totalHits: 6, retryAfterMs: 100_000 },
+    ]);
+    const handlers = makeLimitedHandlers(db, store, RATE_LIMIT_CONFIG);
+
+    expect(
+      await handlers.handleRegister({ ...VALID, email: 'fresh@example.com' }),
+    ).toEqual({ ok: false, reason: 'rate_limited' });
+    expect(db.users).toHaveLength(0);
+  });
+
+  it('M1.8: no store wired (bare boots) → the flow runs unlimited', async () => {
+    const db = makeDb();
+    const handlers = makeHandlers(db);
+    expect(await handlers.handleRegister(VALID)).toMatchObject({
+      ok: true,
+    });
   });
 });

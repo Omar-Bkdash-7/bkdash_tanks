@@ -3,9 +3,12 @@ import {
   Module,
   NestModule,
   type DynamicModule,
+  type Provider,
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Reflector } from '@nestjs/core';
+import { ThrottlerModule } from '@nestjs/throttler';
+import type { ThrottlerStorage } from '@nestjs/throttler';
 import type { Logger as PinoLogger } from 'pino';
 import {
   ConfigModule,
@@ -19,32 +22,110 @@ import { JwtVerifier } from './auth/jwt-verifier.js';
 import { PermissionsGuard } from './auth/permissions.guard.js';
 import { RolesGuard } from './auth/roles.guard.js';
 import type { GatewayAuthConfig } from './auth/gateway-auth.config.js';
+import type { GatewayRuntimeConfig } from './gateway-runtime.config.js';
 import { AppController } from './app.controller.js';
+import {
+  GatewayThrottlerGuard,
+  buildThrottlerOptions,
+} from './throttle/throttler.setup.js';
+import { RedisThrottlerStorage } from './throttle/redis-throttler.storage.js';
+import type { SessionRevocationStore } from './revocation/revocation.store.js';
+import { RedisRevocationStore } from './revocation/redis-revocation.store.js';
+import { SessionRevocationRunner } from './revocation/session-revocation.runner.js';
+import {
+  GATEWAY_ACCESS_TOKEN_TTL,
+  GATEWAY_RABBIT_URL,
+  SESSION_REVOCATIONS,
+  THROTTLER_STORAGE_INSTANCE,
+} from './tokens.js';
 
 /**
- * The gateway skeleton (docs/tasks/m1.md M1.7): the ONLY REST entry of
- * bkdash. It verifies JWTs locally with the auth public key — it has NO
- * database and registers NO readiness indicator (docs/design/16-libs.md:
- * "the gateway registers no database health indicator"), its
- * `/health/ready` answering from the process alone.
+ * The gateway (docs/tasks/m1.md M1.7 + M1.8): the ONLY REST entry of bkdash.
+ * It verifies JWTs locally with the auth public key — it has NO database
+ * and registers NO readiness indicator (docs/design/16-libs.md) — and since
+ * M1.8 it rate-limits through a SHARED Redis store and rejects sessions
+ * revoked via `auth.session.revoked`.
  *
- * The security stack is global by construction: JwtAuthGuard → RolesGuard
- * → PermissionsGuard run on EVERY route; `@Public`, `@Roles` and
- * `@RequirePermissions` opt a route out or narrow it. The correlation-id
- * middleware opens the AsyncLocalStorage scope every log line and the
- * error envelope report (16-libs.md).
+ * The security stack is global by construction: JwtAuthGuard →
+ * GatewayThrottlerGuard → RolesGuard → PermissionsGuard run on EVERY route
+ * (identity first — the throttler's per-USER scope needs the verified
+ * claims — then rate limit, then role, then permission). `@Public`,
+ * `@Roles`, `@RequirePermissions` and `@OtpRoute` opt a route out or narrow
+ * it. The correlation-id middleware opens the AsyncLocalStorage scope every
+ * log line and the error envelope report (16-libs.md).
  */
 @Module({})
 export class AppModule implements NestModule {
   /**
    * `main.ts` validates the environment first and shares the same
-   * validated config, logger and auth material with the framework.
+   * validated configs, logger and auth material with the framework.
+   *
+   * The M1.8 runtime needs REDIS: `GATEWAY_REDIS_URL` (read directly, the
+   * same way auth reads `AUTH_REDIS_URL`) backs both the throttler's shared
+   * store and the revocation keys. Tests without Redis pass the explicit
+   * in-process overrides below — a boot with NEITHER fails fast, because a
+   * silently per-instance rate limit / revocation store in production is
+   * the exact bug this milestone exists to prevent (replicas MUST share).
    */
   static forRoot(options: {
     config: AppConfig;
     logger: PinoLogger;
     auth: GatewayAuthConfig;
+    runtime: GatewayRuntimeConfig;
+    /** Storage overrides for hosts/tests that do not want Redis. */
+    throttlerStorage?: ThrottlerStorage;
+    revocationStore?: SessionRevocationStore;
   }): DynamicModule {
+    const redisUrl = process.env['GATEWAY_REDIS_URL'];
+
+    let throttlerStorage: ThrottlerStorage;
+    let revocations: SessionRevocationStore;
+    if (options.throttlerStorage || options.revocationStore) {
+      // Explicit overrides (tests): both halves must come together — a
+      // throttler without revocations would rate-limit against keys the
+      // guard cannot see, and vice versa.
+      if (!options.throttlerStorage || !options.revocationStore) {
+        throw new Error(
+          'AppModule.forRoot: throttlerStorage and revocationStore must be overridden together',
+        );
+      }
+      throttlerStorage = options.throttlerStorage;
+      revocations = options.revocationStore;
+    } else if (redisUrl) {
+      throttlerStorage = new RedisThrottlerStorage({ url: redisUrl });
+      revocations = new RedisRevocationStore({ url: redisUrl });
+    } else {
+      throw new Error(
+        'AppModule.forRoot requires GATEWAY_REDIS_URL (production) or explicit ' +
+          'throttlerStorage + revocationStore overrides (tests without Redis)',
+      );
+    }
+
+    const providers: Provider[] = [
+      { provide: JwtVerifier, useValue: new JwtVerifier(options.auth) },
+      // Registered for the shutdown hook (the Redis connections close).
+      { provide: THROTTLER_STORAGE_INSTANCE, useValue: throttlerStorage },
+      { provide: SESSION_REVOCATIONS, useValue: revocations },
+      { provide: GATEWAY_RABBIT_URL, useValue: options.runtime.rabbitUrl },
+      {
+        provide: GATEWAY_ACCESS_TOKEN_TTL,
+        useValue: options.runtime.accessTokenTtlSeconds,
+      },
+      JwtAuthGuard,
+      GatewayThrottlerGuard,
+      RolesGuard,
+      PermissionsGuard,
+      SessionRevocationRunner,
+      // Global, in this order: identity first (the throttler's per-user
+      // scope reads request.auth), then rate limit, then role, then
+      // permission — each one narrows what the previous one let in.
+      { provide: APP_GUARD, useExisting: JwtAuthGuard },
+      { provide: APP_GUARD, useExisting: GatewayThrottlerGuard },
+      { provide: APP_GUARD, useExisting: RolesGuard },
+      { provide: APP_GUARD, useExisting: PermissionsGuard },
+      { provide: Reflector, useValue: new Reflector() },
+    ];
+
     return {
       module: AppModule,
       imports: [
@@ -53,20 +134,18 @@ export class AppModule implements NestModule {
         // No readiness indicators registered — the gateway owns no
         // database (docs/design/16-libs.md).
         HealthModule.forRoot(),
+        // The rate limiter: TWO named throttlers (the general one per IP
+        // and user, the stricter OTP one on @OtpRoute routes) over the
+        // SHARED Redis store, keys `rl:{scope}:{key}` verbatim.
+        ThrottlerModule.forRoot(
+          buildThrottlerOptions({
+            rateLimit: options.runtime.rateLimit,
+            storage: throttlerStorage,
+          }),
+        ),
       ],
       controllers: [AppController],
-      providers: [
-        { provide: JwtVerifier, useValue: new JwtVerifier(options.auth) },
-        JwtAuthGuard,
-        RolesGuard,
-        PermissionsGuard,
-        // Global, in this order: identity first, then role, then
-        // permission — each one narrows what the previous one let in.
-        { provide: APP_GUARD, useExisting: JwtAuthGuard },
-        { provide: APP_GUARD, useExisting: RolesGuard },
-        { provide: APP_GUARD, useExisting: PermissionsGuard },
-        { provide: Reflector, useValue: new Reflector() },
-      ],
+      providers,
     };
   }
 

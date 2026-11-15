@@ -12,11 +12,13 @@ import { JwtAuthGuard } from './jwt-auth.guard.js';
 import { RolesGuard } from './roles.guard.js';
 import { PermissionsGuard } from './permissions.guard.js';
 import type { JwtVerifier } from './jwt-verifier.js';
+import type { SessionRevocationStore } from '../revocation/revocation.store.js';
 
 /**
  * The three global guards against hand-built execution contexts: the
  * behavior of every 401/403 branch, WITHOUT HTTP (the e2e proves the same
- * against a real server).
+ * against a real server). M1.8 adds the revocation branches of the JWT
+ * guard (sid-shaped and user-shaped revocation).
  */
 
 const SUB = '018f0000-0000-7cc2-9d3e-000000000001';
@@ -72,6 +74,7 @@ function context(options: {
 
 describe('JwtAuthGuard', () => {
   let verifier: JwtVerifier;
+  let revocations: SessionRevocationStore;
 
   beforeEach(() => {
     verifier = {
@@ -79,20 +82,28 @@ describe('JwtAuthGuard', () => {
         token === 'good' ? ADMIN : Promise.reject(new Error('bad token')),
       ),
     } as unknown as JwtVerifier;
+    revocations = {
+      revokeSid: vi.fn(),
+      revokeUser: vi.fn(),
+      isRevoked: vi.fn(async () => false),
+    };
   });
 
   it('attaches the verified claims to request.auth and passes', async () => {
     const { ctx } = context({ authorization: 'Bearer good' });
-    const guard = new JwtAuthGuard(verifier, new Reflector());
+    const guard = new JwtAuthGuard(verifier, revocations, new Reflector());
 
     expect(await guard.canActivate(ctx)).toBe(true);
     expect(
       (ctx.switchToHttp().getRequest() as { auth?: AccessTokenClaims }).auth,
     ).toEqual(ADMIN);
+    // M1.8: every authenticated request asks the revocation store ONCE,
+    // with both identities the event can revoke by.
+    expect(revocations.isRevoked).toHaveBeenCalledWith(ADMIN.sid, ADMIN.sub);
   });
 
   it('401s a missing bearer token, a malformed header and an invalid token', async () => {
-    const guard = new JwtAuthGuard(verifier, new Reflector());
+    const guard = new JwtAuthGuard(verifier, revocations, new Reflector());
 
     for (const authorization of [undefined, 'good', 'Basic Zm9v', 'Bearer bad']) {
       const { ctx } = context({ authorization });
@@ -102,15 +113,33 @@ describe('JwtAuthGuard', () => {
     }
   });
 
-  it('lets @Public routes through without any token', async () => {
-    const { ctx, reflector } = context({ metadata: { [IS_PUBLIC_KEY]: true } });
-    const guard = new JwtAuthGuard(verifier, reflector);
+  it('401s a revoked SESSION with its own message (the {sid} event shape)', async () => {
+    revocations.isRevoked = vi.fn(async () => true);
+    const { ctx } = context({ authorization: 'Bearer good' });
+    const guard = new JwtAuthGuard(verifier, revocations, new Reflector());
+
+    await expect(guard.canActivate(ctx)).rejects.toThrow('Session revoked');
+  });
+
+  it('passes a session whose store answers fail-open (Redis outage)', async () => {
+    revocations.isRevoked = vi.fn(async () => {
+      throw new Error('Redis down');
+    });
+    const { ctx } = context({ authorization: 'Bearer good' });
+    const guard = new JwtAuthGuard(verifier, revocations, new Reflector());
     expect(await guard.canActivate(ctx)).toBe(true);
+  });
+
+  it('lets @Public routes through without any token (and without asking the store)', async () => {
+    const { ctx, reflector } = context({ metadata: { [IS_PUBLIC_KEY]: true } });
+    const guard = new JwtAuthGuard(verifier, revocations, reflector);
+    expect(await guard.canActivate(ctx)).toBe(true);
+    expect(revocations.isRevoked).not.toHaveBeenCalled();
   });
 
   it('lets the health probes through by path (the shared module cannot carry @Public)', async () => {
     const { reflector } = context({});
-    const guard = new JwtAuthGuard(verifier, reflector);
+    const guard = new JwtAuthGuard(verifier, revocations, reflector);
     for (const path of ['/health/live', '/health/ready', '/health/live/']) {
       const { ctx } = context({ path });
       expect(await guard.canActivate(ctx)).toBe(true);

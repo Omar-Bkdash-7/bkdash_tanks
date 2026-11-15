@@ -144,7 +144,10 @@ export const authRegisterResponseSchema = z.union([
   z
     .object({
       ok: z.literal(false),
-      reason: z.enum(['duplicate_email', 'duplicate_phone']),
+      // `rate_limited` (M1.8, ADDITIVE): auth's per-email/per-phone limit
+      // spent for the window — a retryable condition, a client MAY wait
+      // for `Retry-After`-style backoff, unlike the duplicates.
+      reason: z.enum(['duplicate_email', 'duplicate_phone', 'rate_limited']),
     })
     .strict(),
 ]);

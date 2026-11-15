@@ -7,6 +7,11 @@ import type { PrismaService } from '../prisma/prisma.service.js';
 import type { OtpService } from '../otp/otp.service.js';
 import type { TokenService } from '../token/token.service.js';
 import type { OtpConfig } from '../config/otp.config.js';
+import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
+import type {
+  AuthRateLimitStore,
+  RateLimitVerdict,
+} from '../ratelimit/rate-limit.store.js';
 import type { SessionService } from '../session/session.service.js';
 
 interface UserRow {
@@ -160,6 +165,9 @@ function makeHandlers(input: {
   verify?: OtpService['verify'];
   publish?: OtpCommandPublisher;
   logger?: Logger;
+  /** M1.8: the per-identity store + validated limits (tests of the damper). */
+  rateLimit?: AuthRateLimitStore;
+  rateLimitConfig?: AuthRateLimitConfig;
 }): {
   handlers: OtpRpcHandlers;
   publish: OtpCommandPublisher;
@@ -180,10 +188,42 @@ function makeHandlers(input: {
     tokens,
     sessions,
     publishOtp: publish,
+    ...(input.rateLimit ? { rateLimit: input.rateLimit } : {}),
+    ...(input.rateLimitConfig
+      ? { rateLimitConfig: input.rateLimitConfig }
+      : {}),
     ...(input.logger ? { logger: input.logger } : {}),
   });
   return { handlers, publish, tokens, sessions };
 }
+
+/** A scripted store: every hit rules by the given verdicts in order. */
+function scriptedRateLimit(
+  verdicts: RateLimitVerdict[],
+): AuthRateLimitStore & {
+  hits: Array<{ scope: string; identity: string; limit: number; windowMs: number }>;
+} {
+  let call = 0;
+  const hits: Array<{
+    scope: string;
+    identity: string;
+    limit: number;
+    windowMs: number;
+  }> = [];
+  return {
+    hits,
+    hit: async (scope, identity, limit, windowMs) => {
+      hits.push({ scope, identity, limit, windowMs });
+      return verdicts[Math.min(call++, verdicts.length - 1)]!;
+    },
+  };
+}
+
+const RATE_LIMIT_CONFIG: AuthRateLimitConfig = {
+  otpEmailLimit: 5,
+  registerLimit: 5,
+  windowSeconds: 900,
+};
 
 function adminDb(): FakeDb {
   return {
@@ -281,6 +321,56 @@ describe('OtpRpcHandlers — auth.otp.request', () => {
     const { handlers } = makeHandlers({ db });
     await expect(handlers.handleRequest({ email: 'nope' })).rejects.toThrow();
     await expect(handlers.handleRequest('nonsense')).rejects.toThrow();
+  });
+
+  it('M1.8: the per-EMAIL limit rides the otp-email scope over one window', async () => {
+    const store = scriptedRateLimit([
+      { allowed: true, totalHits: 1, retryAfterMs: 0 },
+    ]);
+    const { handlers } = makeHandlers({
+      db,
+      rateLimit: store,
+      rateLimitConfig: RATE_LIMIT_CONFIG,
+    });
+
+    await handlers.handleRequest({ email: 'Admin@BKDash.local' });
+
+    expect(store.hits).toHaveLength(1);
+    expect(store.hits[0]?.scope).toBe('otp-email');
+    expect(store.hits[0]?.limit).toBe(5);
+    expect(store.hits[0]?.windowMs).toBe(900_000);
+  });
+
+  it('M1.8: a breached per-EMAIL limit answers the SAME {ok:true} — no code, no command, no audit row', async () => {
+    const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
+    // Five allowed requests, then the budget is spent.
+    const verdicts = Array.from({ length: 5 }, (_, i) => ({
+      allowed: true,
+      totalHits: i + 1,
+      retryAfterMs: 0,
+    }));
+    verdicts.push({ allowed: false, totalHits: 6, retryAfterMs: 123_000 });
+    const store = scriptedRateLimit(verdicts);
+    const { handlers } = makeHandlers({
+      db,
+      publish,
+      rateLimit: store,
+      rateLimitConfig: RATE_LIMIT_CONFIG,
+    });
+
+    for (let i = 0; i < 5; i++) {
+      expect(await handlers.handleRequest({ email: 'admin@bkdash.local' })).toEqual({ ok: true });
+    }
+    // The sixth request: silent suppression, identical response.
+    expect(await handlers.handleRequest({ email: 'admin@bkdash.local' })).toEqual({ ok: true });
+
+    expect(publish).toHaveBeenCalledTimes(5);
+    expect(db.events).toHaveLength(5);
+  });
+
+  it('M1.8: no store wired (bare boots) → the flow runs unlimited', async () => {
+    const { handlers } = makeHandlers({ db });
+    expect(await handlers.handleRequest({ email: 'admin@bkdash.local' })).toEqual({ ok: true });
   });
 });
 

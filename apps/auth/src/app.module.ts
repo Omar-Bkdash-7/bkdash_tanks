@@ -19,6 +19,14 @@ import type { AuthRuntimeConfig } from './config/auth.config.js';
 import { OtpModule, type OtpStore } from './otp/otp.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import {
+  RedisRateLimitStore,
+} from './ratelimit/redis-rate-limit.store.js';
+import type { AuthRateLimitStore } from './ratelimit/rate-limit.store.js';
+import {
+  RATE_LIMIT_CONFIG,
+  RATE_LIMIT_STORE,
+} from './ratelimit/rate-limit.tokens.js';
+import {
   AUTH_RPC_RABBIT_URL,
   AuthRpcRunner,
   REFRESH_CONFIG,
@@ -45,6 +53,8 @@ export class AppModule implements NestModule {
     prismaUrl?: string;
     /** Storage override for the OTP store (tests without a Redis). */
     otpStore?: OtpStore;
+    /** Storage override for the M1.8 rate limiter (tests without a Redis). */
+    rateLimitStore?: AuthRateLimitStore;
   }): DynamicModule {
     const imports: DynamicModule[] = [
       ConfigModule.forRoot({ config: options.config }),
@@ -65,6 +75,15 @@ export class AppModule implements NestModule {
             : { redisUrl: process.env['AUTH_REDIS_URL'] }),
         }),
       );
+      // M1.8: the per-identity rate limiter rides the SAME Redis the OTP
+      // store uses. An explicit override wins (tests); otherwise the
+      // mandatory AUTH_REDIS_URL backs it; with neither (a test boot that
+      // overrides the OTP store only) the limiter stays OFF — the runner
+      // injects it optionally and the flows run unlimited.
+      const redisUrl = process.env['AUTH_REDIS_URL'];
+      const rateLimitStore: AuthRateLimitStore | undefined =
+        options.rateLimitStore ??
+        (redisUrl ? new RedisRateLimitStore({ url: redisUrl }) : undefined);
       const tokenProvider: Provider = {
         provide: TOKEN_SERVICE,
         useValue: new TokenService(options.auth.jwt),
@@ -72,6 +91,11 @@ export class AppModule implements NestModule {
       providers.push(
         tokenProvider,
         { provide: REFRESH_CONFIG, useValue: options.auth.refresh },
+        {
+          provide: RATE_LIMIT_CONFIG,
+          useValue: options.auth.rateLimit,
+        },
+        { provide: RATE_LIMIT_STORE, useValue: rateLimitStore },
         { provide: AUTH_RPC_RABBIT_URL, useValue: options.auth.rabbitUrl },
         AuthRpcRunner,
       );

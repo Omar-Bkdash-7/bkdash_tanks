@@ -9,6 +9,9 @@ import { OutboxService } from '@bkdash/outbox';
 import type { RpcHandlerContext } from '@bkdash/messaging';
 import type { Logger } from 'pino';
 import { normalizeEmail, normalizePhone } from '../contact/normalize.js';
+import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
+import { identityHash } from '../otp/otp.store.js';
+import type { AuthRateLimitStore } from '../ratelimit/rate-limit.store.js';
 import type { Prisma } from '../generated/prisma/client.js';
 
 /** Structural surface the registration handler needs (tx or client). */
@@ -23,6 +26,13 @@ type DbClient = Pick<Prisma.TransactionClient, 'user' | 'authEvent'> & {
 export interface RegisterRpcHandlersOptions {
   prisma: DbClient;
   outbox: OutboxService;
+  /**
+   * M1.8: the per-EMAIL and per-PHONE dampers of the registration flow
+   * (docs/tasks/m1.md: "an extra limit per email and phone inside auth").
+   * Absent in bare boots — the flow then runs unlimited.
+   */
+  rateLimit?: AuthRateLimitStore;
+  rateLimitConfig?: AuthRateLimitConfig;
   logger?: Logger;
 }
 
@@ -38,16 +48,77 @@ export interface RegisterRpcHandlersOptions {
  * error" — not a transport-level `{ error }` blob the caller cannot render
  * field-level. The unique constraints back the pre-check up: a lost race
  * against a concurrent registration maps the P2002 to the same reasons.
+ *
+ * M1.8 adds the rate limit: per-EMAIL and per-PHONE counters BEFORE the
+ * duplicate checks — a flood of registrations with one identity trips
+ * `rate_limited` (a new additive reason) instead of hammering the users
+ * table and the outbox.
  */
 export class RegisterRpcHandlers {
   private readonly prisma: DbClient;
   private readonly outbox: OutboxService;
+  private readonly rateLimit?: AuthRateLimitStore;
+  private readonly rateLimitConfig?: AuthRateLimitConfig;
   private readonly logger?: Logger;
 
   constructor(options: RegisterRpcHandlersOptions) {
     this.prisma = options.prisma;
     this.outbox = options.outbox;
+    this.rateLimit = options.rateLimit;
+    this.rateLimitConfig = options.rateLimitConfig;
     this.logger = options.logger;
+  }
+
+  /**
+   * M1.8: TWO counters per request — `register-email` (hashed address)
+   * then `register-phone` — one window budget each. The store fails open
+   * (a Redis outage never blocks registration).
+   */
+  private async registerLimited(
+    email: string,
+    phone: string,
+  ): Promise<boolean> {
+    if (!this.rateLimit || !this.rateLimitConfig) {
+      return false; // No store wired (bare boots): the flow runs unlimited.
+    }
+    const windowMs = this.rateLimitConfig.windowSeconds * 1000;
+    const byEmail = await this.rateLimit.hit(
+      'register-email',
+      identityHash(email),
+      this.rateLimitConfig.registerLimit,
+      windowMs,
+    );
+    if (!byEmail.allowed) {
+      this.logger?.info(
+        {
+          rpc: 'auth.register',
+          outcome: 'rate_limited',
+          scope: 'email',
+          totalHits: byEmail.totalHits,
+        },
+        'auth.register.handled',
+      );
+      return true;
+    }
+    const byPhone = await this.rateLimit.hit(
+      'register-phone',
+      phone,
+      this.rateLimitConfig.registerLimit,
+      windowMs,
+    );
+    if (!byPhone.allowed) {
+      this.logger?.info(
+        {
+          rpc: 'auth.register',
+          outcome: 'rate_limited',
+          scope: 'phone',
+          totalHits: byPhone.totalHits,
+        },
+        'auth.register.handled',
+      );
+      return true;
+    }
+    return false;
   }
 
   async handleRegister(
@@ -57,6 +128,12 @@ export class RegisterRpcHandlers {
     const message = parseRegisterMessage(raw);
     const email = normalizeEmail(message.email);
     const phone = normalizePhone(message.phone);
+
+    // M1.8: the damper BEFORE the duplicate checks — a flood must not
+    // reach the database at all.
+    if (await this.registerLimited(email, phone)) {
+      return { ok: false, reason: 'rate_limited' };
+    }
 
     // Typed duplicate answers without exceptions (the happy path of the
     // verify item). The DB unique constraints remain the last word.
