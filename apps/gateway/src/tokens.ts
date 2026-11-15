@@ -13,11 +13,28 @@ export const THROTTLER_STORAGE_INSTANCE = Symbol(
   'bkdash.gateway.throttler-storage',
 );
 
-/** The RabbitMQ URL consumed for `auth.session.revoked` (optional). */
+/**
+ * The RabbitMQ URL: consumed for `auth.session.revoked` (M1.8) and used for
+ * the identity routes' auth RPC calls (M1.9). Optional — a brokerless boot
+ * still serves health and the docs, and the identity routes answer 503.
+ */
 export const GATEWAY_RABBIT_URL = Symbol('bkdash.gateway.rabbit.url');
 
 /** The access-token lifetime of the revocation keys (seconds). */
 export const GATEWAY_ACCESS_TOKEN_TTL = Symbol(
   'bkdash.gateway.access-token-ttl',
 );
+
+/**
+ * The gateway→auth RPC port the identity routes call (M1.9). Resolved to the
+ * `AuthRpcClient` adapter; the controllers inject the token, never the class.
+ */
+export const AUTH_RPC = Symbol('bkdash.gateway.auth-rpc');
+
+/**
+ * An optional `AuthRpcTransport` override (tests own the channel) — the same
+ * override spirit as the M1.8 throttler storage, so the adapter's boundary
+ * behavior is unit-testable without a broker.
+ */
+export const AUTH_RPC_TRANSPORT = Symbol('bkdash.gateway.auth-rpc-transport');
 
