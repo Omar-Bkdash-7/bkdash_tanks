@@ -18,8 +18,11 @@ import { Roles } from '../src/auth/roles.decorator.js';
 import { RequirePermissions } from '../src/auth/permissions.decorator.js';
 import { AppModule } from '../src/app.module.js';
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
+import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { configureGatewayApp } from '../src/gateway.setup.js';
+import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
 import { z } from 'zod';
+import { ThrottlerStorageService } from '@nestjs/throttler';
 
 /**
  * M1.7 verification over a real HTTP server (docs/tasks/m1.md):
@@ -151,7 +154,18 @@ describe('gateway security (e2e)', () => {
     });
 
     const moduleRef = await Test.createTestingModule({
-      imports: [AppModule.forRoot({ config, logger, auth })],
+      imports: [
+        AppModule.forRoot({
+          config,
+          logger,
+          auth,
+          runtime: loadGatewayRuntimeConfig({}),
+          // No Redis in this suite: in-process throttler storage and an
+          // empty revocation store (the M1.8 e2e exercises the real ones).
+          throttlerStorage: new ThrottlerStorageService(),
+          revocationStore: new InMemoryRevocationStore(),
+        }),
+      ],
       controllers: [ProbeController],
     }).compile();
     app = moduleRef.createNestApplication();

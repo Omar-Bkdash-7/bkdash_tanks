@@ -11,7 +11,10 @@ import {
 } from '@bkdash/common';
 import { AppModule } from '../src/app.module.js';
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
+import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { configureGatewayApp } from '../src/gateway.setup.js';
+import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
+import { ThrottlerStorageService } from '@nestjs/throttler';
 
 /** The validated config built inline — a unit test needs no environment. */
 const config: AppConfig = {
@@ -40,7 +43,18 @@ describe('gateway skeleton over HTTP (unit)', () => {
     });
 
     const moduleRef = await Test.createTestingModule({
-      imports: [AppModule.forRoot({ config, logger, auth })],
+      imports: [
+        AppModule.forRoot({
+          config,
+          logger,
+          auth,
+          runtime: loadGatewayRuntimeConfig({}),
+          // No Redis in unit tests: the package's in-process throttler
+          // storage and an empty revocation store.
+          throttlerStorage: new ThrottlerStorageService(),
+          revocationStore: new InMemoryRevocationStore(),
+        }),
+      ],
     }).compile();
     app = moduleRef.createNestApplication();
     app.useGlobalFilters(new AllExceptionsFilter(logger));
