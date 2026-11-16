@@ -235,7 +235,8 @@ describe('inventory schema + units seed (integration)', () => {
       data: {
         sku,
         type: 'RAW_MATERIAL',
-        name: 'مادة خام للاختبار',
+        // Real Arabic text, written as escapes so the file stays ASCII.
+        name: '\u0645\u0627\u062f\u0629 \u062e\u0627\u0645 \u0644\u0644\u0627\u062e\u062a\u0628\u0627\u0631',
         unitCode: 'KG',
         allowNegative: true,
       },

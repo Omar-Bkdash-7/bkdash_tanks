@@ -79,3 +79,28 @@ export const authUserStatusChangedDataSchema = z
 export type AuthUserStatusChangedData = z.infer<
   typeof authUserStatusChangedDataSchema
 >;
+
+/**
+ * The catalogue row changed (M2.2) — consumers: sales and the gateway, which
+ * keep their own SKU/name snapshot so a document or a list row does not need a
+ * synchronous call to inventory. `changeType` says what happened; ARCHIVED is
+ * an item taken out of the catalogue, never a deleted row.
+ */
+export const INVENTORY_ITEM_CHANGED_EVENT = 'inventory.item.changed.v1';
+
+export const inventoryItemChangedDataSchema = z
+  .object({
+    itemId: z.uuid(),
+    changeType: z.enum(['CREATED', 'UPDATED', 'ARCHIVED']),
+    sku: z.string().min(1).max(40),
+    name: z.string().min(1).max(160),
+    type: z.enum(['RAW_MATERIAL', 'CONSUMABLE', 'FINISHED_GOOD', 'TRADED_GOOD']),
+    unitCode: z.string().min(1).max(10),
+  })
+  .strict();
+
+export type InventoryItemChangedData = z.infer<
+  typeof inventoryItemChangedDataSchema
+>;
+
+export type InventoryItemChangeType = InventoryItemChangedData['changeType'];
