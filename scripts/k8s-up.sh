@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # scripts/k8s-up.sh — bring the platform up on kind: the supporting
-# infrastructure (M1.11) and the three services on top of it (M1.12.1).
+# infrastructure (M1.11), the three services on top of it (M1.12.1) and the
+# Gateway API entry point served by Envoy Gateway (M1.12.2).
 # `npm run k8s:up` is the documented entry point.
 #
 # What it does, in order:
@@ -9,22 +10,27 @@
 #      the file is missing or predates the applications' Secret (the generated
 #      copy is gitignored),
 #   2. creates the kind cluster from deploy/k8s/kind-config.yaml when it does
-#      not exist yet — one node, host 8080 -> node 80,
-#   3. applies the infrastructure overlay (namespace, PostgreSQL, Redis,
-#      RabbitMQ, Mailpit),
-#   4. builds the service images that are missing and loads all four into the
+#      not exist yet — one node, host 8080 -> node 80, and the apiserver's
+#      NodePort range widened to include 80 (kind-config.yaml),
+#   3. installs Envoy Gateway with Helm per the official quickstart when it
+#      is not installed yet (pinned EG_VERSION, its namespace), and waits
+#      for its control plane to be Available — the CRDs the overlay needs
+#      ship with the chart,
+#   4. applies the infrastructure overlay (namespace, PostgreSQL, Redis,
+#      RabbitMQ, Mailpit, and the GatewayClass/Gateway/EnvoyProxy/HTTPRoute),
+#   5. builds the service images that are missing and loads all four into the
 #      node with `kind load docker-image` — nothing is pulled from a registry,
-#   5. applies the migration Jobs, waits for them to complete, and only then
+#   6. applies the migration Jobs, waits for them to complete, and only then
 #      applies the Deployments, so no service ever boots against a schema that
 #      does not exist yet,
-#   6. waits for every workload to report its rollout as complete, so the
-#      command returning means "Ready", not "submitted",
-#   7. prints the addresses a developer needs (port-forwards for the UIs and
-#      the gateway).
+#   7. waits for every workload to report its rollout as complete — including
+#      the managed Envoy deployment and the Gateway's Programmed condition —
+#      so the command returning means "Ready", not "submitted",
+#   8. prints the addresses a developer needs.
 #
-# Idempotent: a second run re-applies both overlays, re-runs the migrations
-# and waits again. Data lives in the cluster's claims; `npm run k8s:down`
-# deletes the cluster, hence them.
+# Idempotent: a second run re-applies the overlay, re-runs the migrations
+# and waits again; the Helm release is detected and skipped. Data lives in
+# the cluster's claims; `npm run k8s:down` deletes the cluster, hence them.
 set -euo pipefail
 
 CLUSTER_NAME="${KIND_CLUSTER_NAME:-bkdash}"
@@ -34,6 +40,10 @@ OVERLAY_DIR="$ROOT_DIR/deploy/k8s/overlays/dev"
 MIGRATIONS_DIR="$OVERLAY_DIR/migrations"
 APPS_DIR="$OVERLAY_DIR/apps"
 NAMESPACE="bkdash"
+EG_NAMESPACE="envoy-gateway-system"
+# Envoy Gateway, pinned by tag — steering forbids `latest`. The current
+# release at the time of M1.12.2; `helm upgrade` moves it deliberately.
+EG_VERSION="${EG_VERSION:-v1.10.0}"
 ROLLOUT_TIMEOUT="${K8S_ROLLOUT_TIMEOUT:-600s}"
 JOB_TIMEOUT="${K8S_JOB_TIMEOUT:-600s}"
 SERVICES=(auth notification gateway)
@@ -49,6 +59,7 @@ require() {
 require kind
 require kubectl
 require docker
+require helm
 
 # --- 1. the development secrets -------------------------------------------
 if [ ! -f "$OVERLAY_DIR/secrets.yaml" ]; then
@@ -88,11 +99,26 @@ EOF
   kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG" --wait 120s
 fi
 
-# --- 3. the infrastructure -------------------------------------------------
+# --- 3. Envoy Gateway — the Gateway API controller (M1.12.2) ---------------
+# The official quickstart, verbatim shape: install the chart (it carries the
+# Gateway API and Envoy Gateway CRDs), wait for the control plane to become
+# Available. Detected by the release's status, so a second `up` skips it;
+# a different EG_VERSION is moved with `helm upgrade` on purpose.
+if helm status eg -n "$EG_NAMESPACE" >/dev/null 2>&1; then
+  echo "== Envoy Gateway is installed (helm release 'eg', $EG_VERSION)"
+else
+  echo "== installing Envoy Gateway $EG_VERSION with Helm (official quickstart)"
+  helm install eg oci://docker.io/envoyproxy/gateway-helm \
+    --version "$EG_VERSION" -n "$EG_NAMESPACE" --create-namespace
+  kubectl wait --timeout=5m -n "$EG_NAMESPACE" \
+    deployment/envoy-gateway --for=condition=Available
+fi
+
+# --- 4. the infrastructure, and the Gateway API resources ------------------
 echo "== applying the infrastructure overlay"
 kubectl apply -k "$OVERLAY_DIR"
 
-# --- 4. the images ---------------------------------------------------------
+# --- 5. the images ---------------------------------------------------------
 for service in "${SERVICES[@]}"; do
   if ! docker image inspect "bkdash/$service:local" >/dev/null 2>&1; then
     echo "== building bkdash/$service:local"
@@ -112,8 +138,9 @@ load_images+=("bkdash/migrate:local")
 echo "== loading the images into the kind node"
 kind load docker-image --name "$CLUSTER_NAME" "${load_images[@]}"
 
-# --- 5. the schemas, before anything serves --------------------------------
+# --- 6. the schemas, before anything serves --------------------------------
 echo "== applying the migration jobs"
+
 # A Job's pod template is immutable and a completed Job is simply skipped, so
 # every `up` deletes them first and re-runs the migrations.
 kubectl -n "$NAMESPACE" delete job "${MIGRATED_SERVICES[@]/#/migrate-}" --ignore-not-found
@@ -123,7 +150,7 @@ for service in "${MIGRATED_SERVICES[@]}"; do
   kubectl -n "$NAMESPACE" wait --for=condition=complete "job/migrate-$service" --timeout "$JOB_TIMEOUT"
 done
 
-# --- 6. the applications ---------------------------------------------------
+# --- 7. the applications ---------------------------------------------------
 echo "== applying the applications overlay"
 kubectl apply -k "$APPS_DIR"
 
@@ -136,20 +163,37 @@ for service in "${SERVICES[@]}"; do
   kubectl -n "$NAMESPACE" rollout status "deployment/$service" --timeout "$ROLLOUT_TIMEOUT"
 done
 
+# --- 8. the Gateway API data plane -----------------------------------------
+# Envoy Gateway provisions the managed Envoy deployment for the Gateway once
+# the route is attached; wait for its rollout and for the Gateway's own
+# Programmed condition, wherever in the cluster the infrastructure landed.
+ENVOY_DEPLOYMENT="$(kubectl get deploy -A \
+  --selector=gateway.envoyproxy.io/owning-gateway-name=bkdash \
+  -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+if [ -n "$ENVOY_DEPLOYMENT" ]; then
+  ENVOY_NS="$(kubectl get deploy -A \
+    --selector=gateway.envoyproxy.io/owning-gateway-name=bkdash \
+    -o jsonpath='{.items[0].metadata.namespace}')"
+  kubectl -n "$ENVOY_NS" rollout status "deployment/$ENVOY_DEPLOYMENT" --timeout "$ROLLOUT_TIMEOUT"
+fi
+kubectl -n "$NAMESPACE" wait --for=condition=programmed gateway/bkdash --timeout "$ROLLOUT_TIMEOUT"
+
 echo
 kubectl -n "$NAMESPACE" get pods
 echo
 cat <<'EOF'
-The platform is Ready: the infrastructure, both migration Jobs and the three
-services. The UIs and the gateway are not published by the cluster -- reach
-them with a port-forward:
+The platform is Ready: the infrastructure, both migration Jobs, the three
+services (the gateway twice) and the Gateway API entry point. The gateway is
+published by the kind node itself:
 
-  kubectl -n bkdash port-forward svc/gateway 8081:80     # http://localhost:8081/health/ready
+  http://localhost:8080            # the Gateway -> Envoy -> gateway service
+  scripts/smoke-m1.sh              # the M1 walk against the same address
+
+The UIs are not published by the cluster -- reach them with a port-forward:
+
   kubectl -n bkdash port-forward svc/rabbitmq 15673:15672 # http://localhost:15673 (admin)
-  kubectl -n bkdash port-forward svc/mailpit 8025:8025    # http://localhost:8025
+  kubectl -n bkdash port-forward svc/mailpit 8025:8025    # the smoke reads the code here
 
-8081 rather than 8080: the kind node itself holds host port 8080 (mapped to
-its 80 for the Gateway API of M1.12.2). 15673 rather than 15672 avoids the
-compose broker. PostgreSQL and Redis are in-cluster only; `kubectl -n bkdash
-exec` reaches them.
+15673 rather than 15672 avoids the compose broker. PostgreSQL and Redis are
+in-cluster only; `kubectl -n bkdash exec` reaches them.
 EOF
