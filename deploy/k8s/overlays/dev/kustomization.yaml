@@ -1,0 +1,17 @@
+# dev — the local kind environment (M1.11).
+#
+# The base is stage-neutral; this overlay adds the two development Secrets
+# and pins the namespace. `npm run k8s:up` generates secrets.yaml from
+# secrets.example.yaml when it is missing (the generated file is gitignored,
+# the same rule the compose stack applies to deploy/compose/.env).
+#
+#   npm run k8s:up
+#
+# There is no images/ or replicas/ tuning here yet: the applications join in
+# M1.12.1, and their overlay carries the image tags loaded into kind.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bkdash
+resources:
+  - ../../base
+  - secrets.yaml

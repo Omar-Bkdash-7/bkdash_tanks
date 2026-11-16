@@ -26,6 +26,8 @@
     "infra:reset": "cd deploy/compose && docker compose down -v && docker compose up -d",
     "infra:ps": "cd deploy/compose && docker compose ps",
     "infra:logs": "cd deploy/compose && docker compose logs -f",
+    "k8s:up": "bash scripts/k8s-up.sh",
+    "k8s:down": "bash scripts/k8s-down.sh",
     "test:int": "vitest run --config ./vitest.config.int.ts",
     "prisma:sync-common": "node scripts/prisma-sync-common.mjs",
     "gen:service": "node scripts/gen-service.mjs",
