@@ -1,0 +1,15 @@
+# The GatewayClass of the platform (M1.12.2). Cluster-scoped: one class for
+# the whole cluster, managed by Envoy Gateway's controller per the official
+# quickstart (docs: gateway.envoyproxy.io, "Quickstart", v1.10.0).
+#
+# The class name is the platform's own (`bkdash`), not the quickstart's
+# `eg` — the quickstart's names are its example app's; the controller name is
+# the verbatim contract.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: bkdash
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller

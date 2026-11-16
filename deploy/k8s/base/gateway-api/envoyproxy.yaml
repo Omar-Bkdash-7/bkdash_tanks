@@ -1,0 +1,34 @@
+# The EnvoyProxy configuration of the bkdash Gateway (M1.12.2).
+#
+# Envoy Gateway provisions a Service for the managed Envoy Proxy of every
+# Gateway, LoadBalancer by default. kind has no LoadBalancer implementation;
+# instead of MetalLB, the kind node itself publishes the entry point — host
+# 8080 maps to the node's port 80 (kind-config.yaml), so the Envoy service
+# becomes a NodePort pinned to 80. This is the official customization
+# mechanism of Envoy Gateway (docs: "Customize EnvoyProxy" → "Patching
+# Service for EnvoyProxy", StrategicMerge on the generated Service), attached
+# per Gateway through Gateway.infrastructure.parametersRef, which the docs
+# show as the encouraged pattern for a single Gateway.
+#
+# The Service's ports merge by `port` (the merge key of Service.spec.ports);
+# the generated http port is 80 (the quickstart's listener), so this patch
+# adds nodePort 80 to exactly that port and nothing else.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: bkdash
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              type: NodePort
+              ports:
+                - port: 80
+                  nodePort: 80

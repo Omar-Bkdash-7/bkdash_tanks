@@ -29,12 +29,13 @@ Applications (M1.12.1):
 | --- | --- | --- |
 | auth | Deployment, probes, 1 replica | `auth:80` → 3000 |
 | notification | Deployment, probes, 1 replica | `notification:80` → 3000 |
-| gateway | Deployment, probes, 1 replica | `gateway:80` → 3000 |
+| gateway | Deployment, probes, **2 replicas** (dev overlay) | `gateway:80` → 3000 |
 | `migrate-auth`, `migrate-notification` | Job per schema-owning service | runs before the Deployments |
 
 Everything lives in the `bkdash` namespace. The kind node maps host port
-8080 to its port 80 (`kind-config.yaml`), which is the address the Gateway
-API of M1.12.2 will serve on.
+8080 to its port 80 (`kind-config.yaml`), and the Gateway API serves on
+exactly that address: the managed Envoy service is a NodePort pinned to
+node port 80 (see the Gateway API section below).
 
 Only PostgreSQL, RabbitMQ and Redis keep data, in the cluster's own
 claims. Mailpit's inbox is an `emptyDir`: a restarted pod starts empty,
@@ -42,13 +43,15 @@ which is what a development inbox should do.
 
 ## Layout
 
-    kind-config.yaml          one node, host 8080 -> node 80
+    kind-config.yaml          one node, host 8080 -> node 80, apiserver
+                              NodePort range widened to include 80
     base/                     stage-neutral manifests: namespace + the four
                               infrastructure pieces + the three services +
-                              the migration jobs
+                              the migration jobs + the gateway-api resources
     overlays/dev/             the namespace pin and the development Secrets
     overlays/dev/migrations/  the schema Jobs (applied before the services)
-    overlays/dev/apps/        the three Deployments (applied last)
+    overlays/dev/apps/        the three Deployments, the gateway at 2
+                              replicas (applied last)
     overlays/dev/secrets.example.yaml   the values the overlay reads (versioned)
     overlays/dev/secrets.yaml           the generated copy (gitignored)
 
@@ -78,30 +81,79 @@ would create the services at the same moment as the Jobs and let them boot
 against a missing schema. The Jobs are deleted before each `up` because a
 Job's pod template is immutable and a completed Job would never run again.
 
+## The Gateway API (M1.12.2)
+
+The cluster's HTTP entry point is the Kubernetes Gateway API, served by
+[Envoy Gateway](https://gateway.envoyproxy.io) — installed with Helm per
+its official quickstart, pinned by version (no `latest`):
+
+    helm install eg oci://docker.io/envoyproxy/gateway-helm \
+      --version v1.10.0 -n envoy-gateway-system --create-namespace
+
+`npm run k8s:up` runs this itself (skipping it when the release already
+exists) and ships the chart's CRDs, so the manifest tree below needs no
+extra CRD step. `EG_VERSION=…` overrides the pin; moving it is a
+deliberate `helm upgrade`, not a side effect of re-running.
+
+Four resources in `base/gateway-api/`, all named `bkdash`:
+
+- **GatewayClass `bkdash`** — cluster-scoped, `controllerName`
+  `gateway.envoyproxy.io/gatewayclass-controller` (verbatim from the
+  quickstart; the class name is ours).
+- **Gateway `bkdash`** — one HTTP listener on port 80, in `bkdash`.
+- **EnvoyProxy `bkdash`** — the Gateway's infrastructure configuration,
+  attached through `Gateway.infrastructure.parametersRef`: it
+  strategic-merges Envoy Gateway's managed Envoy Service into a
+  **NodePort with `nodePort: 80`**. kind has no LoadBalancer
+  implementation; instead of adding MetalLB, the kind node itself
+  publishes the entry point — `kind-config.yaml` maps host 8080 to node
+  port 80, so `http://localhost:8080` is the Gateway.
+- **HTTPRoute `bkdash`** — everything (`/`) arriving at the Gateway goes
+  to the `gateway` Service of M1.12.1, whose two replicas Envoy
+  load-balances across.
+
+One consequence to know about: NodePort 80 is below the kubeadm default
+`service-node-port-range` (30000-32767), so `kind-config.yaml` widens the
+apiserver's range to 80-32767. That flag only applies at cluster creation
+— an existing M1.11 cluster must be recreated once
+(`npm run k8s:down && npm run k8s:up`; the dev cluster is disposable and
+`up` re-provisions everything, migrations included).
+
 ## Verifying it by hand
 
     kubectl -n bkdash get pods
     kubectl -n bkdash get pvc
     kubectl -n bkdash get jobs
+    kubectl get gatewayclass,gateway,httproute -A
 
     # the eight domain databases of docs/design/01-summary.md
     kubectl -n bkdash exec postgres-0 -- psql -U postgres -lqt
 
-    # the gateway answers its readiness probe
-    kubectl -n bkdash port-forward svc/gateway 8081:80
-    curl -i http://localhost:8081/health/ready
+    # the Gateway API entry point (host 8080 -> node 80 -> Envoy -> gateway)
+    curl -i http://localhost:8080/health/ready
+    scripts/smoke-m1.sh
 
     # the RabbitMQ UI (login: admin + RABBITMQ_DEFAULT_PASS from the Secret)
     kubectl -n bkdash port-forward svc/rabbitmq 15673:15672
 
-    # the inbox the OTP smoke test reads
+    # the inbox the OTP smoke test reads — run this BEFORE scripts/smoke-m1.sh,
+    # which fetches the OTP code from Mailpit's API on localhost:8025
     kubectl -n bkdash port-forward svc/mailpit 8025:8025
+
+To watch the two-replica property directly, delete a gateway pod while
+curling — the Service and Envoy route around it:
+
+    kubectl -n bkdash delete pod -l app.kubernetes.io/name=gateway --wait=false
 
 The bootstrap script runs once, on the first boot of an empty data
 directory; on later boots PostgreSQL finds the databases and skips it.
 
+Like host 8080, host 8025 can hold only one Mailpit: stop the compose
+one before the port-forward (`docker stop bkdash-mailpit`) or the
+`kubectl port-forward` fails to bind and the smoke reads the wrong
+inbox — compose's.
+
 ## Not here yet
 
-The Gateway API (GatewayClass, Gateway, HTTPRoute) and Envoy Gateway are
-M1.12.2. Resource budgets per stage, replicas, NetworkPolicies and HPAs are
-M6.
+Resource budgets per stage beyond the generated requests, NetworkPolicies
+and HPAs are M6.
