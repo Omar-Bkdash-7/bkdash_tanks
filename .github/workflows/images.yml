@@ -1,0 +1,119 @@
+# Container images for the three services (docs/tasks/m1.md M1.13).
+#
+# On every push to `main` and on every release tag (`v*`), a matrix builds one
+# image per service with Buildx and the GitHub Actions cache, and pushes it to
+# GHCR as ghcr.io/<owner>/bkdash-<service>:
+#
+#   sha-<short>  the commit under build — pins a deployment to an exact image
+#   main         the tip of the default branch (branch pushes only)
+#   <tag>        the release tag itself (tag pushes only)
+#
+# Decisions that matter (the full record is docs/adr/022-image-workflow.md):
+# - ONE image per service from the repository's single Dockerfile: `SERVICE`
+#   is the build argument (ADR-007), so the matrix has no per-service build
+#   logic to drift.
+# - The matrix shares ONE cache scope (`bkdash-images`, mode=max). The heavy
+#   layers — `npm ci` and the compiled libraries in `build-base` — are
+#   byte-identical for all three services, so a shared scope turns two of the
+#   three builds into cache hits instead of three cold installs.
+# - `provenance: false`: attestation manifests add an unknown/unknown entry
+#   to the image index, which some local tools (compose, kind) then warn
+#   about; the commit tag already carries the provenance a developer needs.
+# - `linux/amd64` only, built natively: the images are for this project's
+#   runners and laptops, and emulating a second platform would triple the
+#   build time for no consumer.
+# - Least privilege: the workflow reads the repository and writes packages;
+#   `GITHUB_TOKEN` is the only credential.
+# - `cancel-in-progress: false` per ref: a publish that is already pushing
+#   layers must not be aborted half-way by a follow-up push.
+name: Images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: bkdash-${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      # One failing service must not hide the state of the other two.
+      fail-fast: false
+      matrix:
+        service: [auth, notification, gateway]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR requires a lowercase path. `github.repository_owner` keeps the
+      # account's own casing (Omar-Bkdash-7), which the registry rejects, so
+      # the reference is normalised once here and used everywhere below.
+      - name: Resolve the image reference
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SERVICE: ${{ matrix.service }}
+        run: echo "name=ghcr.io/${OWNER,,}/bkdash-${SERVICE}" >> "$GITHUB_OUTPUT"
+
+      # The docker-container driver is what makes cache import/export and
+      # multi-stage caching possible at all.
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags and OCI labels from the ref: `sha-<short>` always, `main` only on
+      # the default branch, the tag name only on a tag push.
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=main,enable={{is_default_branch}}
+            type=ref,event=tag
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: |
+            SERVICE=${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=bkdash-images
+          cache-to: type=gha,mode=max,scope=bkdash-images
+
+      - name: Summary
+        run: |
+          {
+            echo "### bkdash-${{ matrix.service }}"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo
+            echo "digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+        if: always()
