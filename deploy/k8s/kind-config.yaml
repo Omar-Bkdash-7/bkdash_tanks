@@ -1,10 +1,21 @@
-# kind cluster for the local platform (docs/tasks/m1.md M1.11).
+# kind cluster for the local platform (docs/tasks/m1.md M1.11; extended in
+# M1.12.2 for the Gateway API).
 #
 # One node is all the development platform needs: the workloads of M1 are a
 # handful of single-replica pods, and a second node would only add memory
 # pressure on a laptop. Host port 8080 maps to the node's port 80 so the
 # Gateway API (M1.12.2) can answer on http://localhost:8080, exactly the
 # address scripts/smoke-m1.sh already defaults to.
+#
+# The Gateway API path into the cluster is a NodePort: Envoy Gateway's
+# managed Envoy service is patched to NodePort with nodePort 80, which is
+# exactly the container port the mapping above publishes. A NodePort below
+# the kubeadm default range (30000-32767) requires the apiserver flag
+# widened once, here — this is why the M1.11 cluster had to be recreated
+# once for M1.12.2 (the dev cluster is disposable: k8s:down deletes its
+# claims on purpose). kubeadm v1beta4 (Kubernetes 1.37) expresses
+# extraArgs as name/value pairs, not a map — the map form is silently
+# ignored by this node image.
 #
 #   kind create cluster --config deploy/k8s/kind-config.yaml
 #   npm run k8s:up          # creates the cluster if it is missing, then applies
@@ -19,3 +30,11 @@ nodes:
       - containerPort: 80
         hostPort: 8080
         protocol: TCP
+kubeadmConfigPatches:
+  - |
+    apiVersion: kubeadm.k8s.io/v1beta4
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+        - name: service-node-port-range
+          value: "80-32767"

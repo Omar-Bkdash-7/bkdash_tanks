@@ -1,0 +1,9 @@
+# Two gateway replicas (M1.12.2): the verify item deletes one gateway pod
+# and the service must keep answering. The rolling update is the default
+# strategy; the second replica is what makes "delete one pod" survivable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2

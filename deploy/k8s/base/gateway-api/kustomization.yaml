@@ -1,0 +1,26 @@
+# gateway-api — the platform's entry point through the Kubernetes Gateway
+# API, served by Envoy Gateway (M1.12.2).
+#
+# The four pieces per the official quickstart (v1.10.0): a GatewayClass
+# managed by Envoy Gateway's controller, one Gateway listening on port 80,
+# the Gateway's EnvoyProxy configuration (which patches the managed Envoy
+# Service to NodePort 80 — the port kind-config.yaml publishes as host 8080),
+# and the HTTPRoute that forwards everything to the gateway Service.
+#
+# Envoy Gateway itself is installed by scripts/k8s-up.sh with Helm (its CRDs
+# and control plane are cluster infrastructure, not this manifest tree):
+#
+#   helm install eg oci://docker.io/envoyproxy/gateway-helm \
+#     --version v1.10.0 -n envoy-gateway-system --create-namespace
+#
+# The EnvoyProxy and HTTPRoute are namespaced to `bkdash` like everything
+# else; the GatewayClass is cluster-scoped and the namespace transformer
+# does not touch it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bkdash
+resources:
+  - gatewayclass.yaml
+  - envoyproxy.yaml
+  - gateway.yaml
+  - httproute.yaml

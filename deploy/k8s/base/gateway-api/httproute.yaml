@@ -1,0 +1,28 @@
+# The HTTPRoute of the platform (M1.12.2): everything arriving at the
+# Gateway is forwarded to the gateway Service of M1.12.1 (ClusterIP, port 80
+# → the pods' 3000). No hostname restriction and no path match: the gateway
+# app is the single backend of this development platform, and its routes
+# (`/v1/auth/*`, `/v1/users/*`, `/docs`, the health probes) are the
+# gateway's own business — the same rule the compose stack applies when it
+# publishes the whole container port.
+#
+# With two gateway replicas (overlays/dev/apps), Envoy load-balances across
+# them — which is what the M1.12.2 verify item ("deleting one gateway pod
+# does not interrupt service") exercises.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bkdash
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  parentRefs:
+    - name: bkdash
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: gateway
+          port: 80
