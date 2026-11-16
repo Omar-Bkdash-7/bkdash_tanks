@@ -95,6 +95,8 @@ interface PreparedMovement {
   reversalOfId: string | null;
   key: string;
   reversing: boolean;
+  /** Its exact key is already in the ledger: skip, change no balance. */
+  duplicate: boolean;
 }
 
 interface BalanceRow {
@@ -191,6 +193,7 @@ function prepare(request: StockMovementRequest): PreparedMovement {
     reversalOfId: request.reversalOfId ?? null,
     key,
     reversing,
+    duplicate: false,
   };
 }
 
@@ -269,6 +272,14 @@ export class StockEngine {
       let dirty = false;
 
       for (const movement of byItem.get(itemId) ?? []) {
+        // A reversal whose exact key already exists: this is the redelivery of
+        // a cancellation we applied before, so it is skipped like any other
+        // duplicate instead of being refused as a second reversal.
+        if (movement.duplicate) {
+          skipped.push(movement.key);
+          continue;
+        }
+
         // Rule 2: an outbound is priced at the current average; every other
         // movement carries an explicit cost (inbound cost or original cost).
         const unitCost =
@@ -389,11 +400,15 @@ export class StockEngine {
       where: {
         reversalOfId: { in: originals.map((original) => original.id) },
       },
-      select: { reversalOfId: true },
+      select: { reversalOfId: true, idempotencyKey: true },
     });
-    const alreadyReversed = new Set(
-      reversed.map((row) => row.reversalOfId).filter((id): id is string => id !== null),
-    );
+    // original id -> the key of the reversal that already points at it.
+    const reversedBy = new Map<string, string>();
+    for (const row of reversed) {
+      if (row.reversalOfId !== null) {
+        reversedBy.set(row.reversalOfId, row.idempotencyKey);
+      }
+    }
 
     for (const movement of reversals) {
       const original = byId.get(movement.reversalOfId!);
@@ -407,15 +422,24 @@ export class StockEngine {
           `cannot reverse a reversal (${original.id})`,
         );
       }
-      if (alreadyReversed.has(original.id)) {
-        throw new InvalidMovementError(
-          `movement ${original.id} was already reversed`,
-        );
-      }
       // The original dictates the item, the sign and the cost.
       movement.itemId = original.itemId;
       movement.quantity = decimalOf(original.quantity.toString()).negated();
       movement.unitCost = decimalOf(original.unitCostBase.toString());
+
+      const existingKey = reversedBy.get(original.id);
+      if (existingKey === undefined) {
+        continue;
+      }
+      if (existingKey === movement.key) {
+        // The SAME reversal, redelivered (an at-least-once cancellation): the
+        // unique key makes it a no-op — never an "already reversed" refusal.
+        movement.duplicate = true;
+        continue;
+      }
+      throw new InvalidMovementError(
+        `movement ${original.id} was already reversed`,
+      );
     }
   }
 

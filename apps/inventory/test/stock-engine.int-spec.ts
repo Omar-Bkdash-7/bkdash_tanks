@@ -268,7 +268,45 @@ describe('stock engine (integration)', () => {
     expect(balance.valueBase.toString()).toBe('70');
   });
 
-  it('refuses to reverse the same movement twice', async () => {
+  it('replays a redelivered cancellation as a no-op, not as a refusal', async () => {
+    const itemId = await createItem(true);
+    await apply([inbound(itemId, '6', '4', 1)]);
+    const original = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId },
+    });
+    const reversal: StockMovementRequest = {
+      itemId,
+      type: 'PURCHASE',
+      sourceType: 'PURCHASE_INVOICE',
+      sourceId: SOURCE_ID,
+      sourceLineId: itemId,
+      seq: 2,
+      businessDate: BUSINESS_DATE,
+      reversalOfId: original.id,
+    };
+
+    const first = await apply([reversal]);
+    expect(first.applied).toHaveLength(1);
+    const afterFirst = await balanceOf(itemId);
+    expect(afterFirst.onHand.toString()).toBe('0');
+
+    // The broker redelivers the same cancellation: same key, so it is skipped
+    // and the balance does not move again.
+    const replay = await apply([reversal]);
+    expect(replay.applied).toHaveLength(0);
+    expect(replay.skipped).toEqual([
+      `PURCHASE_INVOICE:${SOURCE_ID}:${itemId}:2:REV`,
+    ]);
+    const afterReplay = await balanceOf(itemId);
+    expect(afterReplay.onHand.toString()).toBe('0');
+    expect(afterReplay.version).toBe(afterFirst.version);
+    const rows = await prisma.stockMovement.findMany({
+      where: { itemId, reversalOfId: original.id },
+    });
+    expect(rows).toHaveLength(1);
+  });
+
+  it('refuses a DIFFERENT reversal of the same movement', async () => {
     const itemId = await createItem(true);
     await apply([inbound(itemId, '4', '2', 1)]);
     const first = await prisma.stockMovement.findFirstOrThrow({
