@@ -328,6 +328,141 @@ describe('stock engine (integration)', () => {
     ).rejects.toBeInstanceOf(InvalidMovementError);
   });
 
+  it('refuses a second DIFFERENT reversal of the same movement inside one batch', async () => {
+    const itemId = await createItem(true);
+    await apply([inbound(itemId, '4', '2', 1)]);
+    const first = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId },
+    });
+    const reversal = {
+      itemId,
+      type: 'PURCHASE' as const,
+      sourceType: 'PURCHASE_INVOICE' as const,
+      sourceId: SOURCE_ID,
+      sourceLineId: itemId,
+      seq: 2,
+      businessDate: BUSINESS_DATE,
+      reversalOfId: first.id,
+    };
+
+    // Neither request can see a reversal row in the ledger — the batch has
+    // not written one when both are resolved — so only batch-local tracking
+    // can refuse the second one.
+    await expect(
+      apply([reversal, { ...reversal, seq: 3 }]),
+    ).rejects.toBeInstanceOf(InvalidMovementError);
+
+    // The whole batch rolled back: no reversal exists and the balance stands.
+    const rows = await prisma.stockMovement.findMany({
+      where: { itemId, reversalOfId: first.id },
+    });
+    expect(rows).toHaveLength(0);
+    const balance = await balanceOf(itemId);
+    expect(balance.onHand.toString()).toBe('4');
+  });
+
+  it('skips a same-key redelivery inside one batch without moving the balance twice', async () => {
+    const itemId = await createItem(true);
+    await apply([inbound(itemId, '4', '2', 1)]);
+    const first = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId },
+    });
+    const reversal = {
+      itemId,
+      type: 'PURCHASE' as const,
+      sourceType: 'PURCHASE_INVOICE' as const,
+      sourceId: SOURCE_ID,
+      sourceLineId: itemId,
+      seq: 2,
+      businessDate: BUSINESS_DATE,
+      reversalOfId: first.id,
+    };
+
+    const result = await apply([reversal, { ...reversal }]);
+
+    expect(result.applied).toHaveLength(1);
+    expect(result.skipped).toEqual([
+      `PURCHASE_INVOICE:${SOURCE_ID}:${itemId}:2:REV`,
+    ]);
+    const balance = await balanceOf(itemId);
+    expect(balance.onHand.toString()).toBe('0');
+    const rows = await prisma.stockMovement.findMany({
+      where: { itemId, reversalOfId: first.id },
+    });
+    expect(rows).toHaveLength(1);
+  });
+
+  it('gives a reversal the type of its original, not of the caller', async () => {
+    const itemId = await createItem(true);
+    await apply([inbound(itemId, '10', '5', 1)]);
+    const original = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId },
+    });
+
+    const result = await apply([
+      {
+        itemId,
+        type: 'ADJUSTMENT',
+        sourceType: 'STOCK_ADJUSTMENT',
+        sourceId: SOURCE_ID,
+        seq: 2,
+        businessDate: BUSINESS_DATE,
+        reversalOfId: original.id,
+      },
+    ]);
+
+    // 05-inventory.md: "A reversal has the same type with the opposite sign".
+    expect(result.applied[0].type).toBe('PURCHASE');
+    expect(result.applied[0].quantity).toBe('-10');
+    const stored = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId, reversalOfId: original.id },
+    });
+    expect(stored.type).toBe('PURCHASE');
+    expect(stored.quantity.toString()).toBe('-10');
+    expect(stored.idempotencyKey).toBe(`STOCK_ADJUSTMENT:${SOURCE_ID}:-:2:REV`);
+  });
+
+  it('lets exactly one of two concurrent DIFFERENT reversals through', async () => {
+    const itemId = await createItem(true);
+    await apply([inbound(itemId, '6', '4', 1)]);
+    const original = await prisma.stockMovement.findFirstOrThrow({
+      where: { itemId },
+    });
+    const reversal = {
+      itemId,
+      type: 'PURCHASE' as const,
+      sourceType: 'PURCHASE_INVOICE' as const,
+      sourceId: SOURCE_ID,
+      sourceLineId: itemId,
+      businessDate: BUSINESS_DATE,
+      reversalOfId: original.id,
+    };
+
+    const results = await Promise.allSettled([
+      prisma.$transaction((tx: Prisma.TransactionClient) =>
+        engine.apply(tx, [{ ...reversal, seq: 2 }]),
+      ),
+      prisma.$transaction((tx: Prisma.TransactionClient) =>
+        engine.apply(tx, [{ ...reversal, seq: 3 }]),
+      ),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(InvalidMovementError);
+
+    const rows = await prisma.stockMovement.findMany({
+      where: { itemId, reversalOfId: original.id },
+    });
+    expect(rows).toHaveLength(1);
+    const balance = await balanceOf(itemId);
+    expect(balance.onHand.toString()).toBe('0');
+  });
+
   it('serialises two concurrent movements on one item without losing either', async () => {
     const itemId = await createItem(true);
     await apply([inbound(itemId, '10', '4', 1)]);
