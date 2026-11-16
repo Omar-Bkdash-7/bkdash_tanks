@@ -1,0 +1,315 @@
+// inventory schema — units, items, tank specs and the stock ledger
+// (docs/design/05-inventory.md, the M2.1 table source of record). The outbox
+// and the other shared structural tables live in common.prisma (synced from
+// the repo root by `npm run prisma:sync-common`).
+//
+// Two rules from the design are enforced in SQL, not here, because Prisma
+// cannot declare them (docs/design/02-conventions.md "Constraints"): the
+// CHECK constraints on stock_balances.reserved and stock_movements.quantity,
+// and the pg_trgm index behind the Arabic name search. They are hand-written
+// in the initial migration and are the reason it is not a verbatim
+// `prisma migrate` output.
+//
+// Cross-service references are soft by design; inside this service every
+// reference the design marks FK is a real foreign key.
+
+// docs/design/05-inventory.md `units.kind`.
+enum UnitKind {
+  WEIGHT
+  VOLUME
+  COUNT
+  LENGTH
+}
+
+// `items.type`: raw material, consumable (fuel and similar), finished good,
+// traded good (accessories bought and sold as is).
+enum ItemType {
+  RAW_MATERIAL
+  CONSUMABLE
+  FINISHED_GOOD
+  TRADED_GOOD
+}
+
+// `tank_specs.shape`.
+enum TankShape {
+  VERTICAL_CYLINDER
+  HORIZONTAL_CYLINDER
+  RECTANGULAR
+  CONICAL
+  OTHER
+}
+
+// `stock_movements.type`.
+enum MovementType {
+  OPENING
+  PURCHASE
+  PRODUCTION_CONSUME
+  PRODUCTION_OUTPUT
+  FUEL_CONSUMPTION
+  SALE
+  SALE_RETURN
+  ADJUSTMENT
+}
+
+// `stock_movements.sourceType` — which document raised the movement.
+enum StockSourceType {
+  PURCHASE_INVOICE
+  PRODUCTION_RUN
+  FUEL_USAGE
+  SALES_INVOICE
+  SALES_RETURN
+  STOCK_ADJUSTMENT
+}
+
+// `stock_reservations.status`.
+enum ReservationStatus {
+  ACTIVE
+  COMPLETED
+}
+
+// `stock_adjustments.type`.
+enum AdjustmentType {
+  OPENING
+  STOCKTAKE
+  MANUAL
+}
+
+// Document lifecycle shared by stock_adjustments (02-conventions.md).
+enum DocStatus {
+  DRAFT
+  CONFIRMED
+  CANCELLED
+}
+
+/// The measurement units every item is based on. Seeded with KG, TON, L, PCS.
+model Unit {
+  code   String   @id @db.VarChar(10)
+  name   String   @db.VarChar(40)
+  nameEn String?  @map("name_en") @db.VarChar(40)
+  kind   UnitKind
+
+  items Item[]
+
+  @@map("units")
+}
+
+/// Grouping used by the item list filters and the UI pickers.
+model ItemCategory {
+  id        String  @id @default(uuid(7)) @db.Uuid
+  name      String  @db.VarChar(80)
+  nameEn    String? @map("name_en") @db.VarChar(80)
+  sortOrder Int     @default(0) @map("sort_order")
+  isActive  Boolean @default(true) @map("is_active")
+
+  // <audit> (02-conventions.md).
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  items Item[]
+
+  @@index([isActive, sortOrder])
+  @@map("item_categories")
+}
+
+/// Everything the factory stores or sells. `sku` and `unitCode` are immutable
+/// once the item has a movement (docs/design/05-inventory.md); the service
+/// enforces that, the database only carries the unique keys.
+model Item {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  sku           String   @unique @db.VarChar(40)
+  barcode       String?  @unique @db.VarChar(64)
+  type          ItemType
+  name          String   @db.VarChar(160)
+  nameEn        String?  @map("name_en") @db.VarChar(160)
+  description   String?  @db.Text
+  categoryId    String?  @map("category_id") @db.Uuid
+  unitCode      String   @map("unit_code") @db.VarChar(10)
+  groupCode     String?  @map("group_code") @db.VarChar(40)
+  minStockLevel Decimal? @map("min_stock_level") @db.Decimal(18, 3)
+  // True for materials and fuel, false for finished and traded goods: the
+  // business default is set by the service when the item is created.
+  allowNegative Boolean  @map("allow_negative")
+  imageKey      String?  @map("image_key") @db.VarChar(200)
+  isActive      Boolean  @default(true) @map("is_active")
+  version       Int      @default(1)
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  category        ItemCategory?        @relation(fields: [categoryId], references: [id])
+  unit            Unit                 @relation(fields: [unitCode], references: [code])
+  tankSpec        TankSpec?
+  balance         StockBalance?
+  movements       StockMovement[]
+  reservations    StockReservation[]
+  adjustmentLines StockAdjustmentLine[]
+
+  @@index([type, isActive])
+  @@index([categoryId])
+  @@index([groupCode])
+  // The Arabic name search of M2.2 (docs/design/05-inventory.md): a trigram
+  // GIN index, declared here so `prisma migrate` owns it. The extension it
+  // depends on (pg_trgm) is created by the same migration's hand-written
+  // block — Prisma does not model extensions.
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "items_name_trgm_idx")
+  @@map("items")
+}
+
+/// 1:1 with a FINISHED_GOOD tank. Each (capacity, shape, color, layers)
+/// combination is its own item with its own SKU — there is no variants table.
+model TankSpec {
+  itemId         String   @id @map("item_id") @db.Uuid
+  capacityLiters Int      @map("capacity_liters")
+  shape          TankShape
+  color          String   @db.VarChar(30)
+  layers         Int?     @db.SmallInt
+  heightMm       Int?     @map("height_mm")
+  diameterMm     Int?     @map("diameter_mm")
+  lengthMm       Int?     @map("length_mm")
+  widthMm        Int?     @map("width_mm")
+  weightKg       Decimal? @map("weight_kg") @db.Decimal(10, 2)
+  warrantyMonths Int?     @map("warranty_months") @db.SmallInt
+
+  item Item @relation(fields: [itemId], references: [id])
+
+  @@index([capacityLiters])
+  @@index([shape])
+  @@index([color])
+  @@map("tank_specs")
+}
+
+/// One row per item: on hand, reserved, the weighted average cost in BASE and
+/// the stored value. `available` is onHand - reserved (never stored).
+/// CHECK (reserved >= 0) is hand-written in the migration.
+model StockBalance {
+  itemId            String    @id @map("item_id") @db.Uuid
+  onHand            Decimal   @default(0) @map("on_hand") @db.Decimal(18, 3)
+  reserved          Decimal   @default(0) @db.Decimal(18, 3)
+  avgCostBase       Decimal   @default(0) @map("avg_cost_base") @db.Decimal(18, 6)
+  valueBase         Decimal   @default(0) @map("value_base") @db.Decimal(18, 4)
+  lastMovementAt    DateTime? @map("last_movement_at") @db.Timestamptz(6)
+  // Set when the low-stock alert is published, cleared when the balance
+  // recovers above the threshold (docs/design/05-inventory.md rule 5).
+  lowStockAlertedAt DateTime? @map("low_stock_alerted_at") @db.Timestamptz(6)
+  version           Int       @default(1)
+
+  item Item @relation(fields: [itemId], references: [id])
+
+  @@map("stock_balances")
+}
+
+/// The append-only ledger. A correction is a reversing row that points at the
+/// original through `reversalOfId` (02-conventions.md "Ledger conventions").
+/// CHECK (quantity <> 0) is hand-written in the migration.
+model StockMovement {
+  id             String          @id @default(uuid(7)) @db.Uuid
+  itemId         String          @map("item_id") @db.Uuid
+  type           MovementType
+  quantity       Decimal         @db.Decimal(18, 3)
+  unitCostBase   Decimal         @map("unit_cost_base") @db.Decimal(18, 6)
+  valueBase      Decimal         @map("value_base") @db.Decimal(18, 4)
+  balanceAfter   Decimal         @map("balance_after") @db.Decimal(18, 3)
+  avgCostAfter   Decimal         @map("avg_cost_after") @db.Decimal(18, 6)
+  sourceType     StockSourceType @map("source_type")
+  sourceId       String          @map("source_id") @db.Uuid
+  sourceLineId   String?         @map("source_line_id") @db.Uuid
+  // `{sourceType}:{sourceId}:{lineId or -}:{seq}`, `:REV` for a reversal.
+  idempotencyKey String          @unique @map("idempotency_key") @db.VarChar(160)
+  reversalOfId   String?         @map("reversal_of_id") @db.Uuid
+  businessDate   DateTime        @map("business_date") @db.Date
+  occurredAt     DateTime        @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  note           String?         @db.Text
+  createdBy      String?         @map("created_by") @db.Uuid
+
+  item       Item            @relation(fields: [itemId], references: [id])
+  reversalOf StockMovement?  @relation("MovementReversal", fields: [reversalOfId], references: [id])
+  reversals  StockMovement[] @relation("MovementReversal")
+
+  @@index([itemId, occurredAt])
+  @@index([sourceType, sourceId])
+  @@index([businessDate])
+  @@index([reversalOfId])
+  @@map("stock_movements")
+}
+
+/// A soft hold on stock (sales orders in M3+). Remaining reservation =
+/// quantity - consumedQty - releasedQty; `available` on the balance subtracts
+/// the sum of the active rows.
+model StockReservation {
+  id             String            @id @default(uuid(7)) @db.Uuid
+  itemId         String            @map("item_id") @db.Uuid
+  quantity       Decimal           @db.Decimal(18, 3)
+  consumedQty    Decimal           @default(0) @map("consumed_qty") @db.Decimal(18, 3)
+  releasedQty    Decimal           @default(0) @map("released_qty") @db.Decimal(18, 3)
+  status         ReservationStatus @default(ACTIVE)
+  sourceType     String            @map("source_type") @db.VarChar(30)
+  sourceId       String            @map("source_id") @db.Uuid
+  sourceLineId   String            @map("source_line_id") @db.Uuid
+  idempotencyKey String            @unique @map("idempotency_key") @db.VarChar(160)
+  reservedAt     DateTime          @default(now()) @map("reserved_at") @db.Timestamptz(6)
+  completedAt    DateTime?         @map("completed_at") @db.Timestamptz(6)
+
+  item Item @relation(fields: [itemId], references: [id])
+
+  @@index([itemId, status])
+  @@index([sourceId])
+  @@map("stock_reservations")
+}
+
+/// Opening stock, a physical count or a manual correction. Confirming the
+/// document generates OPENING or ADJUSTMENT movements through the stock
+/// engine (M2.4); the document itself never changes a balance.
+model StockAdjustment {
+  id           String         @id @default(uuid(7)) @db.Uuid
+  docNo        String         @unique @map("doc_no") @db.VarChar(30)
+  type         AdjustmentType
+  status       DocStatus      @default(DRAFT)
+  reason       String?        @db.Text
+  businessDate DateTime       @map("business_date") @db.Date
+
+  // <doc> (02-conventions.md).
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  lines StockAdjustmentLine[]
+
+  @@index([type, status])
+  @@index([businessDate])
+  @@map("stock_adjustments")
+}
+
+/// One item per document: `unique (adjustmentId, itemId)`.
+model StockAdjustmentLine {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  adjustmentId String   @map("adjustment_id") @db.Uuid
+  itemId       String   @map("item_id") @db.Uuid
+  lineNo       Int      @map("line_no")
+  systemQty    Decimal  @map("system_qty") @db.Decimal(18, 3)
+  countedQty   Decimal? @map("counted_qty") @db.Decimal(18, 3)
+  deltaQty     Decimal  @map("delta_qty") @db.Decimal(18, 3)
+  // Required for a positive delta in OPENING and MANUAL (M2.4).
+  unitCostBase Decimal? @map("unit_cost_base") @db.Decimal(18, 6)
+  note         String?  @db.Text
+
+  adjustment StockAdjustment @relation(fields: [adjustmentId], references: [id])
+  item       Item            @relation(fields: [itemId], references: [id])
+
+  @@unique([adjustmentId, itemId])
+  @@index([itemId])
+  @@map("stock_adjustment_lines")
+}
