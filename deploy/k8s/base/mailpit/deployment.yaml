@@ -1,0 +1,66 @@
+# mailpit — the development inbox the OTP flow reads (M1.11).
+#
+# The tag is pinned (v1.33.1): the steering forbids `latest`, and the smoke
+# script depends on the search API staying put. Mail is deliberately
+# EPHEMERAL here (emptyDir): the cluster's inbox is a debugging aid, and a
+# restarted pod starting empty is the correct development behaviour — the
+# compose stack persists it because it also outlives a working day.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailpit
+  labels:
+    app.kubernetes.io/name: mailpit
+    app.kubernetes.io/part-of: bkdash
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mailpit
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mailpit
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      containers:
+        - name: mailpit
+          image: axllent/mailpit:v1.33.1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MP_MAX_MESSAGES
+              value: "5000"
+            - name: MP_DATABASE
+              value: /data/mailpit.db
+            # Development-only: any SMTP client may authenticate, so the
+            # notification service never needs a mail credential.
+            - name: MP_SMTP_AUTH_ACCEPT_ANY
+              value: "1"
+            - name: MP_SMTP_AUTH_ALLOW_INSECURE
+              value: "1"
+          ports:
+            - name: smtp
+              containerPort: 1025
+            - name: http
+              containerPort: 8025
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          startupProbe:
+            exec:
+              command: ["/mailpit", "readyz"]
+            periodSeconds: 3
+            failureThreshold: 20
+          readinessProbe:
+            exec:
+              command: ["/mailpit", "readyz"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["/mailpit", "readyz"]
+            periodSeconds: 20
+            timeoutSeconds: 3
+      volumes:
+        - name: data
+          emptyDir: {}

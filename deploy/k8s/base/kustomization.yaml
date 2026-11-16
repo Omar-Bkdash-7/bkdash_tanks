@@ -1,0 +1,18 @@
+# base — the supporting infrastructure of the platform (M1.11).
+#
+# Everything here is the same set the compose stack brings up: PostgreSQL,
+# RabbitMQ, Redis and Mailpit. The manifests are stage-neutral (no secrets,
+# no replicas tuning, no resource budgets) — the environment-specific parts
+# live in overlays/<stage>, the same split the service bases of M0.10.1 use.
+#
+#   kubectl apply -k deploy/k8s/overlays/dev     # the entry point (needs the dev secrets)
+#
+# The applications themselves are M1.12.1; this layer is what they talk to.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - postgres
+  - redis
+  - rabbitmq
+  - mailpit
