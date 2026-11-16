@@ -1,0 +1,26 @@
+# dev/apps — the three services in the local kind cluster (M1.12.1).
+#
+# Applied AFTER the infrastructure overlay (M1.11) and AFTER the migration
+# Jobs have completed; `npm run k8s:up` is the documented order:
+#
+#   kubectl apply -k deploy/k8s/overlays/dev            # infra + secrets
+#   kubectl apply -k deploy/k8s/overlays/dev/migrations # the schema jobs
+#   kubectl apply -k deploy/k8s/overlays/dev/apps       # the Deployments
+#
+# The tags are `:local` because the images are built by the repository's own
+# Dockerfile and loaded into the node with `kind load docker-image` — nothing
+# is pulled from a registry.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bkdash
+resources:
+  - ../../../base/auth
+  - ../../../base/notification
+  - ../../../base/gateway
+images:
+  - name: bkdash/auth
+    newTag: local
+  - name: bkdash/notification
+    newTag: local
+  - name: bkdash/gateway
+    newTag: local

@@ -1,0 +1,61 @@
+# notification — migration Job (M1.12.1). Same shape as auth-job.yaml; only
+# the triple, the URL variable and the script argument change.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-notification
+  labels:
+    app.kubernetes.io/name: migrate-notification
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: bkdash
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate-notification
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      restartPolicy: Never
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: bkdash/migrate
+          imagePullPolicy: IfNotPresent
+          command:
+            - node
+            - scripts/prisma-loop.mjs
+            - migrate-deploy
+            - notification
+          env:
+            - name: NOTIFICATION_DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: NOTIFICATION_DB_NAME
+            - name: NOTIFICATION_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: NOTIFICATION_DB_USER
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: NOTIFICATION_DB_PASSWORD
+            - name: NOTIFICATION_DATABASE_URL
+              value: "postgresql://$(NOTIFICATION_DB_USER):$(NOTIFICATION_DB_PASSWORD)@postgres:5432/$(NOTIFICATION_DB_NAME)"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
