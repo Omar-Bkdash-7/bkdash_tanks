@@ -373,9 +373,16 @@ export class StockEngine {
   }
 
   /**
-   * A reversal carries no quantity or cost of its own: both come from the
-   * original, which must exist, must not be a reversal itself, and must not
-   * have been reversed already.
+   * A reversal carries no quantity, cost or even type of its own: all three
+   * come from the original, which must exist, must not be a reversal itself,
+   * and must not have been reversed already.
+   *
+   * The originals are locked (`SELECT ... FOR UPDATE`, ascending id) BEFORE
+   * their reversals are read: two concurrent cancellations of the same
+   * movement with different keys must not both pass the "not reversed yet"
+   * check and both apply. Under the lock, the second transaction reads the
+   * first one's reversal row and is refused — or skips it, when it is the
+   * same key redelivered.
    */
   private async resolveReversals(
     tx: Prisma.TransactionClient,
@@ -385,11 +392,22 @@ export class StockEngine {
     if (reversals.length === 0) {
       return;
     }
+    const originalIds = [
+      ...new Set(reversals.map((movement) => movement.reversalOfId!)),
+    ].sort();
+    await tx.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM stock_movements
+        WHERE id = ANY($1::uuid[])
+        ORDER BY id
+          FOR UPDATE`,
+      originalIds,
+    );
     const originals = await tx.stockMovement.findMany({
-      where: { id: { in: reversals.map((movement) => movement.reversalOfId!) } },
+      where: { id: { in: originalIds } },
       select: {
         id: true,
         itemId: true,
+        type: true,
         quantity: true,
         unitCostBase: true,
         reversalOfId: true,
@@ -402,7 +420,10 @@ export class StockEngine {
       },
       select: { reversalOfId: true, idempotencyKey: true },
     });
-    // original id -> the key of the reversal that already points at it.
+    // original id -> the key of the reversal that already points at it —
+    // from the committed ledger, or from a reversal resolved earlier in this
+    // same batch (so a second, different-key reversal inside the batch is
+    // refused by the same check that guards the ledger).
     const reversedBy = new Map<string, string>();
     for (const row of reversed) {
       if (row.reversalOfId !== null) {
@@ -422,13 +443,20 @@ export class StockEngine {
           `cannot reverse a reversal (${original.id})`,
         );
       }
-      // The original dictates the item, the sign and the cost.
+      // The original dictates the item, the type, the sign and the cost
+      // (05-inventory.md: "A reversal has the same type with the opposite
+      // sign" — the caller's `type` field is ignored on a reversal).
       movement.itemId = original.itemId;
+      movement.type = original.type;
       movement.quantity = decimalOf(original.quantity.toString()).negated();
       movement.unitCost = decimalOf(original.unitCostBase.toString());
 
       const existingKey = reversedBy.get(original.id);
       if (existingKey === undefined) {
+        // First resolution for this original — but another reversal of it,
+        // with a different key, may still follow later in THIS batch. Seed
+        // the map so that one is refused by the same check below.
+        reversedBy.set(original.id, movement.key);
         continue;
       }
       if (existingKey === movement.key) {
@@ -443,12 +471,18 @@ export class StockEngine {
     }
   }
 
-  /** One balance row per item — created on first touch, before the lock. */
+  /**
+   * One balance row per item — created on first touch, before the lock, in
+   * ascending `itemId`: two first-touch batches insert in the same order the
+   * lock takes (rule 4 again — the inserts wait on each other, and an
+   * arbitrary order could deadlock two of them).
+   */
   private async ensureBalances(
     tx: Prisma.TransactionClient,
     prepared: PreparedMovement[],
   ): Promise<void> {
-    for (const itemId of new Set(prepared.map((movement) => movement.itemId))) {
+    const itemIds = [...new Set(prepared.map((m) => m.itemId))].sort();
+    for (const itemId of itemIds) {
       await tx.$executeRawUnsafe(
         `INSERT INTO stock_balances (item_id) VALUES ($1::uuid)
          ON CONFLICT (item_id) DO NOTHING`,
