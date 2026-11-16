@@ -1,0 +1,11 @@
+# dev/migrations — the schema jobs, applied between the infrastructure and
+# the applications (M1.12.1). `scripts/k8s-up.sh` applies this, waits for both
+# Jobs to complete, and only then applies dev/apps.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: bkdash
+resources:
+  - ../../../base/migrations
+images:
+  - name: bkdash/migrate
+    newTag: local

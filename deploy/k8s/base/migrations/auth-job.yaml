@@ -1,0 +1,71 @@
+# auth — migration Job (M1.12.1).
+#
+# The same repository script the compose stack runs (M1.10): Prisma's CLI is a
+# devDependency, so the slim runtime image cannot apply migrations; this Job
+# runs the `migrate` stage of the Dockerfile, which keeps the build tree and
+# the repository's own loop script.
+#
+# No `runAsNonRoot`: the migrate stage of the image is a build stage and has
+# no appuser. It is a one-shot, no-service pod, held to the rest of the
+# hardening (no privilege escalation, all capabilities dropped).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-auth
+  labels:
+    app.kubernetes.io/name: migrate-auth
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: bkdash
+spec:
+  backoffLimit: 1
+  # The finished pod is not worth keeping once the logs have been read.
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate-auth
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      restartPolicy: Never
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: bkdash/migrate
+          imagePullPolicy: IfNotPresent
+          command:
+            - node
+            - scripts/prisma-loop.mjs
+            - migrate-deploy
+            - auth
+          env:
+            - name: AUTH_DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: AUTH_DB_NAME
+            - name: AUTH_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: AUTH_DB_USER
+            - name: AUTH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: AUTH_DB_PASSWORD
+            # The loop script maps <SVC>_DATABASE_URL onto DATABASE_URL.
+            - name: AUTH_DATABASE_URL
+              value: "postgresql://$(AUTH_DB_USER):$(AUTH_DB_PASSWORD)@postgres:5432/$(AUTH_DB_NAME)"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
