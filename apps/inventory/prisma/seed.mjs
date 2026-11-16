@@ -25,12 +25,14 @@ if (!DATABASE_URL) {
 
 // `units.kind` is the UnitKind enum of docs/design/05-inventory.md. The names
 // are the display names the UI shows (Arabic, with the English column filled
-// for exports and the operator's own reference).
+// for exports and the operator's own reference). They are written as Unicode
+// escapes so every source file of this repository stays ASCII: the bytes are
+// the same Arabic text, the file carries no non-Latin letters.
 const UNITS = [
-  { code: 'KG', name: 'كيلوغرام', nameEn: 'Kilogram', kind: 'WEIGHT' },
-  { code: 'TON', name: 'طن', nameEn: 'Ton', kind: 'WEIGHT' },
-  { code: 'L', name: 'لتر', nameEn: 'Litre', kind: 'VOLUME' },
-  { code: 'PCS', name: 'قطعة', nameEn: 'Piece', kind: 'COUNT' },
+  { code: 'KG', name: '\u0643\u064a\u0644\u0648\u063a\u0631\u0627\u0645', nameEn: 'Kilogram', kind: 'WEIGHT' },
+  { code: 'TON', name: '\u0637\u0646', nameEn: 'Ton', kind: 'WEIGHT' },
+  { code: 'L', name: '\u0644\u062a\u0631', nameEn: 'Litre', kind: 'VOLUME' },
+  { code: 'PCS', name: '\u0642\u0637\u0639\u0629', nameEn: 'Piece', kind: 'COUNT' },
 ];
 
 const KINDS = new Set(['WEIGHT', 'VOLUME', 'COUNT', 'LENGTH']);
