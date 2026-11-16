@@ -267,6 +267,46 @@ describe('inventory items and categories (integration)', () => {
     expect(stale).toEqual({ ok: false, reason: 'version_conflict' });
   });
 
+  it('lets exactly one of two concurrent updates with the same expectedVersion through', async () => {
+    const created = await items.handleCreate({
+      actor: ACTOR,
+      sku: 'RACE-VERSION',
+      type: 'RAW_MATERIAL',
+      name: 'Race version',
+      unitCode: 'KG',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    // Both read version 1 before either writes; the check must be decided
+    // under the row lock, so the loser sees the winner's version 2.
+    const [first, second] = await Promise.all([
+      items.handleUpdate({
+        actor: ACTOR,
+        itemId: created.item.itemId,
+        expectedVersion: 1,
+        name: 'Race v2 from A',
+      }),
+      items.handleUpdate({
+        actor: ACTOR,
+        itemId: created.item.itemId,
+        expectedVersion: 1,
+        name: 'Race v2 from B',
+      }),
+    ]);
+
+    const answers = [first, second];
+    expect(answers.filter((answer) => answer.ok)).toHaveLength(1);
+    expect(answers.filter((answer) => !answer.ok)).toEqual([
+      { ok: false, reason: 'version_conflict' },
+    ]);
+    // The winner's UPDATED event committed exactly once, with its row.
+    const rows = await outboxRows(created.item.itemId);
+    expect(
+      rows.filter((row) => row.payload.changeType === 'UPDATED'),
+    ).toHaveLength(1);
+  });
+
   it('archives instead of deleting, answers "archived" on resolve, and is idempotent', async () => {
     const created = await items.handleCreate({
       actor: ACTOR,
