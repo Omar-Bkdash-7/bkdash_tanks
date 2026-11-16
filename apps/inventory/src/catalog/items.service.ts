@@ -22,13 +22,30 @@ import type { Prisma } from '../generated/prisma/client.js';
 /** Structural surface the catalogue needs (a client or a transaction). */
 type DbClient = Pick<
   Prisma.TransactionClient,
-  'item' | 'unit' | 'itemCategory' | 'tankSpec'
+  'item' | 'unit' | 'itemCategory' | 'tankSpec' | '$queryRawUnsafe'
 > & {
   $transaction<R>(
     fn: (tx: Prisma.TransactionClient) => Promise<R>,
     options?: { maxWait?: number; timeout?: number },
   ): Promise<R>;
 };
+
+/** What an update decided inside its transaction (the duplicate reasons come
+ * from the P2002 catch around it, the rest from the checks under the lock). */
+type ItemUpdateDecision =
+  | { ok: true; item: ItemWithRelations }
+  | {
+      ok: false;
+      reason:
+        | 'not_found'
+        | 'version_conflict'
+        | 'sku_immutable'
+        | 'unit_immutable'
+        | 'unknown_unit'
+        | 'unknown_category'
+        | 'tank_spec_required'
+        | 'tank_spec_not_allowed';
+    };
 
 /** What every snapshot needs beside the item row itself. */
 export const ITEM_INCLUDE = {
@@ -260,112 +277,213 @@ export class ItemsService {
     message: ItemUpdateMessage,
     ctx: RpcHandlerContext = {},
   ): Promise<ItemUpdateResponse> {
-    const item = await this.prisma.item.findUnique({
+    let outcome: ItemUpdateDecision;
+    try {
+      outcome = await this.prisma.$transaction(
+        async (tx): Promise<ItemUpdateDecision> => {
+          // The row is locked before it is decided on: the checks below must
+          // read the truth at commit time, not at request time. The lock also
+          // serialises against the movement engine — its INSERT takes a KEY
+          // SHARE on this row for the foreign key, which FOR UPDATE excludes —
+          // so a first movement cannot land between the immutability check
+          // and the commit, and two concurrent updates with the same
+          // expectedVersion cannot both pass.
+          await tx.$queryRawUnsafe(
+            `SELECT id FROM items WHERE id = $1::uuid FOR UPDATE`,
+            message.itemId,
+          );
+          const item = await tx.item.findUnique({
+            where: { id: message.itemId },
+            include: { ...ITEM_INCLUDE, _count: { select: { movements: true } } },
+          });
+          if (item === null) {
+            return { ok: false, reason: 'not_found' };
+          }
+          if (
+            message.expectedVersion !== undefined &&
+            message.expectedVersion !== item.version
+          ) {
+            return { ok: false, reason: 'version_conflict' };
+          }
+
+          // Rule 2: a SKU or unit that already fed the ledger stays.
+          const hasMovements = item._count.movements > 0;
+          if (
+            hasMovements &&
+            message.sku !== undefined &&
+            message.sku !== item.sku
+          ) {
+            return { ok: false, reason: 'sku_immutable' };
+          }
+          if (
+            hasMovements &&
+            message.unitCode !== undefined &&
+            message.unitCode !== item.unitCode
+          ) {
+            return { ok: false, reason: 'unit_immutable' };
+          }
+
+          if (message.unitCode !== undefined) {
+            const unit = await tx.unit.findUnique({
+              where: { code: message.unitCode },
+              select: { code: true },
+            });
+            if (unit === null) {
+              return { ok: false, reason: 'unknown_unit' };
+            }
+          }
+          if (message.categoryId !== undefined && message.categoryId !== null) {
+            const category = await tx.itemCategory.findUnique({
+              where: { id: message.categoryId },
+              select: { id: true },
+            });
+            if (category === null) {
+              return { ok: false, reason: 'unknown_category' };
+            }
+          }
+
+          // Tank specs belong to a FINISHED_GOOD and only to one.
+          if (message.tankSpec === null && item.type === 'FINISHED_GOOD') {
+            return { ok: false, reason: 'tank_spec_required' };
+          }
+          if (
+            message.tankSpec !== undefined &&
+            message.tankSpec !== null &&
+            item.type !== 'FINISHED_GOOD'
+          ) {
+            return { ok: false, reason: 'tank_spec_not_allowed' };
+          }
+
+          const data: Prisma.ItemUpdateInput = {
+            updatedBy: message.actor.userId,
+            version: { increment: 1 },
+          };
+          if (message.sku !== undefined) data.sku = message.sku;
+          if (message.barcode !== undefined) data.barcode = message.barcode;
+          if (message.name !== undefined) data.name = message.name;
+          if (message.nameEn !== undefined) data.nameEn = message.nameEn;
+          if (message.description !== undefined) {
+            data.description = message.description;
+          }
+          if (message.groupCode !== undefined) data.groupCode = message.groupCode;
+          if (message.minStockLevel !== undefined) {
+            data.minStockLevel = message.minStockLevel;
+          }
+          if (message.allowNegative !== undefined) {
+            data.allowNegative = message.allowNegative;
+          }
+          if (message.imageKey !== undefined) data.imageKey = message.imageKey;
+          if (message.categoryId !== undefined) {
+            data.category =
+              message.categoryId === null
+                ? { disconnect: true }
+                : { connect: { id: message.categoryId } };
+          }
+          if (message.unitCode !== undefined) {
+            data.unit = { connect: { code: message.unitCode } };
+          }
+
+          if (message.tankSpec === null) {
+            if (item.tankSpec !== null) {
+              await tx.tankSpec.delete({ where: { itemId: item.id } });
+            }
+          } else if (message.tankSpec !== undefined) {
+            const columns = tankSpecColumns(message.tankSpec);
+            await tx.tankSpec.upsert({
+              where: { itemId: item.id },
+              create: { itemId: item.id, ...columns },
+              update: columns,
+            });
+          }
+
+          const updated = await tx.item.update({
+            where: { id: item.id },
+            data,
+            include: ITEM_INCLUDE,
+          });
+          await this.outbox.add(
+            tx,
+            makeEventEnvelope({
+              type: INVENTORY_ITEM_CHANGED_EVENT,
+              version: 1,
+              producer: 'inventory',
+              occurredAt: new Date().toISOString(),
+              correlationId: ctx.correlationId ?? newEventId(),
+              actor: { userId: message.actor.userId },
+              data: {
+                itemId: updated.id,
+                changeType: 'UPDATED',
+                sku: updated.sku,
+                name: updated.name,
+                type: updated.type,
+                unitCode: updated.unitCode,
+              },
+            }),
+            { aggregateType: 'Item', aggregateId: updated.id },
+          );
+          return { ok: true, item: updated };
+        },
+      );
+    } catch (error) {
+      const reason = uniqueViolationReason(error);
+      if (reason !== null) {
+        return { ok: false, reason };
+      }
+      throw error;
+    }
+
+    if (outcome.ok) {
+      return { ok: true, item: toItemSnapshot(outcome.item) };
+    }
+    return outcome;
+  }
+
+  async archive(
+    message: ItemArchiveMessage,
+    ctx: RpcHandlerContext = {},
+  ): Promise<ItemArchiveResponse> {
+    // Fast path without a transaction: an already-archived item is the
+    // desired end state, and repeating the call must not publish a second
+    // event.
+    const current = await this.prisma.item.findUnique({
       where: { id: message.itemId },
-      include: { ...ITEM_INCLUDE, _count: { select: { movements: true } } },
+      include: ITEM_INCLUDE,
     });
-    if (item === null) {
+    if (current === null) {
       return { ok: false, reason: 'not_found' };
     }
-    if (
-      message.expectedVersion !== undefined &&
-      message.expectedVersion !== item.version
-    ) {
-      return { ok: false, reason: 'version_conflict' };
+    if (!current.isActive) {
+      return { ok: true, item: toItemSnapshot(current) };
     }
 
-    // Rule 2: a SKU or unit that already fed the ledger stays.
-    const hasMovements = item._count.movements > 0;
-    if (hasMovements && message.sku !== undefined && message.sku !== item.sku) {
-      return { ok: false, reason: 'sku_immutable' };
-    }
-    if (
-      hasMovements &&
-      message.unitCode !== undefined &&
-      message.unitCode !== item.unitCode
-    ) {
-      return { ok: false, reason: 'unit_immutable' };
-    }
-
-    if (message.unitCode !== undefined) {
-      const unit = await this.prisma.unit.findUnique({
-        where: { code: message.unitCode },
-        select: { code: true },
-      });
-      if (unit === null) {
-        return { ok: false, reason: 'unknown_unit' };
-      }
-    }
-    if (message.categoryId !== undefined && message.categoryId !== null) {
-      const category = await this.prisma.itemCategory.findUnique({
-        where: { id: message.categoryId },
-        select: { id: true },
-      });
-      if (category === null) {
-        return { ok: false, reason: 'unknown_category' };
-      }
-    }
-
-    // Tank specs belong to a FINISHED_GOOD and only to one.
-    if (message.tankSpec === null && item.type === 'FINISHED_GOOD') {
-      return { ok: false, reason: 'tank_spec_required' };
-    }
-    if (
-      message.tankSpec !== undefined &&
-      message.tankSpec !== null &&
-      item.type !== 'FINISHED_GOOD'
-    ) {
-      return { ok: false, reason: 'tank_spec_not_allowed' };
-    }
-
-    let updated: ItemWithRelations | undefined;
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        const data: Prisma.ItemUpdateInput = {
-          updatedBy: message.actor.userId,
-          version: { increment: 1 },
-        };
-        if (message.sku !== undefined) data.sku = message.sku;
-        if (message.barcode !== undefined) data.barcode = message.barcode;
-        if (message.name !== undefined) data.name = message.name;
-        if (message.nameEn !== undefined) data.nameEn = message.nameEn;
-        if (message.description !== undefined) {
-          data.description = message.description;
+    // Two concurrent archives must not both see an active row and publish
+    // two ARCHIVED events: the one that gets the lock first archives and
+    // publishes, the other re-reads an inactive row under the same lock and
+    // answers the end state with no event (the redelivered-message case,
+    // at speed).
+    const archived: ItemWithRelations | null = await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRawUnsafe(
+          `SELECT id FROM items WHERE id = $1::uuid FOR UPDATE`,
+          message.itemId,
+        );
+        const item = await tx.item.findUnique({
+          where: { id: message.itemId },
+          include: ITEM_INCLUDE,
+        });
+        if (item === null) {
+          return null; // deleted underneath the fast-path read
         }
-        if (message.groupCode !== undefined) data.groupCode = message.groupCode;
-        if (message.minStockLevel !== undefined) {
-          data.minStockLevel = message.minStockLevel;
+        if (!item.isActive) {
+          return item;
         }
-        if (message.allowNegative !== undefined) {
-          data.allowNegative = message.allowNegative;
-        }
-        if (message.imageKey !== undefined) data.imageKey = message.imageKey;
-        if (message.categoryId !== undefined) {
-          data.category =
-            message.categoryId === null
-              ? { disconnect: true }
-              : { connect: { id: message.categoryId } };
-        }
-        if (message.unitCode !== undefined) {
-          data.unit = { connect: { code: message.unitCode } };
-        }
-
-        if (message.tankSpec === null) {
-          if (item.tankSpec !== null) {
-            await tx.tankSpec.delete({ where: { itemId: item.id } });
-          }
-        } else if (message.tankSpec !== undefined) {
-          const columns = tankSpecColumns(message.tankSpec);
-          await tx.tankSpec.upsert({
-            where: { itemId: item.id },
-            create: { itemId: item.id, ...columns },
-            update: columns,
-          });
-        }
-
-        updated = await tx.item.update({
+        const updated = await tx.item.update({
           where: { id: item.id },
-          data,
+          data: {
+            isActive: false,
+            updatedBy: message.actor.userId,
+            version: { increment: 1 },
+          },
           include: ITEM_INCLUDE,
         });
         await this.outbox.add(
@@ -379,7 +497,7 @@ export class ItemsService {
             actor: { userId: message.actor.userId },
             data: {
               itemId: updated.id,
-              changeType: 'UPDATED',
+              changeType: 'ARCHIVED',
               sku: updated.sku,
               name: updated.name,
               type: updated.type,
@@ -388,73 +506,12 @@ export class ItemsService {
           }),
           { aggregateType: 'Item', aggregateId: updated.id },
         );
-      });
-    } catch (error) {
-      const reason = uniqueViolationReason(error);
-      if (reason !== null) {
-        return { ok: false, reason };
-      }
-      throw error;
-    }
+        return updated;
+      },
+    );
 
-    if (updated === undefined) {
-      throw new Error('items.update: the transaction produced no item');
-    }
-    return { ok: true, item: toItemSnapshot(updated) };
-  }
-
-  async archive(
-    message: ItemArchiveMessage,
-    ctx: RpcHandlerContext = {},
-  ): Promise<ItemArchiveResponse> {
-    const item = await this.prisma.item.findUnique({
-      where: { id: message.itemId },
-      include: ITEM_INCLUDE,
-    });
-    if (item === null) {
+    if (archived === null) {
       return { ok: false, reason: 'not_found' };
-    }
-    // Idempotent: an archived item is already the desired end state, and
-    // repeating the call must not publish a second event.
-    if (!item.isActive) {
-      return { ok: true, item: toItemSnapshot(item) };
-    }
-
-    let archived: ItemWithRelations | undefined;
-    await this.prisma.$transaction(async (tx) => {
-      archived = await tx.item.update({
-        where: { id: item.id },
-        data: {
-          isActive: false,
-          updatedBy: message.actor.userId,
-          version: { increment: 1 },
-        },
-        include: ITEM_INCLUDE,
-      });
-      await this.outbox.add(
-        tx,
-        makeEventEnvelope({
-          type: INVENTORY_ITEM_CHANGED_EVENT,
-          version: 1,
-          producer: 'inventory',
-          occurredAt: new Date().toISOString(),
-          correlationId: ctx.correlationId ?? newEventId(),
-          actor: { userId: message.actor.userId },
-          data: {
-            itemId: archived.id,
-            changeType: 'ARCHIVED',
-            sku: archived.sku,
-            name: archived.name,
-            type: archived.type,
-            unitCode: archived.unitCode,
-          },
-        }),
-        { aggregateType: 'Item', aggregateId: archived.id },
-      );
-    });
-
-    if (archived === undefined) {
-      throw new Error('items.archive: the transaction produced no item');
     }
     return { ok: true, item: toItemSnapshot(archived) };
   }
