@@ -425,6 +425,72 @@ describe('purchase invoices (integration)', () => {
     expect(afterConfirm).toEqual({ ok: false, reason: 'not_draft' });
   });
 
+  it('serialises two concurrent draft updates instead of losing one', async () => {
+    const invoice = await created();
+    expect(invoice.version).toBe(1);
+
+    // Same expectedVersion: exactly one writer may win, the other must be told
+    // its snapshot is stale rather than overwriting the winner silently.
+    const race = await Promise.all([
+      service.update({
+        actor: ACTOR,
+        invoiceId: invoice.invoiceId,
+        expectedVersion: 1,
+        note: 'first writer',
+      }),
+      service.update({
+        actor: ACTOR,
+        invoiceId: invoice.invoiceId,
+        expectedVersion: 1,
+        note: 'second writer',
+      }),
+    ]);
+    const winners = race.filter((response) => response.ok);
+    const losers = race.filter((response) => !response.ok);
+    expect(winners).toHaveLength(1);
+    expect(losers).toEqual([{ ok: false, reason: 'version_conflict' }]);
+
+    const afterRace = await prisma.purchaseInvoice.findUniqueOrThrow({
+      where: { id: invoice.invoiceId },
+    });
+    expect(afterRace.version).toBe(2);
+    expect(afterRace.note).toBe('first writer');
+    expect(winners[0].ok && winners[0].invoice.note).toBe('first writer');
+
+    // Without expectedVersion both writes are legitimate, but they must still
+    // stack: each re-reads the row under the lock, so neither overwrites the
+    // other's work and the version advances by two.
+    const both = await Promise.all([
+      service.update({
+        actor: ACTOR,
+        invoiceId: invoice.invoiceId,
+        note: 'first writer',
+        taxAmount: '10',
+      }),
+      service.update({
+        actor: ACTOR,
+        invoiceId: invoice.invoiceId,
+        taxAmount: '20',
+      }),
+    ]);
+    expect(both.every((response) => response.ok)).toBe(true);
+
+    const afterBoth = await prisma.purchaseInvoice.findUniqueOrThrow({
+      where: { id: invoice.invoiceId },
+      include: { lines: true },
+    });
+    expect(afterBoth.version).toBe(4);
+    // The tax comes from whichever transaction ran second; the note from the
+    // first one must survive — the second update never mentions it.
+    expect(afterBoth.note).toBe('first writer');
+    expect(['10', '20']).toContain(afterBoth.taxAmount.toString());
+    // The total follows the stored tax, never a stale pre-lock snapshot.
+    expect(afterBoth.total.toString()).toBe(
+      (900 + Number(afterBoth.taxAmount)).toString(),
+    );
+    expect(afterBoth.lines).toHaveLength(1);
+  });
+
   it('retries a FAILED invoice and refuses a retry when nothing failed', async () => {
     const invoice = await created();
     await service.confirm({ actor: ACTOR, invoiceId: invoice.invoiceId });
