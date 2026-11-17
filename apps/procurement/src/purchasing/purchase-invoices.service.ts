@@ -279,67 +279,74 @@ export class PurchaseInvoicesService {
   async update(
     message: PurchaseInvoiceUpdateMessage,
   ): Promise<PurchaseInvoiceUpdateResponse> {
-    const current = await this.prisma.purchaseInvoice.findUnique({
-      where: { id: message.invoiceId },
-      include: INVOICE_INCLUDE,
-    });
-    if (current === null) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (current.status !== 'DRAFT') {
-      return { ok: false, reason: 'not_draft' };
-    }
-    if (
-      message.expectedVersion !== undefined &&
-      message.expectedVersion !== current.version
-    ) {
-      return { ok: false, reason: 'version_conflict' };
-    }
+    // The whole decision happens inside the transaction, AFTER the row lock.
+    // A snapshot read before the lock belongs to no lock: two concurrent
+    // updates both pass the checks, both write, and one is silently lost with
+    // a version neither of them derived (the loser bumps a version it read
+    // before the winner committed). Re-reading under FOR UPDATE serialises
+    // them: the second writer sees the first one's row and either conflicts
+    // on expectedVersion or re-prices from the committed lines.
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockInvoice(tx, message.invoiceId);
+      if (!locked) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      const current = await tx.purchaseInvoice.findUniqueOrThrow({
+        where: { id: message.invoiceId },
+        include: INVOICE_INCLUDE,
+      });
+      if (current.status !== 'DRAFT') {
+        return { ok: false as const, reason: 'not_draft' as const };
+      }
+      if (
+        message.expectedVersion !== undefined &&
+        message.expectedVersion !== current.version
+      ) {
+        return { ok: false as const, reason: 'version_conflict' as const };
+      }
 
-    const currency = message.currency ?? current.currency;
-    try {
-      assertCurrency(currency);
-    } catch {
-      return { ok: false, reason: 'invalid_currency' };
-    }
-    const fxRate = message.fxRate ?? current.fxRate.toString();
+      const currency = message.currency ?? current.currency;
+      try {
+        assertCurrency(currency);
+      } catch {
+        return { ok: false as const, reason: 'invalid_currency' as const };
+      }
+      const fxRate = message.fxRate ?? current.fxRate.toString();
 
-    // Re-price every line when the lines, the currency or the rate changed:
-    // unitCostBase is derived from all three (06-procurement.md).
-    const inputs: PurchaseInvoiceLineInput[] =
-      message.lines ??
-      current.lines.map((line) => ({
-        itemId: line.itemId,
-        quantity: line.quantity.toString(),
-        unitPrice: line.unitPrice.toString(),
-        discountAmount: line.discountAmount.toString(),
-      }));
-    const resolved = await this.resolveItems(inputs);
-    if (resolved.ok === false) {
-      return { ok: false, reason: 'unknown_item' };
-    }
-    const computed = inputs.map((line) => computeLine(line, currency, fxRate));
-    if (computed.some((line) => line === null)) {
-      return { ok: false, reason: 'invalid_line' };
-    }
-    const lines = computed as ComputedLine[];
+      // Re-price every line when the lines, the currency or the rate changed:
+      // unitCostBase is derived from all three (06-procurement.md).
+      const inputs: PurchaseInvoiceLineInput[] =
+        message.lines ??
+        current.lines.map((line) => ({
+          itemId: line.itemId,
+          quantity: line.quantity.toString(),
+          unitPrice: line.unitPrice.toString(),
+          discountAmount: line.discountAmount.toString(),
+        }));
+      const resolved = await this.resolveItems(inputs);
+      if (resolved.ok === false) {
+        return { ok: false as const, reason: 'unknown_item' as const };
+      }
+      const computed = inputs.map((line) => computeLine(line, currency, fxRate));
+      if (computed.some((line) => line === null)) {
+        return { ok: false as const, reason: 'invalid_line' as const };
+      }
+      const lines = computed as ComputedLine[];
 
-    const baseCurrency = getMoneyConfiguration().baseCurrency;
-    const subtotal = documentTotals(
-      currency,
-      lines.map((line) => new Money(line.lineTotal, currency)),
-    );
-    const total = documentTotals(
-      currency,
-      lines.map((line) => new Money(line.lineTotal, currency)),
-      0,
-      0,
-      message.taxAmount ?? current.taxAmount.toString(),
-    );
-    const totalBase = toBase(total, fxRate, baseCurrency);
+      const baseCurrency = getMoneyConfiguration().baseCurrency;
+      const subtotal = documentTotals(
+        currency,
+        lines.map((line) => new Money(line.lineTotal, currency)),
+      );
+      const total = documentTotals(
+        currency,
+        lines.map((line) => new Money(line.lineTotal, currency)),
+        0,
+        0,
+        message.taxAmount ?? current.taxAmount.toString(),
+      );
+      const totalBase = toBase(total, fxRate, baseCurrency);
 
-    await this.prisma.$transaction(async (tx) => {
-      await this.lockInvoice(tx, message.invoiceId);
       if (message.lines !== undefined || message.currency !== undefined) {
         await tx.purchaseInvoiceLine.deleteMany({
           where: { invoiceId: message.invoiceId },
@@ -403,8 +410,12 @@ export class PurchaseInvoicesService {
           updatedBy: message.actor.userId,
         },
       });
+      return { ok: true as const };
     });
 
+    if (outcome.ok === false) {
+      return outcome;
+    }
     return { ok: true, invoice: await this.snapshot(message.invoiceId) };
   }
 
