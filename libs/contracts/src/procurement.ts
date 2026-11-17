@@ -861,3 +861,251 @@ export function parseSupplierPaymentsListMessage(
 ): SupplierPaymentsListMessage {
   return supplierPaymentsListMessageSchema.parse(value);
 }
+
+/**
+ * Statements, open invoices and the go-live opening balance (M2.10,
+ * 06-procurement.md, flow 5 of 13-flows.md).
+ *
+ * A supplier's balance is per currency — never a merged number — and it is the
+ * sum of its ledger's `amount`. The statement reports the balance before
+ * `from`, the entries inside the window and the balance after it; the aging
+ * report buckets what is still outstanding by how late it is.
+ */
+export const PROCUREMENT_SUPPLIERS_STATEMENT_RPC =
+  'procurement.suppliers.statement';
+export const PROCUREMENT_SUPPLIERS_OPEN_INVOICES_RPC =
+  'procurement.suppliers.open-invoices';
+export const PROCUREMENT_SUPPLIERS_OPENING_BALANCE_RPC =
+  'procurement.suppliers.opening-balance';
+export const PROCUREMENT_SUPPLIERS_RECONCILE_RPC = 'procurement.suppliers.reconcile';
+
+export const partyEntryTypeSchema = z.enum([
+  'OPENING_BALANCE',
+  'INVOICE',
+  'INVOICE_CANCEL',
+  'PAYMENT',
+  'PAYMENT_VOID',
+  'ADJUSTMENT',
+]);
+export type ContractPartyEntryType = z.infer<typeof partyEntryTypeSchema>;
+
+/** A signed dec(18,2): a credit sits on the negative side. */
+const signedAmount2Schema = z
+  .string()
+  .regex(
+    /^-?\d{1,15}(\.\d{1,2})?$/,
+    'must be a signed decimal with at most 2 fraction digits',
+  );
+
+const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+export const supplierStatementEntrySchema = z
+  .object({
+    entryId: z.uuid(),
+    entryType: partyEntryTypeSchema,
+    amount: z.string(),
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    sourceType: z.string(),
+    sourceId: z.uuid().nullable(),
+    reversalOfId: z.uuid().nullable(),
+    businessDate: isoDateSchema,
+    occurredAt: z.string(),
+    note: z.string().nullable(),
+  })
+  .strict();
+
+export type SupplierStatementEntry = z.infer<
+  typeof supplierStatementEntrySchema
+>;
+
+export const supplierStatementMessageSchema = z
+  .object({
+    supplierId: z.uuid(),
+    currency: currencySchema,
+    /** Inclusive window on `businessDate`; omitted = the whole history. */
+    from: isoDateSchema.optional(),
+    to: isoDateSchema.optional(),
+  })
+  .strict();
+
+export type SupplierStatementMessage = z.infer<
+  typeof supplierStatementMessageSchema
+>;
+
+export const supplierStatementResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      supplierId: z.uuid(),
+      supplierName: z.string(),
+      currency: z.string().length(3),
+      /** Sum of `amount` before `from`. */
+      openingBalance: z.string(),
+      entries: z.array(supplierStatementEntrySchema),
+      /** openingBalance + the window's entries = sum of `amount` up to `to`. */
+      closingBalance: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['supplier_not_found', 'invalid_currency']),
+    })
+    .strict(),
+]);
+
+export type SupplierStatementResponse = z.infer<
+  typeof supplierStatementResponseSchema
+>;
+
+export const agingBucketSchema = z.enum([
+  'NOT_DUE',
+  'DUE_1_30',
+  'DUE_31_60',
+  'DUE_61_90',
+  'DUE_90_PLUS',
+]);
+export type ContractAgingBucket = z.infer<typeof agingBucketSchema>;
+
+export const openInvoiceRowSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    docNo: z.string(),
+    supplierId: z.uuid(),
+    currency: z.string().length(3),
+    invoiceDate: isoDateSchema,
+    dueDate: isoDateSchema.nullable(),
+    total: z.string(),
+    paidAmount: z.string(),
+    outstanding: z.string(),
+    /** Days past the due date (today's date when undated); 0 or less = not due. */
+    daysOverdue: z.number().int(),
+    bucket: agingBucketSchema,
+  })
+  .strict();
+
+export type OpenInvoiceRow = z.infer<typeof openInvoiceRowSchema>;
+
+export const openInvoicesMessageSchema = z
+  .object({
+    supplierId: z.uuid().optional(),
+    currency: currencySchema.optional(),
+    /** The day the aging is computed on; defaults to today. */
+    asOf: isoDateSchema.optional(),
+  })
+  .strict();
+
+export type OpenInvoicesMessage = z.infer<typeof openInvoicesMessageSchema>;
+
+export const openInvoicesResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    asOf: isoDateSchema,
+    rows: z.array(openInvoiceRowSchema),
+    totals: z.array(
+      z.object({ currency: z.string().length(3), outstanding: z.string() }).strict(),
+    ),
+    buckets: z.array(
+      z
+        .object({ bucket: agingBucketSchema, outstanding: z.string() })
+        .strict(),
+    ),
+  })
+  .strict();
+
+export type OpenInvoicesResponse = z.infer<typeof openInvoicesResponseSchema>;
+
+export const supplierOpeningBalanceMessageSchema = z
+  .object({
+    actor: actorField,
+    supplierId: z.uuid(),
+    currency: currencySchema,
+    /** Signed, positive = we owe the supplier (02-conventions.md). */
+    amount: signedAmount2Schema.refine(
+      (value) => Number(value) !== 0,
+      'an opening balance cannot be zero',
+    ),
+    businessDate: isoDateSchema,
+    /** BASE per unit of `currency`; pinned to 1 for the BASE currency. */
+    fxRate: fxRateSchema.optional(),
+    note: z.string().trim().max(4_000).optional(),
+    /** Allow it even though the supplier already has entries. */
+    allowNonEmpty: z.boolean().optional(),
+  })
+  .strict();
+
+export type SupplierOpeningBalanceMessage = z.infer<
+  typeof supplierOpeningBalanceMessageSchema
+>;
+
+export const supplierOpeningBalanceResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), entry: supplierStatementEntrySchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'supplier_not_found',
+        'invalid_currency',
+        'invalid_fx_rate',
+        'entries_exist',
+        'already_opened',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SupplierOpeningBalanceResponse = z.infer<
+  typeof supplierOpeningBalanceResponseSchema
+>;
+
+export const reconcileMessageSchema = z
+  .object({ supplierId: z.uuid().optional() })
+  .strict();
+
+export type ReconcileMessage = z.infer<typeof reconcileMessageSchema>;
+
+export const reconcileRepairSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    docNo: z.string(),
+    storedPaidAmount: z.string(),
+    actualPaidAmount: z.string(),
+    storedPaymentStatus: paymentStatusSchema,
+    actualPaymentStatus: paymentStatusSchema,
+  })
+  .strict();
+
+export type ReconcileRepair = z.infer<typeof reconcileRepairSchema>;
+
+export const reconcileResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    checked: z.number().int().min(0),
+    repairs: z.array(reconcileRepairSchema),
+  })
+  .strict();
+
+export type ReconcileResponse = z.infer<typeof reconcileResponseSchema>;
+
+export function parseSupplierStatementMessage(
+  value: unknown,
+): SupplierStatementMessage {
+  return supplierStatementMessageSchema.parse(value);
+}
+
+export function parseOpenInvoicesMessage(value: unknown): OpenInvoicesMessage {
+  return openInvoicesMessageSchema.parse(value);
+}
+
+export function parseSupplierOpeningBalanceMessage(
+  value: unknown,
+): SupplierOpeningBalanceMessage {
+  return supplierOpeningBalanceMessageSchema.parse(value);
+}
+
+export function parseReconcileMessage(value: unknown): ReconcileMessage {
+  return reconcileMessageSchema.parse(value);
+}
