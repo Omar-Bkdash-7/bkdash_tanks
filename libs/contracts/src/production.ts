@@ -183,3 +183,234 @@ export function parseEquipmentListMessage(
 ): EquipmentListMessage {
   return equipmentListMessageSchema.parse(value);
 }
+
+/* ─── recipes (M3.2) ────────────────────────────────────────────────────────
+ *
+ * A recipe is a versioned document of docs/design/07-production.md: DRAFT
+ * until it is activated, ACTIVE while it is the one the runs use, ARCHIVED
+ * once a newer version replaced it. Editing an ACTIVE recipe therefore means
+ * creating the next version — old runs keep pointing at the version they
+ * used (`production_run_outputs.bomId`).
+ *
+ * Both the finished product and every material are resolved through
+ * `inventory.items.resolve` at entry time and the SKU, name and unit are kept
+ * as snapshots, so a later rename never rewrites a recipe. An ARCHIVED item
+ * is refused in a new recipe (`archived_item`), not silently accepted as
+ * `unknown_item`.
+ *
+ * At most one recipe per product is ACTIVE — a partial unique index in the
+ * migration enforces it below the service.
+ */
+
+/** Queue names — the message name IS the queue name (RPC convention). */
+export const PRODUCTION_BOMS_CREATE_RPC = 'production.boms.create';
+export const PRODUCTION_BOMS_UPDATE_RPC = 'production.boms.update';
+export const PRODUCTION_BOMS_ACTIVATE_RPC = 'production.boms.activate';
+export const PRODUCTION_BOMS_GET_RPC = 'production.boms.get';
+export const PRODUCTION_BOMS_LIST_RPC = 'production.boms.list';
+
+/** `boms.status` (07-production.md). */
+export const bomStatusSchema = z.enum(['DRAFT', 'ACTIVE', 'ARCHIVED']);
+export type ContractBomStatus = z.infer<typeof bomStatusSchema>;
+
+/** dec(18,6): how much material one finished unit consumes. */
+const quantityPerUnitSchema = z
+  .string()
+  .regex(
+    /^\d{1,12}(\.\d{1,6})?$/,
+    'must be a non-negative decimal with at most 6 fraction digits',
+  )
+  .refine((value) => Number(value) > 0, 'must be greater than zero');
+
+/** dec(5,2): expected waste, a percentage below 100. */
+const wastePercentSchema = z
+  .string()
+  .regex(
+    /^\d{1,3}(\.\d{1,2})?$/,
+    'must be a non-negative decimal with at most 2 fraction digits',
+  )
+  .refine((value) => Number(value) < 100, 'must be below 100');
+
+export const bomLineInputSchema = z
+  .object({
+    materialItemId: z.uuid(),
+    quantityPerUnit: quantityPerUnitSchema,
+    /** Omitted = no expected waste. */
+    wastePercent: wastePercentSchema.optional(),
+  })
+  .strict();
+
+export type BomLineInput = z.infer<typeof bomLineInputSchema>;
+
+export const bomLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    materialItemId: z.uuid(),
+    materialSku: z.string().min(1).max(40),
+    materialName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    quantityPerUnit: z.string(),
+    wastePercent: z.string(),
+  })
+  .strict();
+
+export type BomLineSnapshot = z.infer<typeof bomLineSnapshotSchema>;
+
+export const bomSnapshotSchema = z
+  .object({
+    bomId: z.uuid(),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    version: z.number().int().min(1),
+    status: bomStatusSchema,
+    name: z.string().max(120).nullable(),
+    notes: z.string().nullable(),
+    activatedAt: z.string().nullable(),
+    activatedBy: z.uuid().nullable(),
+    lines: z.array(bomLineSnapshotSchema),
+  })
+  .strict();
+
+export type BomSnapshot = z.infer<typeof bomSnapshotSchema>;
+
+/** The refusals a recipe entry can carry. */
+export const bomFailureReasonSchema = z.enum([
+  'not_found',
+  'not_draft',
+  'archived',
+  'unknown_item',
+  'archived_item',
+  'duplicate_material',
+]);
+export type BomFailureReason = z.infer<typeof bomFailureReasonSchema>;
+
+export const bomCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    /** The finished product. */
+    itemId: z.uuid(),
+    name: z.string().trim().min(1).max(120).optional(),
+    notes: z.string().trim().max(4_000).optional(),
+    lines: z.array(bomLineInputSchema).min(1).max(500),
+  })
+  .strict();
+
+export type BomCreateMessage = z.infer<typeof bomCreateMessageSchema>;
+
+export const bomCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: bomFailureReasonSchema,
+      /** The items inventory refused, when the reason is about an item. */
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type BomCreateResponse = z.infer<typeof bomCreateResponseSchema>;
+
+export const bomUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    bomId: z.uuid(),
+    name: z.string().trim().min(1).max(120).nullable().optional(),
+    notes: z.string().trim().max(4_000).nullable().optional(),
+    /** Replaces the draft's lines wholesale. */
+    lines: z.array(bomLineInputSchema).min(1).max(500).optional(),
+  })
+  .strict();
+
+export type BomUpdateMessage = z.infer<typeof bomUpdateMessageSchema>;
+
+export const bomUpdateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: bomFailureReasonSchema,
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type BomUpdateResponse = z.infer<typeof bomUpdateResponseSchema>;
+
+/**
+ * Activation: the previous ACTIVE recipe of the product becomes ARCHIVED and
+ * this one becomes ACTIVE, in one transaction. Already ACTIVE is idempotent.
+ */
+export const bomActivateMessageSchema = z
+  .object({ actor: actorField, bomId: z.uuid() })
+  .strict();
+
+export type BomActivateMessage = z.infer<typeof bomActivateMessageSchema>;
+
+export const bomActivateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'archived']),
+    })
+    .strict(),
+]);
+
+export type BomActivateResponse = z.infer<typeof bomActivateResponseSchema>;
+
+export const bomGetMessageSchema = z.object({ bomId: z.uuid() }).strict();
+
+export type BomGetMessage = z.infer<typeof bomGetMessageSchema>;
+
+export const bomGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type BomGetResponse = z.infer<typeof bomGetResponseSchema>;
+
+/** A product's recipe and all its versions: newest first. */
+export const bomsListMessageSchema = z
+  .object({
+    itemId: z.uuid().optional(),
+    status: bomStatusSchema.optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type BomsListMessage = z.infer<typeof bomsListMessageSchema>;
+
+export const bomsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    boms: z.array(bomSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type BomsListResponse = z.infer<typeof bomsListResponseSchema>;
+
+export function parseBomCreateMessage(value: unknown): BomCreateMessage {
+  return bomCreateMessageSchema.parse(value);
+}
+
+export function parseBomUpdateMessage(value: unknown): BomUpdateMessage {
+  return bomUpdateMessageSchema.parse(value);
+}
+
+export function parseBomActivateMessage(value: unknown): BomActivateMessage {
+  return bomActivateMessageSchema.parse(value);
+}
+
+export function parseBomGetMessage(value: unknown): BomGetMessage {
+  return bomGetMessageSchema.parse(value);
+}
+
+export function parseBomsListMessage(value: unknown): BomsListMessage {
+  return bomsListMessageSchema.parse(value);
+}
