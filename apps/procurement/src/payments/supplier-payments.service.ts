@@ -128,7 +128,13 @@ function toSnapshot(row: PaymentWithAllocations): SupplierPaymentSnapshot {
     accountId: row.accountId,
     reference: row.reference,
     note: row.note,
-    unallocated: decimalOf(row.settleAmount).minus(allocated).toString(),
+    // A voided payment settled nothing any more: its allocations are voided
+    // with it, and reporting the whole settle amount as "unallocated" would
+    // claim a supplier credit that no longer exists.
+    unallocated:
+      row.status === 'VOIDED'
+        ? '0'
+        : decimalOf(row.settleAmount).minus(allocated).toString(),
     voidedAt: row.voidedAt === null ? null : row.voidedAt.toISOString(),
     voidedBy: row.voidedBy,
     voidReason: row.voidReason,
