@@ -1,0 +1,154 @@
+import {
+  BadGatewayException,
+  Inject,
+  Injectable,
+  Optional,
+  ServiceUnavailableException,
+  type OnApplicationBootstrap,
+  type OnApplicationShutdown,
+} from '@nestjs/common';
+import { LOGGER, getCorrelationId } from '@bkdash/common';
+import { RpcClient, type RpcRequestOptions } from '@bkdash/messaging';
+import * as amqp from 'amqplib';
+import type { Channel, ChannelModel } from 'amqplib';
+import type { Logger as PinoLogger } from 'pino';
+import { DOMAIN_RPC_TRANSPORT, GATEWAY_RABBIT_URL } from '../tokens.js';
+import type { DomainRpcCall, DomainRpcPort } from './domain-rpc.port.js';
+
+/**
+ * A purchase invoice's create/confirm crosses into inventory
+ * (`inventory.items.resolve`) before it answers, so the stock routes need
+ * more than the RPC default of 5 s.
+ */
+const DOMAIN_RPC_TIMEOUT_MS = 15_000;
+
+/** The seam a unit spec fakes without a broker (the auth client's pattern). */
+export interface DomainRpcTransport {
+  request<T = unknown>(
+    exchange: string,
+    routingKey: string,
+    payload: unknown,
+    options?: RpcRequestOptions,
+  ): Promise<T>;
+}
+
+/**
+ * The gateway→inventory/procurement client (M2.11, 12-events.md "synchronous
+ * requests"): ONE amqplib connection with its own channel, because the Direct
+ * Reply-To consumer must live on the channel that publishes
+ * (16-libs.md, the RPC convention).
+ *
+ * Payloads are parsed on both sides: a malformed outgoing message is a
+ * gateway bug and never reaches the broker (400-class failure surfaced as
+ * 502, since the client's body was already validated), and a reply that is
+ * not what the contracts mint is a 502 rather than data to trust.
+ *
+ * Failure semantics, the auth client's: no broker or no reply consumer →
+ * 503; broker error, timeout or a contract violation → 502. A business
+ * refusal (`{ ok: false, reason }`) is a normal typed answer; the controller
+ * maps it to HTTP.
+ */
+@Injectable()
+export class DomainRpcClient
+  implements DomainRpcPort, OnApplicationBootstrap, OnApplicationShutdown
+{
+  private connection?: ChannelModel;
+  private channel?: Channel;
+  private transport?: DomainRpcTransport;
+
+  constructor(
+    @Optional()
+    @Inject(DOMAIN_RPC_TRANSPORT)
+    private readonly injectedTransport?: DomainRpcTransport,
+    @Optional()
+    @Inject(GATEWAY_RABBIT_URL)
+    private readonly rabbitUrl?: string,
+    @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
+  ) {}
+
+  async onApplicationBootstrap(): Promise<void> {
+    if (this.injectedTransport) {
+      this.transport = this.injectedTransport;
+      return;
+    }
+    if (!this.rabbitUrl) {
+      this.logger?.warn(
+        { routes: 'domain' },
+        'gateway.domain.broker_not_configured',
+      );
+      return;
+    }
+
+    this.connection = await amqp.connect(this.rabbitUrl);
+    this.connection.on('error', (err: Error) => {
+      this.logger?.error({ err: err.message }, 'gateway.domain.connection_error');
+    });
+    this.channel = await this.connection.createChannel();
+    this.channel.on('error', (err: Error) => {
+      this.logger?.error({ err: err.message }, 'gateway.domain.channel_error');
+    });
+
+    const rpc = new RpcClient(this.channel, DOMAIN_RPC_TIMEOUT_MS);
+    await rpc.start();
+    this.transport = rpc;
+    this.logger?.info({ routes: 'domain' }, 'gateway.domain.rpc_ready');
+  }
+
+  async onApplicationShutdown(): Promise<void> {
+    if (this.injectedTransport) {
+      return; // Not ours to stop.
+    }
+    if (this.transport instanceof RpcClient) {
+      await this.transport.stop().catch(() => undefined);
+    }
+    this.transport = undefined;
+    await Promise.race([
+      this.channel?.close().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 1_000)),
+    ]);
+    await this.connection?.close().catch(() => undefined);
+  }
+
+  async call<T>(options: DomainRpcCall): Promise<T> {
+    const transport = this.transport;
+    if (transport === undefined) {
+      throw new ServiceUnavailableException('Inventory service unavailable');
+    }
+
+    const payload = options.request.parse(options.payload);
+    const correlationId = getCorrelationId();
+
+    let reply: unknown;
+    try {
+      reply = await transport.request('', options.queue, payload, {
+        ...(correlationId ? { correlationId } : {}),
+        timeoutMs: DOMAIN_RPC_TIMEOUT_MS,
+      });
+    } catch (error) {
+      this.logger?.warn(
+        {
+          queue: options.queue,
+          err: error instanceof Error ? error.message : String(error),
+        },
+        'gateway.domain.rpc_failed',
+      );
+      throw new BadGatewayException('Domain request failed');
+    }
+
+    const parsed = options.response.safeParse(reply);
+    if (!parsed.success) {
+      this.logger?.error(
+        {
+          queue: options.queue,
+          issues: parsed.error.issues.map(
+            (issue) =>
+              `${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`,
+          ),
+        },
+        'gateway.domain.contract_violation',
+      );
+      throw new BadGatewayException('Domain response contract violation');
+    }
+    return parsed.data as T;
+  }
+}

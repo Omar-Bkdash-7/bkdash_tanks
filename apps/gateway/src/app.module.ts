@@ -27,6 +27,13 @@ import { AppController } from './app.controller.js';
 import { AuthController } from './identity/auth.controller.js';
 import { AuthRpcClient } from './identity/auth-rpc.client.js';
 import { UsersController } from './identity/users.controller.js';
+import { DomainRpcClient } from './domain/domain-rpc.client.js';
+import { ItemsController } from './inventory/items.controller.js';
+import { StockController } from './inventory/stock.controller.js';
+import { StockAdjustmentsController } from './inventory/stock-adjustments.controller.js';
+import { SuppliersController } from './procurement/suppliers.controller.js';
+import { PurchaseInvoicesController } from './procurement/purchase-invoices.controller.js';
+import { SupplierPaymentsController } from './procurement/supplier-payments.controller.js';
 import {
   GatewayThrottlerGuard,
   buildThrottlerOptions,
@@ -37,6 +44,7 @@ import { RedisRevocationStore } from './revocation/redis-revocation.store.js';
 import { SessionRevocationRunner } from './revocation/session-revocation.runner.js';
 import {
   AUTH_RPC,
+  DOMAIN_RPC,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
   SESSION_REVOCATIONS,
@@ -126,6 +134,10 @@ export class AppModule implements NestModule {
       // under the port token the controllers inject.
       AuthRpcClient,
       { provide: AUTH_RPC, useExisting: AuthRpcClient },
+      // M2.11: the inventory/procurement routes' door to the domain services
+      // (one generic request/reply channel, contract schemas on both sides).
+      DomainRpcClient,
+      { provide: DOMAIN_RPC, useExisting: DomainRpcClient },
       // Global, in this order: identity first (the throttler's per-user
       // scope reads request.auth), then rate limit, then role, then
       // permission — each one narrows what the previous one let in.
@@ -154,7 +166,17 @@ export class AppModule implements NestModule {
           }),
         ),
       ],
-      controllers: [AppController, AuthController, UsersController],
+      controllers: [
+        AppController,
+        AuthController,
+        UsersController,
+        ItemsController,
+        StockController,
+        StockAdjustmentsController,
+        SuppliersController,
+        PurchaseInvoicesController,
+        SupplierPaymentsController,
+      ],
       providers,
     };
   }
