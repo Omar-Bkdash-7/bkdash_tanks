@@ -1,0 +1,289 @@
+/// Equipment, recipes (BOM), production runs and fuel logs
+/// (docs/design/07-production.md). The shared structural tables live in
+/// common.prisma; CHECK constraints and partial indexes that Prisma cannot
+/// declare are hand-written in the migration SQL (02-conventions.md).
+///
+/// Inventory lives in another database: every `*ItemId` here is a soft
+/// reference that travels with its SKU, name and unit snapshot. Nothing joins
+/// across services at read time.
+
+enum EquipmentType {
+  MACHINE
+  GENERATOR
+  MOLD
+  VEHICLE
+  OTHER
+}
+
+enum EquipmentStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+}
+
+/// DRAFT -> ACTIVE -> ARCHIVED. One ACTIVE recipe per product, enforced by a
+/// partial unique index in the migration.
+enum BomStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+/// REVERSED = a completed run undone by reversing movements; CANCELLED = a run
+/// that never completed.
+enum RunStatus {
+  PLANNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  REVERSED
+}
+
+/// How far inventory has applied a run or a fuel log (07-production.md rules
+/// 3 and 4): NOT_REQUIRED before completion, PENDING until inventory answers,
+/// FAILED on the retry screen.
+enum SyncStatus {
+  NOT_REQUIRED
+  PENDING
+  APPLIED
+  FAILED
+}
+
+enum LogStatus {
+  CONFIRMED
+  VOIDED
+}
+
+/// Master data: retired with `status`, never deleted (02-conventions.md).
+model Equipment {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code   String          @unique @db.VarChar(20)
+  name   String          @db.VarChar(120)
+  type   EquipmentType
+  status EquipmentStatus @default(ACTIVE)
+
+  /// Soft reference to inventory: the fuel item a generator burns by default.
+  defaultFuelItemId String? @map("default_fuel_item_id") @db.Uuid
+  notes             String? @db.Text
+
+  // <audit> (02-conventions.md).
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  runs      ProductionRun[]
+  fuelLogs  FuelUsageLog[]
+
+  @@index([type, status])
+  @@map("equipment")
+}
+
+/// A recipe. Editing an ACTIVE recipe creates a new version, so old runs keep
+/// the version they used (`production_run_outputs.bomId`).
+model Bom {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// The finished product (soft reference to inventory).
+  itemId   String @map("item_id") @db.Uuid
+  itemSku  String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+
+  version Int       @default(1)
+  status  BomStatus @default(DRAFT)
+  name    String?   @db.VarChar(120)
+  notes   String?   @db.Text
+
+  activatedAt DateTime? @map("activated_at") @db.Timestamptz(6)
+  activatedBy String?   @map("activated_by") @db.Uuid
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  lines   BomLine[]
+  outputs ProductionRunOutput[]
+
+  @@unique([itemId, version])
+  @@index([itemId, status])
+  @@map("boms")
+}
+
+model BomLine {
+  id    String @id @default(uuid(7)) @db.Uuid
+  bomId String @map("bom_id") @db.Uuid
+
+  /// The material consumed by one finished unit (soft reference).
+  materialItemId String @map("material_item_id") @db.Uuid
+  materialSku    String @map("material_sku") @db.VarChar(40)
+  materialName   String @map("material_name") @db.VarChar(160)
+  unitCode       String @map("unit_code") @db.VarChar(10)
+
+  /// Per one finished unit.
+  quantityPerUnit Decimal @map("quantity_per_unit") @db.Decimal(18, 6)
+  /// Expected waste; the run's planned quantity includes it.
+  wastePercent    Decimal @default(0) @map("waste_percent") @db.Decimal(5, 2)
+
+  bom Bom @relation(fields: [bomId], references: [id], onDelete: Cascade)
+
+  @@unique([bomId, materialItemId])
+  @@index([materialItemId])
+  @@map("bom_lines")
+}
+
+model ProductionRun {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// PRD-YYYY-NNNNNN.
+  runNo String @unique @map("run_no") @db.VarChar(30)
+
+  status          RunStatus  @default(PLANNED)
+  inventoryStatus SyncStatus @default(NOT_REQUIRED) @map("inventory_status")
+  inventoryError  String?    @map("inventory_error") @db.Text
+
+  equipmentId String? @map("equipment_id") @db.Uuid
+  /// Free text such as DAY or NIGHT.
+  shift       String? @db.VarChar(20)
+  plannedDate DateTime? @map("planned_date") @db.Date
+  /// The actual production day; what the reports group by.
+  businessDate DateTime? @map("business_date") @db.Date
+
+  startedAt   DateTime? @map("started_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  /// Optional link when produced for an order (soft reference).
+  salesOrderId String? @map("sales_order_id") @db.Uuid
+
+  /// Filled after inventory replies.
+  materialCostBase Decimal? @map("material_cost_base") @db.Decimal(18, 4)
+  /// Reserved for later cost additions.
+  extraCostBase    Decimal  @default(0) @map("extra_cost_base") @db.Decimal(18, 4)
+  totalCostBase    Decimal? @map("total_cost_base") @db.Decimal(18, 4)
+
+  note String? @db.Text
+
+  // <doc>.
+  version      Int       @default(1)
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  equipment Equipment? @relation(fields: [equipmentId], references: [id])
+
+  outputs   ProductionRunOutput[]
+  materials ProductionRunMaterial[]
+  fuelLogs  FuelUsageLog[]
+
+  @@index([status, businessDate])
+  @@index([equipmentId])
+  @@map("production_runs")
+}
+
+/// One run may produce several items (different molds in the same cycle).
+model ProductionRunOutput {
+  id    String @id @default(uuid(7)) @db.Uuid
+  runId String @map("run_id") @db.Uuid
+  lineNo Int   @map("line_no")
+
+  itemId  String @map("item_id") @db.Uuid
+  itemSku String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+  unitCode String @map("unit_code") @db.VarChar(10)
+
+  /// The recipe this output was produced from.
+  bomId String? @map("bom_id") @db.Uuid
+
+  goodQty   Decimal  @map("good_qty") @db.Decimal(18, 3)
+  rejectQty Decimal  @default(0) @map("reject_qty") @db.Decimal(18, 3)
+  /// Planned weight used to split the cost among the outputs.
+  allocationWeight Decimal? @map("allocation_weight") @db.Decimal(18, 3)
+
+  /// After inventory replies (M3.5).
+  unitCostBase  Decimal? @map("unit_cost_base") @db.Decimal(18, 6)
+  totalCostBase Decimal? @map("total_cost_base") @db.Decimal(18, 4)
+
+  run ProductionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  bom Bom?          @relation(fields: [bomId], references: [id])
+
+  @@unique([runId, itemId])
+  @@index([itemId])
+  @@map("production_run_outputs")
+}
+
+/// Planned vs actual per material is the waste report.
+model ProductionRunMaterial {
+  id    String @id @default(uuid(7)) @db.Uuid
+  runId String @map("run_id") @db.Uuid
+
+  materialItemId String @map("material_item_id") @db.Uuid
+  materialSku    String @map("material_sku") @db.VarChar(40)
+  materialName   String @map("material_name") @db.VarChar(160)
+  unitCode       String @map("unit_code") @db.VarChar(10)
+
+  /// Recipe x (good + reject), including waste. Null until planned (M3.3).
+  plannedQty Decimal? @map("planned_qty") @db.Decimal(18, 3)
+  actualQty  Decimal  @map("actual_qty") @db.Decimal(18, 3)
+
+  /// After inventory replies.
+  unitCostBase  Decimal? @map("unit_cost_base") @db.Decimal(18, 6)
+  totalCostBase Decimal? @map("total_cost_base") @db.Decimal(18, 4)
+
+  run ProductionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, materialItemId])
+  @@index([materialItemId])
+  @@map("production_run_materials")
+}
+
+/// The generator serves the whole plant, so `runId` is optional and fuel cost
+/// is distributed over the period in reports.
+model FuelUsageLog {
+  id          String @id @default(uuid(7)) @db.Uuid
+  equipmentId String @map("equipment_id") @db.Uuid
+
+  fuelItemId String @map("fuel_item_id") @db.Uuid
+  fuelSku    String @map("fuel_sku") @db.VarChar(40)
+  fuelName   String @map("fuel_name") @db.VarChar(160)
+  unitCode   String @map("unit_code") @db.VarChar(10)
+
+  quantity     Decimal @db.Decimal(18, 3)
+  businessDate DateTime @map("business_date") @db.Date
+
+  runId    String? @map("run_id") @db.Uuid
+  hoursRun Decimal? @map("hours_run") @db.Decimal(6, 2)
+
+  status          LogStatus  @default(CONFIRMED)
+  inventoryStatus SyncStatus @default(PENDING) @map("inventory_status")
+
+  /// After inventory replies.
+  unitCostBase  Decimal? @map("unit_cost_base") @db.Decimal(18, 6)
+  totalCostBase Decimal? @map("total_cost_base") @db.Decimal(18, 4)
+
+  note String? @db.Text
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  equipment Equipment      @relation(fields: [equipmentId], references: [id])
+  run       ProductionRun? @relation(fields: [runId], references: [id])
+
+  @@index([equipmentId, businessDate])
+  @@index([businessDate])
+  @@map("fuel_usage_logs")
+}
