@@ -8,6 +8,10 @@ import {
   PROCUREMENT_INVOICES_LIST_RPC,
   PROCUREMENT_INVOICES_RETRY_RPC,
   PROCUREMENT_INVOICES_UPDATE_RPC,
+  PROCUREMENT_PAYMENTS_CREATE_RPC,
+  PROCUREMENT_PAYMENTS_GET_RPC,
+  PROCUREMENT_PAYMENTS_LIST_RPC,
+  PROCUREMENT_PAYMENTS_VOID_RPC,
   PROCUREMENT_SUPPLIERS_CREATE_RPC,
   PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
   PROCUREMENT_SUPPLIERS_GET_RPC,
@@ -34,6 +38,8 @@ import { InventoryItemsResolver } from '../purchasing/items-resolver.js';
 import { PurchaseInvoicesService } from '../purchasing/purchase-invoices.service.js';
 import { SuppliersRpcHandlers } from './supplier-rpc.handlers.js';
 import { PurchaseInvoicesRpcHandlers } from './purchase-invoice-rpc.handlers.js';
+import { SupplierPaymentsService } from '../payments/supplier-payments.service.js';
+import { SupplierPaymentsRpcHandlers } from './supplier-payment-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `procurement.*` queues (optional → brokerless). */
 export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
@@ -41,10 +47,11 @@ export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
 );
 
 /**
- * Runs the procurement service's eleven queues for the lifetime of the app
- * (docs/tasks/m2.md M2.6 and M2.7): the five supplier queues (create, update,
- * get, list, deactivate) and the six purchase-invoice queues (create, update,
- * confirm, cancel, get, list), plus the CONFIRM channel feeding the
+ * Runs the procurement service's sixteen queues for the lifetime of the app
+ * (docs/tasks/m2.md M2.6, M2.7 and M2.9): the five supplier queues (create,
+ * update, get, list, deactivate), the seven purchase-invoice queues (create,
+ * update, confirm, cancel, get, list, retry) and the four payment queues
+ * (create, void, get, list), plus the CONFIRM channel feeding the
  * transactional outbox that publishes
  * `procurement.purchase-invoice.confirmed.v1` and `.cancelled.v1`.
  *
@@ -102,6 +109,10 @@ export class ProcurementRpcRunner {
       }),
     );
 
+    const payments = new SupplierPaymentsRpcHandlers(
+      new SupplierPaymentsService({ prisma: this.prisma, outbox }),
+    );
+
     const server = new RpcServer(this.channel);
     const queues: Array<
       [string, (raw: unknown, ctx: RpcHandlerContext) => Promise<unknown>]
@@ -121,6 +132,10 @@ export class ProcurementRpcRunner {
       [PROCUREMENT_INVOICES_GET_RPC, (raw) => invoices.handleGet(raw)],
       [PROCUREMENT_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
       [PROCUREMENT_INVOICES_RETRY_RPC, (raw) => invoices.handleRetry(raw)],
+      [PROCUREMENT_PAYMENTS_CREATE_RPC, (raw) => payments.handleCreate(raw)],
+      [PROCUREMENT_PAYMENTS_VOID_RPC, (raw) => payments.handleVoid(raw)],
+      [PROCUREMENT_PAYMENTS_GET_RPC, (raw) => payments.handleGet(raw)],
+      [PROCUREMENT_PAYMENTS_LIST_RPC, (raw) => payments.handleList(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));

@@ -617,3 +617,247 @@ export function parsePurchaseInvoicesListMessage(
 ): PurchaseInvoicesListMessage {
   return purchaseInvoicesListMessageSchema.parse(value);
 }
+
+/**
+ * Supplier payments and allocation (M2.9, 06-procurement.md, flow 4 of
+ * 13-flows.md). A payment has two sides: the tender (what was handed over, in
+ * its own currency and with its own rate to BASE) and the settle side (the
+ * debt it settles, which is the only currency allocations may touch).
+ *
+ * `idempotencyKey` is the message's Idempotency-Key: a repeated request with
+ * the same key returns the first answer instead of writing a second payment.
+ */
+export const PROCUREMENT_PAYMENTS_CREATE_RPC = 'procurement.payments.create';
+export const PROCUREMENT_PAYMENTS_VOID_RPC = 'procurement.payments.void';
+export const PROCUREMENT_PAYMENTS_GET_RPC = 'procurement.payments.get';
+export const PROCUREMENT_PAYMENTS_LIST_RPC = 'procurement.payments.list';
+
+export const paymentMethodSchema = z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']);
+export type ContractPaymentMethod = z.infer<typeof paymentMethodSchema>;
+
+export const paymentDocStatusSchema = z.enum(['CONFIRMED', 'VOIDED']);
+export type ContractPaymentDocStatus = z.infer<
+  typeof paymentDocStatusSchema
+>;
+
+/** `idempotency_keys.key` is VARCHAR(100). */
+const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .regex(/^[A-Za-z0-9._:-]+$/);
+
+/** A manual allocation: one invoice, one amount in the settle currency. */
+export const supplierPaymentAllocationInputSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    amount: amount2Schema.refine(
+      (value) => Number(value) > 0,
+      'an allocation must be greater than zero',
+    ),
+  })
+  .strict();
+
+export const supplierPaymentAllocationSnapshotSchema = z
+  .object({
+    allocationId: z.uuid(),
+    invoiceId: z.uuid(),
+    amount: z.string(),
+  })
+  .strict();
+
+export type SupplierPaymentAllocationSnapshot = z.infer<
+  typeof supplierPaymentAllocationSnapshotSchema
+>;
+
+export const supplierPaymentSnapshotSchema = z
+  .object({
+    paymentId: z.uuid(),
+    docNo: z.string().min(1).max(30),
+    supplierId: z.uuid(),
+    status: paymentDocStatusSchema,
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    tenderCurrency: z.string().length(3),
+    tenderAmount: z.string(),
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    settleCurrency: z.string().length(3),
+    settleAmount: z.string(),
+    method: paymentMethodSchema,
+    accountId: z.uuid().nullable(),
+    reference: z.string().nullable(),
+    note: z.string().nullable(),
+    /** The part of `settleAmount` that settled no invoice: a supplier credit. */
+    unallocated: z.string(),
+    voidedAt: z.string().nullable(),
+    voidedBy: z.uuid().nullable(),
+    voidReason: z.string().nullable(),
+    allocations: z.array(supplierPaymentAllocationSnapshotSchema),
+  })
+  .strict();
+
+export type SupplierPaymentSnapshot = z.infer<
+  typeof supplierPaymentSnapshotSchema
+>;
+
+export const supplierPaymentCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    supplierId: z.uuid(),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    tenderCurrency: currencySchema,
+    tenderAmount: amount2Schema.refine(
+      (value) => Number(value) > 0,
+      'the tender must be greater than zero',
+    ),
+    /** BASE units per tender unit; 1 (and only 1) when the tender is BASE. */
+    fxRate: fxRateSchema.optional(),
+    settleCurrency: currencySchema,
+    /** Defaults to the tender amount when both currencies are equal. */
+    settleAmount: amount2Schema
+      .refine((value) => Number(value) > 0, 'the settle amount must be positive')
+      .optional(),
+    method: paymentMethodSchema,
+    accountId: z.uuid().optional(),
+    reference: z.string().trim().max(80).optional(),
+    note: z.string().trim().max(4_000).optional(),
+    /** Manual allocation; omitted = oldest due first (06-procurement.md §1). */
+    allocations: z
+      .array(supplierPaymentAllocationInputSchema)
+      .min(1)
+      .max(200)
+      .optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
+
+export type SupplierPaymentCreateMessage = z.infer<
+  typeof supplierPaymentCreateMessageSchema
+>;
+
+export const supplierPaymentCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: supplierPaymentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'supplier_not_found',
+        'invalid_currency',
+        'invalid_amount',
+        'invalid_fx_rate',
+        'invalid_allocation',
+        'allocation_exceeds_outstanding',
+        'allocation_exceeds_payment',
+        'key_conflict',
+        'request_in_progress',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SupplierPaymentCreateResponse = z.infer<
+  typeof supplierPaymentCreateResponseSchema
+>;
+
+export const supplierPaymentVoidMessageSchema = z
+  .object({
+    actor: actorField,
+    paymentId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type SupplierPaymentVoidMessage = z.infer<
+  typeof supplierPaymentVoidMessageSchema
+>;
+
+export const supplierPaymentVoidResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: supplierPaymentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_voided']),
+    })
+    .strict(),
+]);
+
+export type SupplierPaymentVoidResponse = z.infer<
+  typeof supplierPaymentVoidResponseSchema
+>;
+
+export const supplierPaymentGetMessageSchema = z
+  .object({ paymentId: z.uuid() })
+  .strict();
+
+export type SupplierPaymentGetMessage = z.infer<
+  typeof supplierPaymentGetMessageSchema
+>;
+
+export const supplierPaymentGetResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: supplierPaymentSnapshotSchema })
+    .strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type SupplierPaymentGetResponse = z.infer<
+  typeof supplierPaymentGetResponseSchema
+>;
+
+export const supplierPaymentsListMessageSchema = z
+  .object({
+    supplierId: z.uuid().optional(),
+    status: paymentDocStatusSchema.optional(),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type SupplierPaymentsListMessage = z.infer<
+  typeof supplierPaymentsListMessageSchema
+>;
+
+export const supplierPaymentsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    payments: z.array(supplierPaymentSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type SupplierPaymentsListResponse = z.infer<
+  typeof supplierPaymentsListResponseSchema
+>;
+
+export function parseSupplierPaymentCreateMessage(
+  value: unknown,
+): SupplierPaymentCreateMessage {
+  return supplierPaymentCreateMessageSchema.parse(value);
+}
+
+export function parseSupplierPaymentVoidMessage(
+  value: unknown,
+): SupplierPaymentVoidMessage {
+  return supplierPaymentVoidMessageSchema.parse(value);
+}
+
+export function parseSupplierPaymentGetMessage(
+  value: unknown,
+): SupplierPaymentGetMessage {
+  return supplierPaymentGetMessageSchema.parse(value);
+}
+
+export function parseSupplierPaymentsListMessage(
+  value: unknown,
+): SupplierPaymentsListMessage {
+  return supplierPaymentsListMessageSchema.parse(value);
+}

@@ -178,6 +178,46 @@ export type ProcurementPurchaseInvoiceCancelledData = z.infer<
   typeof procurementPurchaseInvoiceCancelledDataSchema
 >;
 
+/**
+ * A supplier payment was recorded (M2.9), flow 4 of 13-flows.md — consumer:
+ * finance, which books the money out on the tender side. The payment's own
+ * sides travel separately: what was handed over (`tender*`) and the debt it
+ * settled (`settle*`); `accountId` is a soft reference into finance.
+ */
+export const PROCUREMENT_SUPPLIER_PAYMENT_RECORDED_EVENT =
+  'procurement.supplier-payment.recorded.v1';
+
+export const procurementSupplierPaymentRecordedDataSchema = z
+  .object({
+    paymentId: z.uuid(),
+    supplierId: z.uuid(),
+    supplierName: z.string(),
+    tenderCurrency: z.string().length(3),
+    tenderAmount: z.string(),
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    method: z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']),
+    accountId: z.uuid().nullable(),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  })
+  .strict();
+
+export type ProcurementSupplierPaymentRecordedData = z.infer<
+  typeof procurementSupplierPaymentRecordedDataSchema
+>;
+
+/** A supplier payment was voided (M2.9) — same consumer, by id only. */
+export const PROCUREMENT_SUPPLIER_PAYMENT_VOIDED_EVENT =
+  'procurement.supplier-payment.voided.v1';
+
+export const procurementSupplierPaymentVoidedDataSchema = z
+  .object({ paymentId: z.uuid() })
+  .strict();
+
+export type ProcurementSupplierPaymentVoidedData = z.infer<
+  typeof procurementSupplierPaymentVoidedDataSchema
+>;
+
 /** `stock_movements.sourceType` on the wires of M2.8. */
 export const stockSourceTypeEventSchema = z.enum([
   'PURCHASE_INVOICE',
