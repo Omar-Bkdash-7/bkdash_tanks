@@ -125,12 +125,12 @@ type CreateItemBody = z.infer<typeof createItemBodySchema>;
 const CREATE_ITEM_EXAMPLE = {
   sku: 'TANK-1000-L',
   type: 'FINISHED_GOOD',
-  name: 'خزان 1000 لتر',
+  name: 'Tank 1000 L',
   nameEn: 'Tank 1000 L',
   unitCode: 'PCS',
   groupCode: 'TANKS',
   minStockLevel: '0',
-  tankSpec: { capacityLiters: 1000, shape: 'VERTICAL_CYLINDER', color: 'أزرق' },
+  tankSpec: { capacityLiters: 1000, shape: 'VERTICAL_CYLINDER', color: 'blue' },
 };
 
 @ApiTags('items')
@@ -172,7 +172,7 @@ export class ItemsController {
           {
             itemId: '018f0000-0000-7cc2-9d3e-0000000000a1',
             sku: 'TANK-1000-L',
-            name: 'خزان 1000 لتر',
+            name: 'Tank 1000 L',
             type: 'FINISHED_GOOD',
             unitCode: 'PCS',
             isActive: true,
