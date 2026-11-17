@@ -356,6 +356,106 @@ describe('supplier payments (integration)', () => {
     expect((await invoiceRow(invoice.invoiceId)).paidAmount.toString()).toBe('0');
   });
 
+  // The lost-update class: two concurrent payments read the same outstanding
+  // before either commits. The invoice row lock (taken before the
+  // outstanding is read) makes the second attempt see the first's
+  // allocation, so exactly one of them fits.
+  it('lets only one of two concurrent manual allocations fit the outstanding', async () => {
+    const supplierId = await newSupplier();
+    const invoice = await confirmedInvoice({ supplierId, amount: '100' });
+
+    const attempt = () =>
+      payments.create({
+        actor: ACTOR,
+        supplierId,
+        paymentDate: '2026-02-03',
+        tenderCurrency: 'USD',
+        fxRate: '15000',
+        tenderAmount: '100',
+        settleCurrency: 'USD',
+        settleAmount: '100',
+        allocations: [{ invoiceId: invoice.invoiceId, amount: '100' }],
+        method: 'CASH',
+      });
+
+    const [a, b] = await Promise.all([attempt(), attempt()]);
+    const settled = a.ok ? a : b;
+    const refused = a.ok ? b : a;
+    expect(settled.ok).toBe(true);
+    expect(refused).toEqual({
+      ok: false,
+      reason: 'allocation_exceeds_outstanding',
+    });
+
+    // Exactly one allocation landed and the cached paidAmount never
+    // crossed the total.
+    const row = await invoiceRow(invoice.invoiceId);
+    expect(row.paidAmount.toString()).toBe('100');
+    expect(row.paymentStatus).toBe('PAID');
+    const allocations = await prisma.supplierPaymentAllocation.findMany({
+      where: { invoiceId: invoice.invoiceId, voidedAt: null },
+    });
+    expect(allocations).toHaveLength(1);
+    expect(allocations[0].amount.toString()).toBe('100');
+    if (!settled.ok) return;
+    expect(settled.payment.allocations).toEqual([
+      {
+        allocationId: expect.any(String),
+        invoiceId: invoice.invoiceId,
+        amount: '100',
+      },
+    ]);
+  });
+
+  it('holds two concurrent FIFO payments to one allocation per invoice', async () => {
+    const supplierId = await newSupplier();
+    const older = await confirmedInvoice({
+      supplierId,
+      amount: '100',
+      dueDate: '2026-03-01',
+    });
+    const newer = await confirmedInvoice({
+      supplierId,
+      amount: '100',
+      dueDate: '2026-04-01',
+    });
+
+    const attempt = () =>
+      payments.create({
+        actor: ACTOR,
+        supplierId,
+        paymentDate: '2026-02-03',
+        tenderCurrency: 'USD',
+        fxRate: '15000',
+        tenderAmount: '100',
+        settleCurrency: 'USD',
+        settleAmount: '100',
+        method: 'CASH',
+      });
+
+    const [a, b] = await Promise.all([attempt(), attempt()]);
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+
+    // However the two transactions interleave (one may take both invoices
+    // if it commits alone, or they may split them), the pair may never
+    // allocate an invoice twice: two allocations over two invoices, and
+    // each cached paidAmount exactly the total.
+    const allocations = await prisma.supplierPaymentAllocation.findMany({
+      where: {
+        invoiceId: { in: [older.invoiceId, newer.invoiceId] },
+        voidedAt: null,
+      },
+    });
+    expect(allocations).toHaveLength(2);
+    const rows = await Promise.all([
+      invoiceRow(older.invoiceId),
+      invoiceRow(newer.invoiceId),
+    ]);
+    expect(rows.map((row) => row.paidAmount.toString())).toEqual(['100', '100']);
+    expect(rows.map((row) => row.paymentStatus)).toEqual(['PAID', 'PAID']);
+  });
+
   it('replays the stored answer for a repeated Idempotency-Key', async () => {
     const supplierId = await newSupplier();
     const invoice = await confirmedInvoice({ supplierId, amount: '50' });

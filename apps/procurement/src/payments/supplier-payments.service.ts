@@ -393,26 +393,57 @@ export class SupplierPaymentsService {
     settleCurrency: string,
     settle: Money,
   ): Promise<AllocationTarget[] | { reason: 'invalid_allocation' }> {
-    const open = await tx.purchaseInvoice.findMany({
-      where: {
-        supplierId,
-        status: 'CONFIRMED',
-        currency: settleCurrency,
-        paymentStatus: { not: 'PAID' },
-      },
-      orderBy: [
-        { dueDate: { sort: 'asc', nulls: 'last' } },
-        { invoiceDate: 'asc' },
-        { id: 'asc' },
-      ],
-      select: { id: true, total: true, paidAmount: true },
+    // The candidate rows are locked BEFORE their outstanding is read (the
+    // engine's rule 4, applied to the ledger's own home): two concurrent
+    // payments must not both see paidAmount 0 and both allocate the same
+    // 100. The lock itself is taken in ascending id order — every locker of
+    // an invoice row in this service ascends, so no two of them deadlock.
+    // Decimals travel as text; dates as YYYY-MM-DD strings.
+    const locked = await tx.$queryRawUnsafe<
+      Array<{
+        id: string;
+        due_date: string | null;
+        invoice_date: string;
+        total: string;
+        paid_amount: string;
+      }>
+    >(
+      `SELECT id::text              AS id,
+              due_date::text        AS due_date,
+              invoice_date::text    AS invoice_date,
+              total::text           AS total,
+              paid_amount::text     AS paid_amount
+         FROM purchase_invoices
+        WHERE supplier_id = $1::uuid
+          AND status = 'CONFIRMED'
+          AND currency = $2
+          AND payment_status <> 'PAID'
+        ORDER BY id
+          FOR UPDATE`,
+      supplierId,
+      settleCurrency,
+    );
+
+    // Allocation order stays the design's: due date ascending with undated
+    // ones last, then the invoice date, then the id — decided here over the
+    // LOCKED rows, not over the lock order.
+    const open = [...locked].sort((a, b) => {
+      if (a.due_date === null && b.due_date !== null) return 1;
+      if (b.due_date === null && a.due_date !== null) return -1;
+      if (a.due_date !== b.due_date) {
+        return (a.due_date ?? '') < (b.due_date ?? '') ? -1 : 1;
+      }
+      if (a.invoice_date !== b.invoice_date) {
+        return a.invoice_date < b.invoice_date ? -1 : 1;
+      }
+      return a.id < b.id ? -1 : 1;
     });
 
     const targets: AllocationTarget[] = [];
     let remaining = settle.amount;
     for (const invoice of open) {
       const outstanding = decimalOf(invoice.total).minus(
-        decimalOf(invoice.paidAmount),
+        decimalOf(invoice.paid_amount),
       );
       if (!outstanding.gt(0)) {
         continue;
@@ -439,6 +470,15 @@ export class SupplierPaymentsService {
     if (new Set(ids).size !== ids.length) {
       return { reason: 'invalid_allocation' };
     }
+    // The named rows are locked in ascending id order BEFORE their
+    // outstanding is read — the same concurrent-payment race the FIFO path
+    // closes (two payments must not both fit their share of one invoice).
+    // The read below runs after the lock is held, so it sees every
+    // allocation a waited-out competitor committed.
+    await tx.$queryRawUnsafe(
+      'SELECT id FROM purchase_invoices WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE',
+      ids,
+    );
     const rows = await tx.purchaseInvoice.findMany({
       where: { id: { in: ids } },
       select: {
@@ -645,6 +685,15 @@ export class SupplierPaymentsService {
     invoiceId: string,
     actorId: string,
   ): Promise<void> {
+    // The invoice row is the serialization point of the whole allocation
+    // rule: a concurrent create or void holds it from its own targets/lock
+    // until its recompute commits, so this aggregate always sees the full
+    // allocation picture — a read-then-write without the lock could lose the
+    // competitor's uncommitted allocation.
+    await tx.$queryRawUnsafe(
+      'SELECT id FROM purchase_invoices WHERE id = $1::uuid FOR UPDATE',
+      invoiceId,
+    );
     const invoice = await tx.purchaseInvoice.findUnique({
       where: { id: invoiceId },
       select: { total: true },
