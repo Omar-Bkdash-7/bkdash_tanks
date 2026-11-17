@@ -1,4 +1,5 @@
-# Container images for the three services (docs/tasks/m1.md M1.13).
+# Container images for the five services (docs/tasks/m1.md M1.13; the
+# matrix grew in M2.12 with inventory and procurement).
 #
 # On every push to `main` and on every release tag (`v*`), a matrix builds one
 # image per service with Buildx and the GitHub Actions cache, and pushes it to
@@ -14,8 +15,8 @@
 #   logic to drift.
 # - The matrix shares ONE cache scope (`bkdash-images`, mode=max). The heavy
 #   layers — `npm ci` and the compiled libraries in `build-base` — are
-#   byte-identical for all three services, so a shared scope turns two of the
-#   three builds into cache hits instead of three cold installs.
+#   byte-identical for every service, so a shared scope turns all but the
+#   first build into cache hits instead of five cold installs.
 # - `provenance: false`: attestation manifests add an unknown/unknown entry
 #   to the image index, which some local tools (compose, kind) then warn
 #   about; the commit tag already carries the provenance a developer needs.
@@ -50,10 +51,10 @@ jobs:
       packages: write
 
     strategy:
-      # One failing service must not hide the state of the other two.
+      # One failing service must not hide the state of the others.
       fail-fast: false
       matrix:
-        service: [auth, notification, gateway]
+        service: [auth, notification, gateway, inventory, procurement]
 
     steps:
       - uses: actions/checkout@v4

@@ -11,8 +11,9 @@
 # - The integration suite runs Testcontainers against pinned public images —
 #   Docker is preinstalled on GitHub-hosted ubuntu runners, so no service
 #   containers or service credentials are needed here.
-# - There is deliberately no e2e step: CI runs the scripts of 16-libs.md; the
-#   boot smoke (`test:e2e`) stays a local gate until the design adds it to CI.
+# - M2.12 adds the boot smoke as its own job (`npm run test:e2e`): the suite
+#   starts real services in-process over Testcontainers, so the runner needs
+#   Docker only — the same Docker the integration job already uses.
 #
 # The split between `test` (unit: **/*.spec.ts) and `test:int` (integration:
 # **/*.int-spec.ts, vitest.config.int.ts) is the one the task prescribes and
@@ -70,3 +71,31 @@ jobs:
 
       - name: Validate Prisma schemas
         run: npm run prisma:validate
+
+  # The end-to-end smoke (M2.12): the gateway, auth and the domain services
+  # boot inside the test process over real Postgres/RabbitMQ/Redis
+  # containers, and the suite drives them over HTTP. A separate job because
+  # it is the slow, integration-shaped gate: a unit or lint failure should
+  # not wait for it, and its failure should not be read as a code-quality
+  # regression.
+  e2e:
+    name: Boot smoke (e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      - name: Generate Prisma clients
+        run: npm run prisma:generate
+
+      - name: End-to-end tests (real services over Testcontainers)
+        run: npm run test:e2e

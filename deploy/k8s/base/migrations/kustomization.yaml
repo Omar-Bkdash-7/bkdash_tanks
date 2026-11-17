@@ -1,18 +1,24 @@
-# migrations — the schema jobs of the two ledger services (M1.12.1).
+# migrations — the schema jobs of the ledger services (M1.12.1, extended in
+# M2.12 with inventory and procurement).
 #
-# One Job per service that owns a schema: auth and notification. The gateway
-# has no database (M1.7), so it has no migration.
+# One Job per service that owns a schema: auth, notification, inventory and
+# procurement. The gateway has no database (M1.7), so it has no migration.
 #
 # These are NOT part of `base/` (the infrastructure layer of M1.11): the
 # entry point applies them BEFORE the application overlay, waits for them to
 # complete, and then rolls the Deployments out. `npm run k8s:up` does exactly
 # that, and deletes a finished Job before re-creating it, because a Job's pod
 # template is immutable and a completed Job would otherwise be skipped forever.
+#
+# migrate-auth also seeds the bootstrap ADMIN (M2.12): every user with
+# permissions starts there, and `scripts/smoke-m2.sh` logs in as it.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - auth-job.yaml
   - notification-job.yaml
+  - inventory-job.yaml
+  - procurement-job.yaml
 images:
   - name: bkdash/migrate
     newTag: local

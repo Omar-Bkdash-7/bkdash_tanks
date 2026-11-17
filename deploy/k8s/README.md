@@ -30,7 +30,20 @@ Applications (M1.12.1):
 | auth | Deployment, probes, 1 replica | `auth:80` → 3000 |
 | notification | Deployment, probes, 1 replica | `notification:80` → 3000 |
 | gateway | Deployment, probes, **2 replicas** (dev overlay) | `gateway:80` → 3000 |
-| `migrate-auth`, `migrate-notification` | Job per schema-owning service | runs before the Deployments |
+| inventory | Deployment, probes, 1 replica (M2.12) | `inventory:80` → 3000 |
+| procurement | Deployment, probes, 1 replica (M2.12) | `procurement:80` → 3000 |
+| `migrate-auth`, `migrate-notification`, `migrate-inventory`, `migrate-procurement` | Job per schema-owning service | runs before the Deployments |
+
+`migrate-auth` also seeds the bootstrap ADMIN (`admin@bkdash.local` by
+`deploy/k8s/overlays/dev/secrets.example.yaml`), and `migrate-inventory`
+seeds the four measurement units an item needs. Both seeds are idempotent, so
+re-running `k8s:up` changes nothing.
+
+inventory and procurement are the M2 pair: procurement publishes
+`stock.purchase.confirmed` when an invoice confirms, inventory consumes it and
+applies the movement. Their Deployments therefore carry a broker URL as well as
+a database URL — a pod without `*_RABBITMQ_URL` boots, passes its probes and
+silently stops moving stock, which is exactly what the smoke below catches.
 
 Everything lives in the `bkdash` namespace. The kind node maps host port
 8080 to its port 80 (`kind-config.yaml`), and the Gateway API serves on
@@ -50,7 +63,7 @@ which is what a development inbox should do.
                               the migration jobs + the gateway-api resources
     overlays/dev/             the namespace pin and the development Secrets
     overlays/dev/migrations/  the schema Jobs (applied before the services)
-    overlays/dev/apps/        the three Deployments, the gateway at 2
+    overlays/dev/apps/        the five Deployments, the gateway at 2
                               replicas (applied last)
     overlays/dev/secrets.example.yaml   the values the overlay reads (versioned)
     overlays/dev/secrets.yaml           the generated copy (gitignored)
@@ -76,7 +89,7 @@ so each credential is declared once, in the Secret.
     kubectl apply -k deploy/k8s/overlays/dev/apps       # Deployments
 
 `npm run k8s:up` does exactly this, after `kind load docker-image` for
-`bkdash/{auth,notification,gateway,migrate}:local`. Applying one overlay
+`bkdash/{auth,notification,gateway,inventory,procurement,migrate}:local`. Applying one overlay
 would create the services at the same moment as the Jobs and let them boot
 against a missing schema. The Jobs are deleted before each `up` because a
 Job's pod template is immutable and a completed Job would never run again.
