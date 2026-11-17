@@ -1,0 +1,422 @@
+import { spawnSync } from 'node:child_process';
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { SignJWT } from 'jose';
+import request from 'supertest';
+import type { App } from 'supertest/types.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  ALL_PERMISSIONS,
+  AllExceptionsFilter,
+  createLogger,
+  type AppConfig,
+} from '@bkdash/common';
+import { configureMoney } from '@bkdash/money';
+import {
+  startPostgres,
+  startRabbitMq,
+  startRedis,
+  type StartedPostgres,
+  type StartedRabbitMq,
+  type StartedRedis,
+} from '@bkdash/testing';
+
+// Relative imports on purpose: the e2e exercises the gateway's OWN wiring
+// against the real inventory and procurement services (the M1.9 pattern).
+import { AppModule as GatewayModule } from '../src/app.module.js';
+import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
+import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
+import { configureGatewayApp } from '../src/gateway.setup.js';
+import { AppModule as InventoryModule } from '../../inventory/src/app.module.js';
+import { PrismaService as InventoryPrisma } from '../../inventory/src/prisma/prisma.service.js';
+import { AppModule as ProcurementModule } from '../../procurement/src/app.module.js';
+
+const KID = 'e2e-key-1';
+const ISSUER = 'bkdash-auth';
+const ADMIN_SUB = '0190f0aa-0000-7000-8000-0000000000ad';
+const STAFF_SUB = '0190f0aa-0000-7000-8000-0000000000af';
+const SID = '0190f0aa-0000-7000-8000-0000000000c1';
+
+const config: AppConfig = {
+  port: 0,
+  logLevel: 'silent',
+  baseCurrency: 'IQD',
+  secondaryCurrency: 'USD',
+  factoryTimezone: 'Asia/Baghdad',
+};
+
+/**
+ * M2.11 verification (docs/tasks/m2.md): the inventory and procurement routes
+ * over REAL HTTP, with both services behind RabbitMQ and their own databases:
+ *
+ *   create an item + a supplier → draft a purchase invoice → confirm it →
+ *   read the balance and the average through the gateway,
+ *
+ * plus the cost rule: a STAFF token without `costs:read` reads the same
+ * balance with no cost fields, and the item list is served from its short
+ * cache until a write clears it.
+ */
+describe('gateway inventory and procurement routes (e2e)', () => {
+  let inventoryDb: StartedPostgres;
+  let procurementDb: StartedPostgres;
+  let rabbit: StartedRabbitMq;
+  let redis: StartedRedis;
+  let inventoryApp: INestApplication;
+  let procurementApp: INestApplication;
+  let gateway: INestApplication<App>;
+  let signingKey: ReturnType<typeof createPrivateKey>;
+  let adminToken: string;
+  let staffToken: string;
+  const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
+
+  const state: { itemId: string; supplierId: string; invoiceId: string } = {
+    itemId: '',
+    supplierId: '',
+    invoiceId: '',
+  };
+
+  const http = () => request(gateway.getHttpServer());
+
+  const mint = async (claims: {
+    sub: string;
+    role: 'ADMIN' | 'STAFF';
+    permissions: string[];
+  }): Promise<string> =>
+    new SignJWT({
+      role: claims.role,
+      permissions: claims.permissions,
+      sid: SID,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: KID, typ: 'JWT' })
+      .setSubject(claims.sub)
+      .setIssuer(ISSUER)
+      .setIssuedAt()
+      .setExpirationTime('15m')
+      .sign(signingKey);
+
+  function migrate(app: 'inventory' | 'procurement', url: string): void {
+    const result = spawnSync(
+      process.execPath,
+      ['scripts/prisma-loop.mjs', 'migrate-deploy', app],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, [`${app.toUpperCase()}_DATABASE_URL`]: url },
+        encoding: 'utf8',
+      },
+    );
+    if (result.status !== 0) {
+      throw new Error(
+        `prisma-loop ${app} failed:\n${result.stdout}\n${result.stderr}`,
+      );
+    }
+  }
+
+  async function waitForBalance(token: string) {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const response = await http()
+        .get('/v1/stock/balances?search=E2E-RAW')
+        .set('authorization', `Bearer ${token}`);
+      expect(response.status).toBe(200);
+      const row = (response.body.balances as Array<Record<string, unknown>>)[0];
+      if (row && row.onHand === '10') {
+        return response.body as {
+          balances: Array<Record<string, unknown>>;
+          costsVisible: boolean;
+        };
+      }
+      if (Date.now() > deadline) {
+        throw new Error('timed out waiting for the purchase movement');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  beforeAll(async () => {
+    configureMoney({
+      base: { code: 'IQD', decimals: 3 },
+      secondary: { code: 'USD', decimals: 2 },
+    });
+    inventoryDb = await startPostgres();
+    procurementDb = await startPostgres();
+    rabbit = await startRabbitMq();
+    redis = await startRedis();
+    migrate('inventory', inventoryDb.url);
+    migrate('procurement', procurementDb.url);
+
+    const logger = createLogger({ level: 'silent' });
+    inventoryApp = (
+      await Test.createTestingModule({
+        imports: [
+          InventoryModule.forRoot({
+            config,
+            logger,
+            prismaUrl: inventoryDb.url,
+            rabbitUrl: rabbit.url,
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    await inventoryApp.init();
+
+    // The catalogue needs its units before an item can name one (the seed's
+    // concern; the e2e inserts the one it uses).
+    const inventoryPrisma = inventoryApp.get(InventoryPrisma);
+    await inventoryPrisma.unit.create({
+      data: { code: 'KG', name: 'Kilogram', kind: 'WEIGHT' },
+    });
+
+    procurementApp = (
+      await Test.createTestingModule({
+        imports: [
+          ProcurementModule.forRoot({
+            config,
+            logger,
+            prismaUrl: procurementDb.url,
+            rabbitUrl: rabbit.url,
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    await procurementApp.init();
+
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+    });
+    signingKey = createPrivateKey(
+      privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    );
+    const auth = loadGatewayAuthConfig({
+      GATEWAY_JWT_PUBLIC_KEY: publicKey
+        .export({ type: 'spki', format: 'pem' })
+        .toString(),
+      GATEWAY_JWT_KID: KID,
+      GATEWAY_JWT_ISSUER: ISSUER,
+    });
+
+    process.env['GATEWAY_REDIS_URL'] = redis.url;
+    gateway = (
+      await Test.createTestingModule({
+        imports: [
+          GatewayModule.forRoot({
+            config,
+            logger,
+            auth,
+            runtime: loadGatewayRuntimeConfig({
+              GATEWAY_RABBITMQ_URL: rabbit.url,
+              GATEWAY_ACCESS_TOKEN_TTL_SECONDS: '900',
+              GATEWAY_RATE_LIMIT_IP: '1000',
+              GATEWAY_RATE_LIMIT_USER: '1000',
+              GATEWAY_RATE_LIMIT_OTP: '100',
+            }),
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    gateway.useGlobalFilters(new AllExceptionsFilter(logger));
+    configureGatewayApp(gateway, auth.cors);
+    await gateway.init();
+    delete process.env['GATEWAY_REDIS_URL'];
+
+    // The gateway's permission guard reads the CLAIM, so the admin token
+    // carries the whole catalogue (auth resolves it that way for ADMIN).
+    adminToken = await mint({
+      sub: ADMIN_SUB,
+      role: 'ADMIN',
+      permissions: [...ALL_PERMISSIONS],
+    });
+    staffToken = await mint({
+      sub: STAFF_SUB,
+      role: 'STAFF',
+      permissions: ['inventory:read', 'procurement:read', 'procurement:write'],
+    });
+  }, 300_000);
+
+  afterAll(async () => {
+    await gateway?.close().catch(() => undefined);
+    await procurementApp?.close().catch(() => undefined);
+    await inventoryApp?.close().catch(() => undefined);
+    await redis?.stop();
+    await rabbit?.stop();
+    await procurementDb?.stop();
+    await inventoryDb?.stop();
+  }, 120_000);
+
+  it('creates an item through /v1/items and serves the list from its cache', async () => {
+    const created = await http()
+      .post('/v1/items')
+      .set('authorization', `Bearer ${adminToken}`)
+      .send({
+        sku: 'E2E-RAW',
+        type: 'RAW_MATERIAL',
+        name: 'E2E raw material',
+        unitCode: 'KG',
+        minStockLevel: '2',
+      })
+      .expect(201);
+    expect(created.body.item).toMatchObject({ sku: 'E2E-RAW', version: 1 });
+    state.itemId = created.body.item.itemId as string;
+
+    const first = await http()
+      .get('/v1/items?search=E2E-RAW')
+      .set('authorization', `Bearer ${adminToken}`);
+    expect(first.status).toBe(200);
+    const second = await http()
+      .get('/v1/items?search=E2E-RAW')
+      .set('authorization', `Bearer ${adminToken}`)
+      .expect(200);
+    expect(second.body).toEqual(first.body);
+    expect(first.body.total).toBe(1);
+
+    // A write clears the cache: the next read sees the edited name.
+    await http()
+      .patch(`/v1/items/${state.itemId}`)
+      .set('authorization', `Bearer ${adminToken}`)
+      .send({ name: 'E2E raw material (renamed)' })
+      .expect(200);
+    const after = await http()
+      .get('/v1/items?search=E2E-RAW')
+      .set('authorization', `Bearer ${adminToken}`)
+      .expect(200);
+    expect(after.body.items[0].name).toBe('E2E raw material (renamed)');
+  });
+
+  it('refuses a write without the permission and a duplicate SKU with 409', async () => {
+    await http()
+      .post('/v1/items')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({ sku: 'E2E-RAW-2', type: 'RAW_MATERIAL', name: 'x', unitCode: 'KG' })
+      .expect(403);
+
+    const duplicate = await http()
+      .post('/v1/items')
+      .set('authorization', `Bearer ${adminToken}`)
+      .send({
+        sku: 'E2E-RAW',
+        type: 'RAW_MATERIAL',
+        name: 'duplicate',
+        unitCode: 'KG',
+      });
+    expect(duplicate.status).toBe(409);
+  });
+
+  it('creates a supplier and confirms a purchase invoice through /v1', async () => {
+    const supplier = await http()
+      .post('/v1/suppliers')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({ code: 'E2E-SUP', name: 'E2E supplier', paymentTermsDays: 30 })
+      .expect(201);
+    state.supplierId = supplier.body.supplier.supplierId as string;
+
+    const invoice = await http()
+      .post('/v1/purchase-invoices')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        supplierId: state.supplierId,
+        supplierInvoiceNo: 'E2E-INV-1',
+        invoiceDate: '2026-04-01',
+        dueDate: '2026-05-01',
+        currency: 'USD',
+        fxRate: '15000',
+        lines: [{ itemId: state.itemId, quantity: '10', unitPrice: '100' }],
+      })
+      .expect(201);
+    state.invoiceId = invoice.body.invoice.invoiceId as string;
+    expect(invoice.body.invoice.total).toBe('1000');
+    expect(invoice.body.invoice.totalBase).toBe('15000000');
+    // (1000 USD / 10 kg) x 15,000 IQD.
+    expect(invoice.body.invoice.lines[0].unitCostBase).toBe('1500000');
+
+    const confirmed = await http()
+      .post(`/v1/purchase-invoices/${state.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({})
+      .expect(200);
+    expect(confirmed.body.invoice.status).toBe('CONFIRMED');
+    expect(confirmed.body.invoice.inventoryStatus).toBe('PENDING');
+
+    const second = await http()
+      .post(`/v1/purchase-invoices/${state.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({})
+      .expect(409);
+    expect(second.body).toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('reads the balance and the average through /v1/stock/balances', async () => {
+    const body = await waitForBalance(adminToken);
+    expect(body.costsVisible).toBe(true);
+    expect(body.balances[0]).toMatchObject({
+      itemId: state.itemId,
+      onHand: '10',
+      available: '10',
+      avgCostBase: '1500000',
+      valueBase: '15000000',
+    });
+
+    // The answer inventory publishes travels back to procurement (M2.8), so
+    // APPLIED can land a beat after the movement itself.
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const invoices = await http()
+        .get(`/v1/purchase-invoices/${state.invoiceId}`)
+        .set('authorization', `Bearer ${staffToken}`)
+        .expect(200);
+      if (invoices.body.invoice.inventoryStatus === 'APPLIED') break;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `invoice stayed ${invoices.body.invoice.inventoryStatus as string}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
+  it('hides the cost fields from a STAFF token without costs:read', async () => {
+    const body = await waitForBalance(staffToken);
+    expect(body.costsVisible).toBe(false);
+    const row = body.balances[0] as Record<string, unknown>;
+    expect(row.onHand).toBe('10');
+    expect(row.avgCostBase).toBeUndefined();
+    expect(row.valueBase).toBeUndefined();
+  });
+
+  it('records a supplier payment and shows it in the list', async () => {
+    const payment = await http()
+      .post('/v1/supplier-payments')
+      .set('authorization', `Bearer ${adminToken}`)
+      .set('idempotency-key', 'e2e-payment-1')
+      .send({
+        supplierId: state.supplierId,
+        paymentDate: '2026-04-10',
+        tenderCurrency: 'IQD',
+        tenderAmount: '7500000',
+        fxRate: '1',
+        settleCurrency: 'USD',
+        settleAmount: '500',
+        method: 'BANK_TRANSFER',
+      });
+    expect(payment.status).toBe(201);
+    expect(payment.body.payment).toMatchObject({
+      settleAmount: '500',
+      unallocated: '0',
+      status: 'CONFIRMED',
+    });
+
+    const list = await http()
+      .get(`/v1/supplier-payments?supplierId=${state.supplierId}`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .expect(200);
+    expect(list.body.total).toBe(1);
+
+    const invoice = await http()
+      .get(`/v1/purchase-invoices/${state.invoiceId}`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .expect(200);
+    expect(invoice.body.invoice.paidAmount).toBe('500');
+    expect(invoice.body.invoice.paymentStatus).toBe('PARTIAL');
+  });
+});

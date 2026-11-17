@@ -38,3 +38,14 @@ export const AUTH_RPC = Symbol('bkdash.gateway.auth-rpc');
  */
 export const AUTH_RPC_TRANSPORT = Symbol('bkdash.gateway.auth-rpc-transport');
 
+/**
+ * The gateway→inventory/procurement RPC port the domain routes call (M2.11).
+ * Resolved to the `DomainRpcClient` adapter; controllers inject the token.
+ */
+export const DOMAIN_RPC = Symbol('bkdash.gateway.domain-rpc');
+
+/** An optional `DomainRpcTransport` override (tests own the channel). */
+export const DOMAIN_RPC_TRANSPORT = Symbol(
+  'bkdash.gateway.domain-rpc-transport',
+);
+

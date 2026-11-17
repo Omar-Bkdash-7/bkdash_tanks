@@ -1,0 +1,305 @@
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { z } from 'zod';
+import {
+  INVENTORY_ITEMS_ARCHIVE_RPC,
+  INVENTORY_ITEMS_CREATE_RPC,
+  INVENTORY_ITEMS_LIST_RPC,
+  INVENTORY_ITEMS_UPDATE_RPC,
+  itemArchiveMessageSchema,
+  itemArchiveResponseSchema,
+  itemCreateMessageSchema,
+  itemCreateResponseSchema,
+  itemSnapshotSchema,
+  itemTypeSchema,
+  itemUpdateMessageSchema,
+  itemUpdateResponseSchema,
+  tankSpecFieldsSchema,
+  itemsListMessageSchema,
+  itemsListResponseSchema,
+  type AccessTokenClaims,
+  type ItemCreateMessage,
+  type ItemCreateResponse,
+  type ItemSnapshot,
+  type ItemUpdateMessage,
+  type ItemUpdateResponse,
+  type ItemsListMessage,
+  type ItemsListResponse,
+} from '@bkdash/contracts';
+import { CurrentUser } from '../auth/current-user.decorator.js';
+import { RequirePermissions } from '../auth/permissions.decorator.js';
+import { DOMAIN_RPC } from '../tokens.js';
+import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { actorOf } from '../identity/identity.request-context.js';
+import { TtlCache } from '../http/ttl-cache.js';
+import { throwRefusal } from '../http/refusals.js';
+import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+
+/**
+ * The catalogue routes (M2.11, 05-inventory.md): `/v1/items`.
+ *
+ * Permissions: `inventory:read` to list, `inventory:adjust` for a write —
+ * the permission guard rejects before any broker call, and inventory records
+ * the actor from the verified token (never a body field).
+ *
+ * The list carries SHORT-TTL cache (five seconds) because every screen reads
+ * it and the catalogue changes rarely; every write clears it so this process
+ * never serves a row it just changed. The cache key is the parsed query, so
+ * two different filters can never share an answer.
+ */
+
+const ITEM_LIST_TTL_MS = 5_000;
+
+const itemListQuerySchema = z
+  .object({
+    search: z.string().trim().min(1).max(120).optional(),
+    type: itemTypeSchema.optional(),
+    categoryId: z.uuid().optional(),
+    groupCode: z.string().trim().min(1).max(40).optional(),
+    capacityLiters: z.coerce.number().int().min(1).max(1_000_000).optional(),
+    color: z.string().trim().min(1).max(30).optional(),
+    includeArchived: z
+      .enum(['true', 'false'])
+      .transform((value) => value === 'true')
+      .optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    offset: z.coerce.number().int().min(0).default(0),
+  })
+  .strict();
+
+type ItemListQuery = z.infer<typeof itemListQuerySchema>;
+
+const itemIdParamSchema = z.uuid();
+
+/** The HTTP body: the contract message minus the actor the gateway injects. */
+const createItemBodySchema = z
+  .object({
+    sku: z
+      .string()
+      .trim()
+      .min(1)
+      .max(40)
+      .regex(/^[A-Za-z0-9._-]+$/),
+    barcode: z.string().trim().min(1).max(64).optional(),
+    type: itemTypeSchema,
+    name: z.string().trim().min(1).max(160),
+    nameEn: z.string().trim().min(1).max(160).optional(),
+    description: z.string().trim().max(4_000).optional(),
+    categoryId: z.uuid().optional(),
+    unitCode: z.string().trim().min(1).max(10),
+    groupCode: z.string().trim().min(1).max(40).optional(),
+    minStockLevel: z.string().regex(/^\d{1,15}(\.\d{1,3})?$/).optional(),
+    allowNegative: z.boolean().optional(),
+    imageKey: z.string().trim().min(1).max(200).optional(),
+    tankSpec: tankSpecFieldsSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (body) => body.type !== 'FINISHED_GOOD' || body.tankSpec !== undefined,
+    'a FINISHED_GOOD is a tank: tankSpec is required',
+  )
+  .refine(
+    (body) => body.type === 'FINISHED_GOOD' || body.tankSpec === undefined,
+    'tankSpec applies to FINISHED_GOOD items only',
+  );
+
+type CreateItemBody = z.infer<typeof createItemBodySchema>;
+
+const CREATE_ITEM_EXAMPLE = {
+  sku: 'TANK-1000-L',
+  type: 'FINISHED_GOOD',
+  name: 'خزان 1000 لتر',
+  nameEn: 'Tank 1000 L',
+  unitCode: 'PCS',
+  groupCode: 'TANKS',
+  minStockLevel: '0',
+  tankSpec: { capacityLiters: 1000, shape: 'VERTICAL_CYLINDER', color: 'أزرق' },
+};
+
+@ApiTags('items')
+@ApiBearerAuth('authAccessToken')
+@Controller('items')
+export class ItemsController {
+  private readonly cache = new TtlCache<{
+    items: ItemSnapshot[];
+    total: number;
+    limit: number;
+    offset: number;
+  }>(ITEM_LIST_TTL_MS);
+
+  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+
+  @Get()
+  @RequirePermissions('inventory:read')
+  @ApiOperation({
+    summary: 'List the catalogue (cached for five seconds)',
+    description:
+      'Filters: search (Arabic/English name or SKU), type, category, group, ' +
+      'tank facets and includeArchived. Costs are not part of this row; the ' +
+      'stock balances carry them and hide them without costs:read.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The page',
+    schema: {
+      type: 'object',
+      required: ['items', 'total', 'limit', 'offset'],
+      properties: {
+        items: { type: 'array', items: { type: 'object' } },
+        total: { type: 'integer', example: 1 },
+        limit: { type: 'integer', example: 20 },
+        offset: { type: 'integer', example: 0 },
+      },
+      example: {
+        items: [
+          {
+            itemId: '018f0000-0000-7cc2-9d3e-0000000000a1',
+            sku: 'TANK-1000-L',
+            name: 'خزان 1000 لتر',
+            type: 'FINISHED_GOOD',
+            unitCode: 'PCS',
+            isActive: true,
+            version: 1,
+          },
+        ],
+        total: 1,
+        limit: 20,
+        offset: 0,
+      },
+    },
+  })
+  async list(
+    @Query(new ZodValidationPipe(itemListQuerySchema)) query: ItemListQuery,
+  ) {
+    const key = JSON.stringify(query);
+    const cached = this.cache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const response = await this.rpc.call<ItemsListResponse>({
+      queue: INVENTORY_ITEMS_LIST_RPC,
+      request: itemsListMessageSchema,
+      payload: {
+        ...query,
+        includeArchived: query.includeArchived ?? false,
+      } satisfies ItemsListMessage,
+      response: itemsListResponseSchema,
+    });
+    const page = {
+      items: response.items,
+      total: response.total,
+      limit: response.limit,
+      offset: response.offset,
+    };
+    this.cache.set(key, page);
+    return page;
+  }
+
+  @Post()
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions('inventory:adjust')
+  @ApiOperation({ summary: 'Create a catalogue item' })
+  @ApiBody({
+    description: 'The item; the service derives allowNegative from type',
+    examples: { tank: { summary: 'A 1000 L tank', value: CREATE_ITEM_EXAMPLE } },
+    schema: { type: 'object' },
+  })
+  @ApiResponse({ status: 201, description: 'The created item' })
+  @ApiResponse({ status: 409, description: 'SKU or barcode already used' })
+  @ApiResponse({ status: 422, description: 'Unknown unit or category' })
+  async create(
+    @Body(new ZodValidationPipe(createItemBodySchema))
+    body: CreateItemBody,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ item: ItemSnapshot }> {
+    const response = await this.rpc.call<ItemCreateResponse>({
+      queue: INVENTORY_ITEMS_CREATE_RPC,
+      request: itemCreateMessageSchema,
+      payload: { ...body, actor: actorOf(claims) } satisfies ItemCreateMessage,
+      response: itemCreateResponseSchema,
+    });
+    this.cache.clear();
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { item: response.item };
+  }
+
+  @Patch(':itemId')
+  @RequirePermissions('inventory:adjust')
+  @ApiOperation({
+    summary: 'Update an item',
+    description:
+      'Absent = unchanged, null = cleared. sku and unitCode are immutable ' +
+      'once the item has a movement (409).',
+  })
+  async update(
+    @Param('itemId', new ZodValidationPipe(itemIdParamSchema)) itemId: string,
+    @Body(
+      new ZodValidationPipe(
+        itemUpdateMessageSchema.omit({ actor: true, itemId: true }),
+      ),
+    )
+    body: Omit<ItemUpdateMessage, 'actor' | 'itemId'>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ item: ItemSnapshot }> {
+    const response = await this.rpc.call<ItemUpdateResponse>({
+      queue: INVENTORY_ITEMS_UPDATE_RPC,
+      request: itemUpdateMessageSchema,
+      payload: { ...body, itemId, actor: actorOf(claims) },
+      response: itemUpdateResponseSchema,
+    });
+    this.cache.clear();
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { item: response.item };
+  }
+
+  @Post(':itemId/archive')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('inventory:adjust')
+  @ApiOperation({
+    summary: 'Archive an item',
+    description: 'Idempotent: archiving an archived item is still 200.',
+  })
+  async archive(
+    @Param('itemId', new ZodValidationPipe(itemIdParamSchema)) itemId: string,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ item: ItemSnapshot }> {
+    const response = await this.rpc.call<{
+      ok: true;
+      item: ItemSnapshot;
+    } | { ok: false; reason: 'not_found' }>({
+      queue: INVENTORY_ITEMS_ARCHIVE_RPC,
+      request: itemArchiveMessageSchema,
+      payload: { itemId, actor: actorOf(claims) },
+      response: itemArchiveResponseSchema,
+    });
+    this.cache.clear();
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { item: response.item };
+  }
+}
+
+/** Re-exported for the OpenAPI schema tests. */
+export { itemSnapshotSchema };
