@@ -16,6 +16,10 @@ import {
   PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
   PROCUREMENT_SUPPLIERS_GET_RPC,
   PROCUREMENT_SUPPLIERS_LIST_RPC,
+  PROCUREMENT_SUPPLIERS_OPENING_BALANCE_RPC,
+  PROCUREMENT_SUPPLIERS_OPEN_INVOICES_RPC,
+  PROCUREMENT_SUPPLIERS_RECONCILE_RPC,
+  PROCUREMENT_SUPPLIERS_STATEMENT_RPC,
   PROCUREMENT_SUPPLIERS_UPDATE_RPC,
 } from '@bkdash/contracts';
 import {
@@ -40,6 +44,10 @@ import { SuppliersRpcHandlers } from './supplier-rpc.handlers.js';
 import { PurchaseInvoicesRpcHandlers } from './purchase-invoice-rpc.handlers.js';
 import { SupplierPaymentsService } from '../payments/supplier-payments.service.js';
 import { SupplierPaymentsRpcHandlers } from './supplier-payment-rpc.handlers.js';
+import { OpeningBalanceService } from '../reports/opening-balance.service.js';
+import { ReconciliationService } from '../reports/reconciliation.service.js';
+import { SupplierReportsService } from '../reports/supplier-reports.service.js';
+import { SupplierReportsRpcHandlers } from './supplier-reports-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `procurement.*` queues (optional → brokerless). */
 export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
@@ -47,11 +55,12 @@ export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
 );
 
 /**
- * Runs the procurement service's sixteen queues for the lifetime of the app
- * (docs/tasks/m2.md M2.6, M2.7 and M2.9): the five supplier queues (create,
- * update, get, list, deactivate), the seven purchase-invoice queues (create,
- * update, confirm, cancel, get, list, retry) and the four payment queues
- * (create, void, get, list), plus the CONFIRM channel feeding the
+ * Runs the procurement service's twenty queues for the lifetime of the app
+ * (docs/tasks/m2.md M2.6, M2.7, M2.9 and M2.10): the five supplier queues
+ * (create, update, get, list, deactivate), the seven purchase-invoice queues
+ * (create, update, confirm, cancel, get, list, retry), the four payment queues
+ * (create, void, get, list) and the four report queues (statement, open
+ * invoices, opening balance, reconcile), plus the CONFIRM channel feeding the
  * transactional outbox that publishes
  * `procurement.purchase-invoice.confirmed.v1` and `.cancelled.v1`.
  *
@@ -68,6 +77,7 @@ export class ProcurementRpcRunner {
   private eventsChannel?: amqp.ConfirmChannel;
   private consumerTags: string[] = [];
   private outboxWorker?: OutboxWorker;
+  private reconcileTimer?: NodeJS.Timeout;
   private rpcClient?: RpcClient;
 
   constructor(
@@ -112,6 +122,12 @@ export class ProcurementRpcRunner {
     const payments = new SupplierPaymentsRpcHandlers(
       new SupplierPaymentsService({ prisma: this.prisma, outbox }),
     );
+    const reconciliation = new ReconciliationService(this.prisma);
+    const reports = new SupplierReportsRpcHandlers(
+      new SupplierReportsService(this.prisma),
+      new OpeningBalanceService(this.prisma),
+      reconciliation,
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -136,6 +152,22 @@ export class ProcurementRpcRunner {
       [PROCUREMENT_PAYMENTS_VOID_RPC, (raw) => payments.handleVoid(raw)],
       [PROCUREMENT_PAYMENTS_GET_RPC, (raw) => payments.handleGet(raw)],
       [PROCUREMENT_PAYMENTS_LIST_RPC, (raw) => payments.handleList(raw)],
+      [
+        PROCUREMENT_SUPPLIERS_STATEMENT_RPC,
+        (raw) => reports.handleStatement(raw),
+      ],
+      [
+        PROCUREMENT_SUPPLIERS_OPEN_INVOICES_RPC,
+        (raw) => reports.handleOpenInvoices(raw),
+      ],
+      [
+        PROCUREMENT_SUPPLIERS_OPENING_BALANCE_RPC,
+        (raw) => reports.handleOpeningBalance(raw),
+      ],
+      [
+        PROCUREMENT_SUPPLIERS_RECONCILE_RPC,
+        (raw) => reports.handleReconcile(raw),
+      ],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
@@ -185,6 +217,24 @@ export class ProcurementRpcRunner {
     });
     this.outboxWorker.start();
 
+    // The reconciliation job of 06-procurement.md rule 4: a repair of the
+    // invoice caches. Off by default; a deployment that wants it sets the
+    // interval (the M6 CronJob will call the same RPC).
+    const reconcileMs = Number(
+      process.env.PROCUREMENT_RECONCILE_INTERVAL_MS ?? 0,
+    );
+    if (Number.isFinite(reconcileMs) && reconcileMs > 0) {
+      this.reconcileTimer = setInterval(() => {
+        void reconciliation.reconcile({}).catch((error: unknown) => {
+          this.logger?.error(
+            { err: error instanceof Error ? error.message : String(error) },
+            'procurement.reconcile.error',
+          );
+        });
+      }, reconcileMs);
+      this.reconcileTimer.unref?.();
+    }
+
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
       'procurement.rpc.serving',
@@ -192,6 +242,10 @@ export class ProcurementRpcRunner {
   }
 
   async onApplicationShutdown(): Promise<void> {
+    if (this.reconcileTimer !== undefined) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+    }
     await this.outboxWorker?.stop().catch(() => undefined);
     this.outboxWorker = undefined;
     await this.rpcClient?.stop().catch(() => undefined);
