@@ -12,6 +12,8 @@ import {
   type PurchaseInvoiceGetMessage,
   type PurchaseInvoiceGetResponse,
   type PurchaseInvoiceLineInput,
+  type PurchaseInvoiceRetryMessage,
+  type PurchaseInvoiceRetryResponse,
   type PurchaseInvoiceSnapshot,
   type PurchaseInvoiceUpdateMessage,
   type PurchaseInvoiceUpdateResponse,
@@ -478,21 +480,7 @@ export class PurchaseInvoicesService {
           occurredAt: confirmedAt.toISOString(),
           correlationId: newEventId(),
           actor: { userId: message.actor.userId },
-          data: {
-            invoiceId: invoice.id,
-            supplierId: invoice.supplierId,
-            currency: invoice.currency,
-            fxRate: invoice.fxRate.toString(),
-            total: invoice.total.toString(),
-            totalBase: invoice.totalBase.toString(),
-            businessDate: isoDate(invoice.invoiceDate),
-            lines: invoice.lines.map((line) => ({
-              lineId: line.id,
-              itemId: line.itemId,
-              quantity: line.quantity.toString(),
-              unitCostBase: line.unitCostBase.toString(),
-            })),
-          },
+          data: this.confirmedData(invoice),
         }),
         { aggregateType: 'PurchaseInvoice', aggregateId: invoice.id },
       );
@@ -604,6 +592,64 @@ export class PurchaseInvoicesService {
     return { ok: true, invoice: await this.snapshot(message.invoiceId) };
   }
 
+  /**
+   * M2.8: republish the confirmation of a FAILED invoice. The movement
+   * idempotency keys make the replay safe even if the first attempt had
+   * partially applied before the failure was reported.
+   */
+  async retry(
+    message: PurchaseInvoiceRetryMessage,
+  ): Promise<PurchaseInvoiceRetryResponse> {
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockInvoice(tx, message.invoiceId);
+      if (!locked) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      const invoice = await tx.purchaseInvoice.findUniqueOrThrow({
+        where: { id: message.invoiceId },
+        include: INVOICE_INCLUDE,
+      });
+      if (invoice.inventoryStatus !== 'FAILED') {
+        return { ok: false as const, reason: 'not_failed' as const };
+      }
+
+      await tx.purchaseInvoice.update({
+        where: { id: invoice.id },
+        data: {
+          inventoryStatus: 'PENDING',
+          inventoryError: null,
+          updatedBy: message.actor.userId,
+        },
+      });
+      // A cancelled invoice retries its CANCELLATION (its stock is still out
+      // there); a confirmed one retries the confirmation.
+      const cancelled = invoice.status === 'CANCELLED';
+      await this.outbox.add(
+        tx,
+        makeEventEnvelope({
+          type: cancelled
+            ? PROCUREMENT_PURCHASE_INVOICE_CANCELLED_EVENT
+            : PROCUREMENT_PURCHASE_INVOICE_CONFIRMED_EVENT,
+          version: 1,
+          producer: 'procurement',
+          occurredAt: new Date().toISOString(),
+          correlationId: newEventId(),
+          actor: { userId: message.actor.userId },
+          data: cancelled
+            ? { invoiceId: invoice.id, reason: invoice.cancelReason }
+            : this.confirmedData(invoice),
+        }),
+        { aggregateType: 'PurchaseInvoice', aggregateId: invoice.id },
+      );
+      return { ok: true as const };
+    });
+
+    if (decision.ok === false) {
+      return decision;
+    }
+    return { ok: true, invoice: await this.snapshot(message.invoiceId) };
+  }
+
   async get(
     message: PurchaseInvoiceGetMessage,
   ): Promise<PurchaseInvoiceGetResponse> {
@@ -662,6 +708,25 @@ export class PurchaseInvoicesService {
       total,
       limit: message.limit,
       offset: message.offset,
+    };
+  }
+
+  /** The confirmation payload, shared by confirm and the M2.8 retry. */
+  private confirmedData(invoice: InvoiceWithLines) {
+    return {
+      invoiceId: invoice.id,
+      supplierId: invoice.supplierId,
+      currency: invoice.currency,
+      fxRate: invoice.fxRate.toString(),
+      total: invoice.total.toString(),
+      totalBase: invoice.totalBase.toString(),
+      businessDate: isoDate(invoice.invoiceDate),
+      lines: invoice.lines.map((line) => ({
+        lineId: line.id,
+        itemId: line.itemId,
+        quantity: line.quantity.toString(),
+        unitCostBase: line.unitCostBase.toString(),
+      })),
     };
   }
 

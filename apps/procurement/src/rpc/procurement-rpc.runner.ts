@@ -6,6 +6,7 @@ import {
   PROCUREMENT_INVOICES_CREATE_RPC,
   PROCUREMENT_INVOICES_GET_RPC,
   PROCUREMENT_INVOICES_LIST_RPC,
+  PROCUREMENT_INVOICES_RETRY_RPC,
   PROCUREMENT_INVOICES_UPDATE_RPC,
   PROCUREMENT_SUPPLIERS_CREATE_RPC,
   PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
@@ -26,6 +27,9 @@ import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { SuppliersService } from '../suppliers/suppliers.service.js';
+import {
+  InventoryMovementsConsumer,
+} from '../consumers/movements.consumer.js';
 import { InventoryItemsResolver } from '../purchasing/items-resolver.js';
 import { PurchaseInvoicesService } from '../purchasing/purchase-invoices.service.js';
 import { SuppliersRpcHandlers } from './supplier-rpc.handlers.js';
@@ -116,6 +120,7 @@ export class ProcurementRpcRunner {
       [PROCUREMENT_INVOICES_CANCEL_RPC, (raw) => invoices.handleCancel(raw)],
       [PROCUREMENT_INVOICES_GET_RPC, (raw) => invoices.handleGet(raw)],
       [PROCUREMENT_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
+      [PROCUREMENT_INVOICES_RETRY_RPC, (raw) => invoices.handleRetry(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
@@ -131,7 +136,21 @@ export class ProcurementRpcRunner {
         'procurement.outbox.channel_error',
       );
     });
-    await setupTopology(this.eventsChannel, { bindings: [] });
+    // The inventory reply side (M2.8): APPLIED / REJECTED move the invoice's
+    // inventoryStatus on `procurement.inventory`.
+    await setupTopology(this.eventsChannel, {
+      bindings: [
+        {
+          consumer: 'procurement',
+          producer: 'inventory',
+          patterns: [...InventoryMovementsConsumer.patterns],
+        },
+      ],
+    });
+    const movementsConsumer = new InventoryMovementsConsumer(this.channel, {
+      client: this.prisma,
+    });
+    this.consumerTags.push(await movementsConsumer.start());
     const publisher = new EventPublisher({ channel: this.eventsChannel });
     this.outboxWorker = new OutboxWorker({
       client: this.prisma,

@@ -26,6 +26,8 @@ import {
   type RpcHandlerContext,
 } from '@bkdash/messaging';
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
+import { PurchaseInvoiceConsumer } from '../consumers/purchase-invoice.consumer.js';
+import { StockEngine } from '../stock/stock-engine.js';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
@@ -133,7 +135,24 @@ export class InventoryRpcRunner {
     this.eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'inventory.outbox.channel_error');
     });
-    await setupTopology(this.eventsChannel, { bindings: [] });
+    // The purchase side (M2.8): procurement's confirmation and cancellation
+    // land on `inventory.procurement`, and the consumer answers on the same
+    // exchange through the outbox.
+    await setupTopology(this.eventsChannel, {
+      bindings: [
+        {
+          consumer: 'inventory',
+          producer: 'procurement',
+          patterns: [...PurchaseInvoiceConsumer.patterns],
+        },
+      ],
+    });
+    const purchaseConsumer = new PurchaseInvoiceConsumer(this.channel, {
+      client: this.prisma,
+      engine: new StockEngine(outbox),
+      outbox,
+    });
+    this.consumerTags.push(await purchaseConsumer.start());
     const publisher = new EventPublisher({ channel: this.eventsChannel });
     this.outboxWorker = new OutboxWorker({
       client: this.prisma,

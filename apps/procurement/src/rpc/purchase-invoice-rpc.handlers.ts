@@ -4,7 +4,9 @@ import {
   parsePurchaseInvoiceCreateMessage,
   parsePurchaseInvoiceGetMessage,
   parsePurchaseInvoiceUpdateMessage,
+  parsePurchaseInvoiceRetryMessage,
   parsePurchaseInvoicesListMessage,
+  type PurchaseInvoiceRetryResponse,
   type PurchaseInvoiceCancelResponse,
   type PurchaseInvoiceConfirmResponse,
   type PurchaseInvoiceCreateResponse,
@@ -39,6 +41,10 @@ export class PurchaseInvoicesRpcHandlers {
 
   async handleGet(raw: unknown): Promise<PurchaseInvoiceGetResponse> {
     return this.invoices.get(parsePurchaseInvoiceGetMessage(raw));
+  }
+
+  async handleRetry(raw: unknown): Promise<PurchaseInvoiceRetryResponse> {
+    return this.invoices.retry(parsePurchaseInvoiceRetryMessage(raw));
   }
 
   async handleList(raw: unknown): Promise<PurchaseInvoicesListResponse> {
