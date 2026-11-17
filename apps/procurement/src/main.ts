@@ -6,10 +6,13 @@ import {
   PinoLoggerService,
 } from '@bkdash/common';
 import { AppModule } from './app.module.js';
+import { configureProcurementMoney } from './money/configure.js';
 
 async function bootstrap(): Promise<void> {
   // Fail fast BEFORE booting Nest: invalid environment never starts the app.
   const config = loadConfig();
+  // Money needs the deployment's currency pair before any invoice exists.
+  configureProcurementMoney(config);
   const logger = createLogger({ level: config.logLevel });
 
   const app = await NestFactory.create(

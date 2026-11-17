@@ -194,3 +194,391 @@ export function parseSuppliersListMessage(
 ): SuppliersListMessage {
   return suppliersListMessageSchema.parse(value);
 }
+
+/* ─── purchase invoices (M2.7) ──────────────────────────────────────────────
+ *
+ * The document of docs/design/06-procurement.md and flow 2 of 13-flows.md:
+ * a DRAFT with lines built from inventory's item snapshots, confirmed in ONE
+ * transaction into `CONFIRMED` + `inventoryStatus = PENDING` + an `INVOICE`
+ * supplier-ledger entry + `procurement.purchase-invoice.confirmed.v1`. The
+ * confirmation does not wait for inventory; M2.8 sets APPLIED/FAILED.
+ *
+ * Money: `lineTotal = quantity x unitPrice - discountAmount` at the document
+ * currency's decimals, `total = sum(lines) + taxAmount`,
+ * `totalBase = round(total x fxRate)` and
+ * `unitCostBase = round((lineTotal / quantity) x fxRate, 6)` — the number
+ * inventory receives. All decimals travel as strings (02-conventions.md).
+ */
+
+export const PROCUREMENT_INVOICES_CREATE_RPC =
+  'procurement.purchase-invoices.create';
+export const PROCUREMENT_INVOICES_UPDATE_RPC =
+  'procurement.purchase-invoices.update';
+export const PROCUREMENT_INVOICES_CONFIRM_RPC =
+  'procurement.purchase-invoices.confirm';
+export const PROCUREMENT_INVOICES_CANCEL_RPC =
+  'procurement.purchase-invoices.cancel';
+export const PROCUREMENT_INVOICES_GET_RPC = 'procurement.purchase-invoices.get';
+export const PROCUREMENT_INVOICES_LIST_RPC =
+  'procurement.purchase-invoices.list';
+
+/** `purchase_invoices.status`. */
+export const purchaseStatusSchema = z.enum([
+  'DRAFT',
+  'CONFIRMED',
+  'CANCELLED',
+]);
+export type ContractPurchaseStatus = z.infer<typeof purchaseStatusSchema>;
+
+/** `purchase_invoices.inventoryStatus` (06-procurement.md rule 3). */
+export const syncStatusSchema = z.enum([
+  'NOT_REQUIRED',
+  'PENDING',
+  'APPLIED',
+  'FAILED',
+]);
+export type ContractSyncStatus = z.infer<typeof syncStatusSchema>;
+
+export const paymentStatusSchema = z.enum(['UNPAID', 'PARTIAL', 'PAID']);
+export type ContractPaymentStatus = z.infer<typeof paymentStatusSchema>;
+
+/** Positive dec(18,3) — a purchase line quantity. */
+const lineQuantitySchema = z
+  .string()
+  .regex(
+    /^\d{1,15}(\.\d{1,3})?$/,
+    'must be a non-negative decimal with at most 3 fraction digits',
+  )
+  .refine((value) => Number(value) > 0, 'must be greater than zero');
+
+/** dec(18,6) unit price in the document currency. */
+const unitPriceSchema = z
+  .string()
+  .regex(
+    /^\d{1,10}(\.\d{1,6})?$/,
+    'must be a non-negative decimal with at most 6 fraction digits',
+  );
+
+/** dec(18,2) money amount in the document currency. */
+const amount2Schema = z
+  .string()
+  .regex(
+    /^\d{1,15}(\.\d{1,2})?$/,
+    'must be a non-negative decimal with at most 2 fraction digits',
+  );
+
+/** dec(18,6) exchange rate: BASE units per one document unit, > 0. */
+const fxRateSchema = z
+  .string()
+  .regex(
+    /^\d{1,10}(\.\d{1,6})?$/,
+    'must be a non-negative decimal with at most 6 fraction digits',
+  )
+  .refine((value) => Number(value) > 0, 'fxRate must be greater than zero');
+
+export const purchaseInvoiceLineInputSchema = z
+  .object({
+    itemId: z.uuid(),
+    quantity: lineQuantitySchema,
+    unitPrice: unitPriceSchema,
+    discountAmount: amount2Schema.optional(),
+  })
+  .strict();
+
+export type PurchaseInvoiceLineInput = z.infer<
+  typeof purchaseInvoiceLineInputSchema
+>;
+
+export const purchaseInvoiceCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    supplierId: z.uuid(),
+    /** The supplier's own invoice number. */
+    supplierInvoiceNo: z.string().trim().min(1).max(60).optional(),
+    invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    dueDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional(),
+    currency: currencySchema,
+    fxRate: fxRateSchema,
+    /** Informational in v1; not part of cost. */
+    taxAmount: amount2Schema.optional(),
+    note: z.string().trim().max(4_000).optional(),
+    lines: z.array(purchaseInvoiceLineInputSchema).min(1).max(500),
+  })
+  .strict();
+
+export type PurchaseInvoiceCreateMessage = z.infer<
+  typeof purchaseInvoiceCreateMessageSchema
+>;
+
+export const purchaseInvoiceLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    lineNo: z.number().int().min(1),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    quantity: z.string(),
+    unitPrice: z.string(),
+    discountAmount: z.string(),
+    lineTotal: z.string(),
+    unitCostBase: z.string(),
+  })
+  .strict();
+
+export type PurchaseInvoiceLineSnapshot = z.infer<
+  typeof purchaseInvoiceLineSnapshotSchema
+>;
+
+export const purchaseInvoiceSnapshotSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    docNo: z.string().min(1).max(30),
+    supplierInvoiceNo: z.string().max(60).nullable(),
+    supplierId: z.uuid(),
+    status: purchaseStatusSchema,
+    inventoryStatus: syncStatusSchema,
+    inventoryError: z.string().nullable(),
+    invoiceDate: z.string(),
+    dueDate: z.string().nullable(),
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    subtotal: z.string(),
+    taxAmount: z.string(),
+    total: z.string(),
+    totalBase: z.string(),
+    paidAmount: z.string(),
+    paymentStatus: paymentStatusSchema,
+    note: z.string().nullable(),
+    version: z.number().int().min(1),
+    confirmedAt: z.string().nullable(),
+    cancelledAt: z.string().nullable(),
+    cancelledBy: z.uuid().nullable(),
+    cancelReason: z.string().nullable(),
+    lines: z.array(purchaseInvoiceLineSnapshotSchema),
+  })
+  .strict();
+
+export type PurchaseInvoiceSnapshot = z.infer<
+  typeof purchaseInvoiceSnapshotSchema
+>;
+
+export const purchaseInvoiceCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'supplier_not_found',
+        'unknown_item',
+        'invalid_currency',
+        'invalid_line',
+      ]),
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type PurchaseInvoiceCreateResponse = z.infer<
+  typeof purchaseInvoiceCreateResponseSchema
+>;
+
+export const purchaseInvoiceUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    supplierInvoiceNo: z.string().trim().min(1).max(60).nullable().optional(),
+    invoiceDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional(),
+    dueDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullable()
+      .optional(),
+    currency: currencySchema.optional(),
+    fxRate: fxRateSchema.optional(),
+    taxAmount: amount2Schema.optional(),
+    note: z.string().trim().max(4_000).nullable().optional(),
+    /** Replaces the draft's lines wholesale. */
+    lines: z.array(purchaseInvoiceLineInputSchema).min(1).max(500).optional(),
+    /** Optimistic lock: refuse when the document moved since it was read. */
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export type PurchaseInvoiceUpdateMessage = z.infer<
+  typeof purchaseInvoiceUpdateMessageSchema
+>;
+
+export const purchaseInvoiceUpdateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_draft',
+        'version_conflict',
+        'unknown_item',
+        'invalid_currency',
+        'invalid_line',
+      ]),
+    })
+    .strict(),
+]);
+
+export type PurchaseInvoiceUpdateResponse = z.infer<
+  typeof purchaseInvoiceUpdateResponseSchema
+>;
+
+export const purchaseInvoiceConfirmMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export type PurchaseInvoiceConfirmMessage = z.infer<
+  typeof purchaseInvoiceConfirmMessageSchema
+>;
+
+export const purchaseInvoiceConfirmResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_draft', 'version_conflict']),
+    })
+    .strict(),
+]);
+
+export type PurchaseInvoiceConfirmResponse = z.infer<
+  typeof purchaseInvoiceConfirmResponseSchema
+>;
+
+export const purchaseInvoiceCancelMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type PurchaseInvoiceCancelMessage = z.infer<
+  typeof purchaseInvoiceCancelMessageSchema
+>;
+
+export const purchaseInvoiceCancelResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_confirmed', 'payments_allocated']),
+    })
+    .strict(),
+]);
+
+export type PurchaseInvoiceCancelResponse = z.infer<
+  typeof purchaseInvoiceCancelResponseSchema
+>;
+
+export const purchaseInvoiceGetMessageSchema = z
+  .object({ invoiceId: z.uuid() })
+  .strict();
+
+export type PurchaseInvoiceGetMessage = z.infer<
+  typeof purchaseInvoiceGetMessageSchema
+>;
+
+export const purchaseInvoiceGetResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type PurchaseInvoiceGetResponse = z.infer<
+  typeof purchaseInvoiceGetResponseSchema
+>;
+
+export const purchaseInvoicesListMessageSchema = z
+  .object({
+    supplierId: z.uuid().optional(),
+    status: purchaseStatusSchema.optional(),
+    inventoryStatus: syncStatusSchema.optional(),
+    paymentStatus: paymentStatusSchema.optional(),
+    /** Inclusive `invoiceDate` bounds. */
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type PurchaseInvoicesListMessage = z.infer<
+  typeof purchaseInvoicesListMessageSchema
+>;
+
+export const purchaseInvoicesListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    invoices: z.array(purchaseInvoiceSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type PurchaseInvoicesListResponse = z.infer<
+  typeof purchaseInvoicesListResponseSchema
+>;
+
+export function parsePurchaseInvoiceCreateMessage(
+  value: unknown,
+): PurchaseInvoiceCreateMessage {
+  return purchaseInvoiceCreateMessageSchema.parse(value);
+}
+
+export function parsePurchaseInvoiceUpdateMessage(
+  value: unknown,
+): PurchaseInvoiceUpdateMessage {
+  return purchaseInvoiceUpdateMessageSchema.parse(value);
+}
+
+export function parsePurchaseInvoiceConfirmMessage(
+  value: unknown,
+): PurchaseInvoiceConfirmMessage {
+  return purchaseInvoiceConfirmMessageSchema.parse(value);
+}
+
+export function parsePurchaseInvoiceCancelMessage(
+  value: unknown,
+): PurchaseInvoiceCancelMessage {
+  return purchaseInvoiceCancelMessageSchema.parse(value);
+}
+
+export function parsePurchaseInvoiceGetMessage(
+  value: unknown,
+): PurchaseInvoiceGetMessage {
+  return purchaseInvoiceGetMessageSchema.parse(value);
+}
+
+export function parsePurchaseInvoicesListMessage(
+  value: unknown,
+): PurchaseInvoicesListMessage {
+  return purchaseInvoicesListMessageSchema.parse(value);
+}

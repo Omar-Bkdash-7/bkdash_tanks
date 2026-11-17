@@ -123,3 +123,57 @@ export const inventoryStockLowDataSchema = z
   .strict();
 
 export type InventoryStockLowData = z.infer<typeof inventoryStockLowDataSchema>;
+
+/**
+ * A purchase invoice was confirmed (M2.7), flow 2 of 13-flows.md — consumer:
+ * inventory, which applies PURCHASE movements and answers with
+ * `inventory.movements-applied` / `rejected` (M2.8), and finance.
+ *
+ * Decimals travel as strings; `businessDate` is `YYYY-MM-DD`.
+ */
+export const PROCUREMENT_PURCHASE_INVOICE_CONFIRMED_EVENT =
+  'procurement.purchase-invoice.confirmed.v1';
+
+export const procurementPurchaseInvoiceConfirmedDataSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    supplierId: z.uuid(),
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    total: z.string(),
+    totalBase: z.string(),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+            /** What inventory prices the PURCHASE movement at. */
+            unitCostBase: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type ProcurementPurchaseInvoiceConfirmedData = z.infer<
+  typeof procurementPurchaseInvoiceConfirmedDataSchema
+>;
+
+/** A confirmed purchase invoice was cancelled (M2.7) — same consumers. */
+export const PROCUREMENT_PURCHASE_INVOICE_CANCELLED_EVENT =
+  'procurement.purchase-invoice.cancelled.v1';
+
+export const procurementPurchaseInvoiceCancelledDataSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    reason: z.string().nullable(),
+  })
+  .strict();
+
+export type ProcurementPurchaseInvoiceCancelledData = z.infer<
+  typeof procurementPurchaseInvoiceCancelledDataSchema
+>;
