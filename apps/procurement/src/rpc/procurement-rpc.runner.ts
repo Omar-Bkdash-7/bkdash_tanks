@@ -1,6 +1,12 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { LOGGER } from '@bkdash/common';
 import {
+  PROCUREMENT_INVOICES_CANCEL_RPC,
+  PROCUREMENT_INVOICES_CONFIRM_RPC,
+  PROCUREMENT_INVOICES_CREATE_RPC,
+  PROCUREMENT_INVOICES_GET_RPC,
+  PROCUREMENT_INVOICES_LIST_RPC,
+  PROCUREMENT_INVOICES_UPDATE_RPC,
   PROCUREMENT_SUPPLIERS_CREATE_RPC,
   PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
   PROCUREMENT_SUPPLIERS_GET_RPC,
@@ -8,15 +14,22 @@ import {
   PROCUREMENT_SUPPLIERS_UPDATE_RPC,
 } from '@bkdash/contracts';
 import {
+  EventPublisher,
+  RpcClient,
   RpcServer,
+  setupTopology,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
+import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { SuppliersService } from '../suppliers/suppliers.service.js';
+import { InventoryItemsResolver } from '../purchasing/items-resolver.js';
+import { PurchaseInvoicesService } from '../purchasing/purchase-invoices.service.js';
 import { SuppliersRpcHandlers } from './supplier-rpc.handlers.js';
+import { PurchaseInvoicesRpcHandlers } from './purchase-invoice-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `procurement.*` queues (optional → brokerless). */
 export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
@@ -24,10 +37,15 @@ export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
 );
 
 /**
- * Runs the procurement service's supplier queues for the lifetime of the app
- * (docs/tasks/m2.md M2.6): create, update, get, list, deactivate. The invoice,
- * payment and ledger queues arrive with their milestones (M2.7 onwards), and
- * with them the outbox worker.
+ * Runs the procurement service's eleven queues for the lifetime of the app
+ * (docs/tasks/m2.md M2.6 and M2.7): the five supplier queues (create, update,
+ * get, list, deactivate) and the six purchase-invoice queues (create, update,
+ * confirm, cancel, get, list), plus the CONFIRM channel feeding the
+ * transactional outbox that publishes
+ * `procurement.purchase-invoice.confirmed.v1` and `.cancelled.v1`.
+ *
+ * `inventory.items.resolve` is called over the same channel through an
+ * `RpcClient` with Direct Reply-To.
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e, unit tests) stay legitimate, the inventory/M1.4 pattern.
@@ -36,7 +54,10 @@ export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
 export class ProcurementRpcRunner {
   private connection?: ChannelModel;
   private channel?: Channel;
+  private eventsChannel?: amqp.ConfirmChannel;
   private consumerTags: string[] = [];
+  private outboxWorker?: OutboxWorker;
+  private rpcClient?: RpcClient;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -61,8 +82,20 @@ export class ProcurementRpcRunner {
       this.logger?.error({ err: err.message }, 'procurement.rpc.channel_error');
     });
 
+    const outbox = new OutboxService();
+    const rpcClient = new RpcClient(this.channel);
+    await rpcClient.start();
+    this.rpcClient = rpcClient;
+
     const suppliers = new SuppliersRpcHandlers(
       new SuppliersService({ prisma: this.prisma }),
+    );
+    const invoices = new PurchaseInvoicesRpcHandlers(
+      new PurchaseInvoicesService({
+        prisma: this.prisma,
+        outbox,
+        items: new InventoryItemsResolver({ client: rpcClient }),
+      }),
     );
 
     const server = new RpcServer(this.channel);
@@ -77,10 +110,46 @@ export class ProcurementRpcRunner {
         PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
         (raw) => suppliers.handleDeactivate(raw),
       ],
+      [PROCUREMENT_INVOICES_CREATE_RPC, (raw) => invoices.handleCreate(raw)],
+      [PROCUREMENT_INVOICES_UPDATE_RPC, (raw) => invoices.handleUpdate(raw)],
+      [PROCUREMENT_INVOICES_CONFIRM_RPC, (raw) => invoices.handleConfirm(raw)],
+      [PROCUREMENT_INVOICES_CANCEL_RPC, (raw) => invoices.handleCancel(raw)],
+      [PROCUREMENT_INVOICES_GET_RPC, (raw) => invoices.handleGet(raw)],
+      [PROCUREMENT_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
     }
+
+    // The outbox side: assert the events exchange (idempotent), then publish
+    // due rows on a CONFIRM channel — the worker resolves per row only after
+    // the broker confirms.
+    this.eventsChannel = await this.connection.createConfirmChannel();
+    this.eventsChannel.on('error', (err: Error) => {
+      this.logger?.error(
+        { err: err.message },
+        'procurement.outbox.channel_error',
+      );
+    });
+    await setupTopology(this.eventsChannel, { bindings: [] });
+    const publisher = new EventPublisher({ channel: this.eventsChannel });
+    this.outboxWorker = new OutboxWorker({
+      client: this.prisma,
+      publisher,
+      ...(this.logger
+        ? {
+            onError: (error: unknown) => {
+              this.logger?.error(
+                {
+                  err: error instanceof Error ? error.message : String(error),
+                },
+                'procurement.outbox.worker_error',
+              );
+            },
+          }
+        : {}),
+    });
+    this.outboxWorker.start();
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
@@ -89,6 +158,10 @@ export class ProcurementRpcRunner {
   }
 
   async onApplicationShutdown(): Promise<void> {
+    await this.outboxWorker?.stop().catch(() => undefined);
+    this.outboxWorker = undefined;
+    await this.rpcClient?.stop().catch(() => undefined);
+    this.rpcClient = undefined;
     for (const tag of this.consumerTags) {
       await this.channel?.cancel(tag).catch(() => undefined);
     }
@@ -99,6 +172,7 @@ export class ProcurementRpcRunner {
       this.channel?.close().catch(() => undefined),
       new Promise((resolve) => setTimeout(resolve, 1_000)),
     ]);
+    await this.eventsChannel?.close().catch(() => undefined);
     await this.connection?.close().catch(() => undefined);
   }
 }
