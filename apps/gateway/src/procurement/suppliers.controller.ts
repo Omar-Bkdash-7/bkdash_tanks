@@ -149,7 +149,7 @@ export class SuppliersController {
         summary: 'A local supplier',
         value: {
           code: 'SUP-001',
-          name: 'شركة النور',
+          name: 'Al-Noor Trading',
           phone: '+9647701234567',
           defaultCurrency: 'USD',
           paymentTermsDays: 30,
