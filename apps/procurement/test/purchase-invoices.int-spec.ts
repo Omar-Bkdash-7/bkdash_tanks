@@ -425,6 +425,42 @@ describe('purchase invoices (integration)', () => {
     expect(afterConfirm).toEqual({ ok: false, reason: 'not_draft' });
   });
 
+  it('retries a FAILED invoice and refuses a retry when nothing failed', async () => {
+    const invoice = await created();
+    await service.confirm({ actor: ACTOR, invoiceId: invoice.invoiceId });
+    await prisma.purchaseInvoice.update({
+      where: { id: invoice.invoiceId },
+      data: {
+        inventoryStatus: 'FAILED',
+        inventoryError: 'item requested 9, available 0',
+      },
+    });
+
+    const retried = await service.retry({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+    });
+    expect(retried.ok).toBe(true);
+    if (!retried.ok) return;
+    expect(retried.invoice.inventoryStatus).toBe('PENDING');
+    expect(retried.invoice.inventoryError).toBeNull();
+
+    // A second retry is refused: PENDING is not FAILED.
+    const again = await service.retry({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+    });
+    expect(again).toEqual({ ok: false, reason: 'not_failed' });
+
+    const replays = await prisma.outboxEvent.count({
+      where: {
+        type: PROCUREMENT_PURCHASE_INVOICE_CONFIRMED_EVENT,
+        aggregateId: invoice.invoiceId,
+      },
+    });
+    expect(replays).toBe(2);
+  });
+
   it('lists invoices by status, supplier and date range', async () => {
     const invoice = await created({ invoiceDate: '2026-03-01' });
     await service.confirm({ actor: ACTOR, invoiceId: invoice.invoiceId });

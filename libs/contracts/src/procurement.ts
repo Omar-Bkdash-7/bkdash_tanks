@@ -219,8 +219,9 @@ export const PROCUREMENT_INVOICES_CONFIRM_RPC =
 export const PROCUREMENT_INVOICES_CANCEL_RPC =
   'procurement.purchase-invoices.cancel';
 export const PROCUREMENT_INVOICES_GET_RPC = 'procurement.purchase-invoices.get';
-export const PROCUREMENT_INVOICES_LIST_RPC =
+export const   PROCUREMENT_INVOICES_LIST_RPC =
   'procurement.purchase-invoices.list';
+
 
 /** `purchase_invoices.status`. */
 export const purchaseStatusSchema = z.enum([
@@ -546,6 +547,40 @@ export const purchaseInvoicesListResponseSchema = z
 export type PurchaseInvoicesListResponse = z.infer<
   typeof purchaseInvoicesListResponseSchema
 >;
+
+/** M2.8: republish the confirmation of an invoice whose sync FAILED. */
+export const PROCUREMENT_INVOICES_RETRY_RPC =
+  'procurement.purchase-invoices.retry';
+
+export const purchaseInvoiceRetryMessageSchema = z
+  .object({ actor: actorField, invoiceId: z.uuid() })
+  .strict();
+
+export type PurchaseInvoiceRetryMessage = z.infer<
+  typeof purchaseInvoiceRetryMessageSchema
+>;
+
+export const purchaseInvoiceRetryResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), invoice: purchaseInvoiceSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_failed']),
+    })
+    .strict(),
+]);
+
+export type PurchaseInvoiceRetryResponse = z.infer<
+  typeof purchaseInvoiceRetryResponseSchema
+>;
+
+export function parsePurchaseInvoiceRetryMessage(
+  value: unknown,
+): PurchaseInvoiceRetryMessage {
+  return purchaseInvoiceRetryMessageSchema.parse(value);
+}
 
 export function parsePurchaseInvoiceCreateMessage(
   value: unknown,

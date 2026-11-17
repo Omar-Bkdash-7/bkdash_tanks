@@ -177,3 +177,77 @@ export const procurementPurchaseInvoiceCancelledDataSchema = z
 export type ProcurementPurchaseInvoiceCancelledData = z.infer<
   typeof procurementPurchaseInvoiceCancelledDataSchema
 >;
+
+/** `stock_movements.sourceType` on the wires of M2.8. */
+export const stockSourceTypeEventSchema = z.enum([
+  'PURCHASE_INVOICE',
+  'PRODUCTION_RUN',
+  'FUEL_USAGE',
+  'SALES_INVOICE',
+  'SALES_RETURN',
+  'STOCK_ADJUSTMENT',
+]);
+export type EventStockSourceType = z.infer<typeof stockSourceTypeEventSchema>;
+
+/**
+ * Inventory applied a source document's movements (M2.8), the reply of flow 2
+ * of 13-flows.md — consumers: procurement, sales, production, finance.
+ * `valueBase` is quantity x unitCostBase, and `totalValueBase` is their sum.
+ */
+export const INVENTORY_MOVEMENTS_APPLIED_EVENT =
+  'inventory.movements-applied.v1';
+
+export const inventoryMovementsAppliedDataSchema = z
+  .object({
+    sourceType: stockSourceTypeEventSchema,
+    sourceId: z.uuid(),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+            unitCostBase: z.string(),
+            valueBase: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+    totalValueBase: z.string(),
+  })
+  .strict();
+
+export type InventoryMovementsAppliedData = z.infer<
+  typeof inventoryMovementsAppliedDataSchema
+>;
+
+/**
+ * Inventory refused a source document's movements (M2.8) — the `allowNegative`
+ * policy of 05-inventory.md. The reasons are the engine's own
+ * `{ itemId, requested, available }` bytes.
+ */
+export const INVENTORY_MOVEMENTS_REJECTED_EVENT =
+  'inventory.movements-rejected.v1';
+
+export const inventoryMovementsRejectedDataSchema = z
+  .object({
+    sourceType: stockSourceTypeEventSchema,
+    sourceId: z.uuid(),
+    reasons: z
+      .array(
+        z
+          .object({
+            itemId: z.uuid(),
+            requested: z.string(),
+            available: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type InventoryMovementsRejectedData = z.infer<
+  typeof inventoryMovementsRejectedDataSchema
+>;
