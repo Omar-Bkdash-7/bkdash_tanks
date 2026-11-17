@@ -1,0 +1,228 @@
+/// Suppliers, purchase invoices, supplier payments and the supplier ledger
+/// (docs/design/06-procurement.md). The shared structural tables live in
+/// common.prisma; CHECK constraints and partial indexes that Prisma cannot
+/// declare are hand-written in the migration SQL (02-conventions.md).
+
+enum PurchaseStatus {
+  DRAFT
+  CONFIRMED
+  CANCELLED
+}
+
+/// How far inventory has applied a confirmed invoice (06-procurement.md rule
+/// 3): NOT_REQUIRED before confirmation, PENDING until inventory answers,
+/// FAILED on the retry screen.
+enum SyncStatus {
+  NOT_REQUIRED
+  PENDING
+  APPLIED
+  FAILED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+}
+
+enum PaymentDocStatus {
+  CONFIRMED
+  VOIDED
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  OTHER
+}
+
+/// Signed supplier-ledger entry type: positive means we owe the supplier more.
+enum PartyEntryType {
+  OPENING_BALANCE
+  INVOICE
+  INVOICE_CANCEL
+  PAYMENT
+  PAYMENT_VOID
+  ADJUSTMENT
+}
+
+/// Master data: deactivated with `isActive`, never deleted.
+model Supplier {
+  id               String  @id @default(uuid(7)) @db.Uuid
+  code             String  @unique @db.VarChar(20)
+  name             String  @db.VarChar(160)
+  contactName      String? @map("contact_name") @db.VarChar(120)
+  phone            String? @db.VarChar(20)
+  email            String? @db.VarChar(254)
+  address          String? @db.Text
+  taxNumber        String? @map("tax_number") @db.VarChar(40)
+  defaultCurrency  String? @map("default_currency") @db.Char(3)
+  paymentTermsDays Int?    @map("payment_terms_days")
+  notes            String? @db.Text
+  isActive         Boolean @default(true) @map("is_active")
+
+  // <audit> (02-conventions.md).
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  invoices      PurchaseInvoice[]
+  payments      SupplierPayment[]
+  ledgerEntries SupplierLedgerEntry[]
+
+  @@index([name])
+  @@map("suppliers")
+}
+
+model PurchaseInvoice {
+  id                String         @id @default(uuid(7)) @db.Uuid
+  docNo             String         @unique @map("doc_no") @db.VarChar(30)
+  supplierInvoiceNo String?        @map("supplier_invoice_no") @db.VarChar(60)
+  supplierId        String         @map("supplier_id") @db.Uuid
+  status            PurchaseStatus @default(DRAFT)
+  inventoryStatus   SyncStatus     @default(NOT_REQUIRED) @map("inventory_status")
+  inventoryError    String?        @map("inventory_error") @db.Text
+  invoiceDate       DateTime       @map("invoice_date") @db.Date
+  dueDate           DateTime?      @map("due_date") @db.Date
+  currency          String         @db.Char(3)
+  fxRate            Decimal        @map("fx_rate") @db.Decimal(18, 6)
+  subtotal          Decimal        @db.Decimal(18, 2)
+  /// Informational in v1; not part of cost (06-procurement.md).
+  taxAmount         Decimal        @default(0) @map("tax_amount") @db.Decimal(18, 2)
+  total             Decimal        @db.Decimal(18, 2)
+  totalBase         Decimal        @map("total_base") @db.Decimal(18, 2)
+  /// Cached sum of active allocations, in the invoice currency.
+  paidAmount        Decimal        @default(0) @map("paid_amount") @db.Decimal(18, 2)
+  paymentStatus     PaymentStatus  @default(UNPAID) @map("payment_status")
+  note              String?        @db.Text
+
+  // <doc> (02-conventions.md).
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  supplier    Supplier                     @relation(fields: [supplierId], references: [id])
+  lines       PurchaseInvoiceLine[]
+  allocations SupplierPaymentAllocation[]
+
+  @@index([supplierId, invoiceDate])
+  @@index([status])
+  @@index([paymentStatus, dueDate])
+  @@map("purchase_invoices")
+}
+
+/// lineTotal = quantity x unitPrice - discountAmount; unitCostBase =
+/// (lineTotal / quantity) x fxRate — what inventory receives.
+model PurchaseInvoiceLine {
+  id             String  @id @default(uuid(7)) @db.Uuid
+  invoiceId      String  @map("invoice_id") @db.Uuid
+  lineNo         Int     @map("line_no")
+  /// Soft reference to inventory (no foreign key across databases).
+  itemId         String  @map("item_id") @db.Uuid
+  itemSku        String  @map("item_sku") @db.VarChar(40)
+  itemName       String  @map("item_name") @db.VarChar(160)
+  unitCode       String  @map("unit_code") @db.VarChar(10)
+  quantity       Decimal @db.Decimal(18, 3)
+  unitPrice      Decimal @map("unit_price") @db.Decimal(18, 6)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  lineTotal      Decimal @map("line_total") @db.Decimal(18, 2)
+  unitCostBase   Decimal @map("unit_cost_base") @db.Decimal(18, 6)
+
+  invoice PurchaseInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@unique([invoiceId, lineNo])
+  @@index([itemId])
+  @@map("purchase_invoice_lines")
+}
+
+model SupplierPayment {
+  id             String            @id @default(uuid(7)) @db.Uuid
+  docNo          String            @unique @map("doc_no") @db.VarChar(30)
+  supplierId     String            @map("supplier_id") @db.Uuid
+  status         PaymentDocStatus  @default(CONFIRMED)
+  paymentDate    DateTime          @map("payment_date") @db.Date
+  /// What was actually handed over.
+  tenderCurrency String            @map("tender_currency") @db.Char(3)
+  tenderAmount   Decimal           @map("tender_amount") @db.Decimal(18, 2)
+  /// Base value of one tender unit.
+  fxRate         Decimal           @map("fx_rate") @db.Decimal(18, 6)
+  baseAmount     Decimal           @map("base_amount") @db.Decimal(18, 2)
+  /// The currency of the debt settled.
+  settleCurrency String            @map("settle_currency") @db.Char(3)
+  settleAmount   Decimal           @map("settle_amount") @db.Decimal(18, 2)
+  method         PaymentMethod
+  accountId      String?           @map("account_id") @db.Uuid
+  reference      String?           @db.VarChar(80)
+  note           String?           @db.Text
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  supplier    Supplier                     @relation(fields: [supplierId], references: [id])
+  allocations SupplierPaymentAllocation[]
+
+  @@index([supplierId, paymentDate])
+  @@map("supplier_payments")
+}
+
+model SupplierPaymentAllocation {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  paymentId String    @map("payment_id") @db.Uuid
+  invoiceId String    @map("invoice_id") @db.Uuid
+  /// In the settle currency, which equals the invoice currency.
+  amount    Decimal   @db.Decimal(18, 2)
+  voidedAt  DateTime? @map("voided_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  payment SupplierPayment  @relation(fields: [paymentId], references: [id])
+  invoice PurchaseInvoice  @relation(fields: [invoiceId], references: [id])
+
+  @@index([paymentId])
+  @@index([invoiceId])
+  @@map("supplier_payment_allocations")
+}
+
+/// Append-only (02-conventions.md): a correction is a reversing entry that
+/// points at its original through `reversalOfId`.
+model SupplierLedgerEntry {
+  id             String         @id @default(uuid(7)) @db.Uuid
+  supplierId     String         @map("supplier_id") @db.Uuid
+  currency       String         @db.Char(3)
+  /// Signed; positive = we owe the supplier more.
+  amount         Decimal        @db.Decimal(18, 2)
+  fxRate         Decimal        @map("fx_rate") @db.Decimal(18, 6)
+  /// Signed, for period reports only.
+  baseAmount     Decimal        @map("base_amount") @db.Decimal(18, 2)
+  entryType      PartyEntryType @map("entry_type")
+  sourceType     String         @map("source_type") @db.VarChar(30)
+  sourceId       String?        @map("source_id") @db.Uuid
+  reversalOfId   String?        @map("reversal_of_id") @db.Uuid
+  businessDate   DateTime       @map("business_date") @db.Date
+  occurredAt     DateTime       @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  note           String?        @db.Text
+  createdBy      String?        @map("created_by") @db.Uuid
+  idempotencyKey String         @unique @map("idempotency_key") @db.VarChar(160)
+
+  supplier Supplier @relation(fields: [supplierId], references: [id])
+
+  @@index([supplierId, currency, occurredAt])
+  @@index([sourceType, sourceId])
+  @@map("supplier_ledger_entries")
+}
