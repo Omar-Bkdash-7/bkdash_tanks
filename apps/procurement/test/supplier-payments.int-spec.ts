@@ -434,6 +434,8 @@ describe('supplier payments (integration)', () => {
     if (!voided.ok) return;
     expect(voided.payment.status).toBe('VOIDED');
     expect(voided.payment.allocations).toEqual([]);
+    // A voided payment owes nothing: no phantom credit from the settle amount.
+    expect(voided.payment.unallocated).toBe('0');
     expect(voided.payment.voidReason).toBe('paid twice');
 
     const row = await invoiceRow(invoice.invoiceId);
