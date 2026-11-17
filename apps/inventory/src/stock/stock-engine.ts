@@ -1,4 +1,9 @@
-import { newEventId } from '@bkdash/contracts';
+import {
+  INVENTORY_STOCK_LOW_EVENT,
+  makeEventEnvelope,
+  newEventId,
+} from '@bkdash/contracts';
+import { OutboxService } from '@bkdash/outbox';
 import { decimalOf } from '@bkdash/money';
 import type { Decimal } from 'decimal.js';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -103,6 +108,7 @@ interface BalanceRow {
   item_id: string;
   on_hand: string;
   avg_cost_base: string;
+  low_stock_alerted_at: string | null;
 }
 
 const INSERT_MOVEMENT_SQL = `
@@ -218,6 +224,13 @@ function prepare(request: StockMovementRequest): PreparedMovement {
  *   new row pointing at its original through `reversalOfId`.
  */
 export class StockEngine {
+  /**
+   * The outbox is stateless, so the default is a working instance: every
+   * writer (an adjustment confirmation, a purchase consumer) gets the
+   * low-stock alert without having to remember to wire it.
+   */
+  constructor(private readonly outbox: OutboxService = new OutboxService()) {}
+
   async apply(
     tx: Prisma.TransactionClient,
     requests: StockMovementRequest[],
@@ -233,20 +246,32 @@ export class StockEngine {
     const itemIds = [...new Set(prepared.map((movement) => movement.itemId))];
     const locked = await this.lockBalances(tx, itemIds);
     const states = new Map<string, BalanceState>();
+    const alertedAt = new Map<string, Date | null>();
     for (const row of locked) {
       states.set(row.item_id, {
         onHand: decimalOf(row.on_hand),
         avgCost: decimalOf(row.avg_cost_base),
       });
+      alertedAt.set(
+        row.item_id,
+        row.low_stock_alerted_at === null
+          ? null
+          : new Date(row.low_stock_alerted_at),
+      );
     }
 
     const items = await tx.item.findMany({
       where: { id: { in: itemIds } },
-      select: { id: true, allowNegative: true },
+      select: {
+        id: true,
+        sku: true,
+        allowNegative: true,
+        minStockLevel: true,
+      },
     });
-    const policy = new Map(items.map((item) => [item.id, item.allowNegative]));
+    const itemsById = new Map(items.map((item) => [item.id, item]));
     for (const itemId of itemIds) {
-      if (!policy.has(itemId)) {
+      if (!itemsById.has(itemId)) {
         throw new InvalidMovementError(`unknown item: ${itemId}`);
       }
     }
@@ -270,6 +295,7 @@ export class StockEngine {
         throw new InvalidMovementError(`missing balance row for ${itemId}`);
       }
       let dirty = false;
+      let lastMovementId: string | undefined;
 
       for (const movement of byItem.get(itemId) ?? []) {
         // A reversal whose exact key already exists: this is the redelivery of
@@ -293,7 +319,7 @@ export class StockEngine {
         }
 
         const next = nextBalance(state, movement.quantity, unitCost, movement.reversing);
-        if (policy.get(itemId) === false && next.onHand.lt(0)) {
+        if (itemsById.get(itemId)?.allowNegative === false && next.onHand.lt(0)) {
           shortages.push({
             itemId,
             requested: movement.quantity.toString(),
@@ -333,6 +359,7 @@ export class StockEngine {
 
         state = next;
         dirty = true;
+        lastMovementId = id;
         applied.push({
           id,
           itemId,
@@ -348,10 +375,21 @@ export class StockEngine {
       }
 
       if (dirty) {
+        const item = itemsById.get(itemId)!;
+        const minStock =
+          item.minStockLevel === null
+            ? null
+            : decimalOf(item.minStockLevel.toString());
+        const low = minStock !== null && state.onHand.lt(minStock);
+        const before = alertedAt.get(itemId) ?? null;
+        // Rule 5: one alert per crossing, cleared once the balance recovers.
+        const after = low ? (before ?? occurredAt) : null;
+
         await tx.$executeRawUnsafe(
           `UPDATE stock_balances
               SET on_hand = $2::numeric, avg_cost_base = $3::numeric,
                   value_base = $4::numeric, last_movement_at = $5::timestamptz,
+                  low_stock_alerted_at = $6::timestamptz,
                   version = version + 1
             WHERE item_id = $1::uuid`,
           itemId,
@@ -359,7 +397,34 @@ export class StockEngine {
           state.avgCost.toString(),
           balanceValue(state).toString(),
           occurredAt.toISOString(),
+          after === null ? null : after.toISOString(),
         );
+
+        if (low && before === null && minStock !== null) {
+          // In the same transaction as the movement (docs/design/13-flows.md):
+          // the alert cannot exist without the stock change that caused it.
+          await this.outbox.add(
+            tx,
+            makeEventEnvelope({
+              type: INVENTORY_STOCK_LOW_EVENT,
+              version: 1,
+              producer: 'inventory',
+              occurredAt: occurredAt.toISOString(),
+              correlationId: lastMovementId ?? newEventId(),
+              ...(lastMovementId === undefined
+                ? {}
+                : { causationId: lastMovementId }),
+              actor: {},
+              data: {
+                itemId,
+                sku: item.sku,
+                onHand: state.onHand.toString(),
+                minStockLevel: minStock.toString(),
+              },
+            }),
+            { aggregateType: 'StockBalance', aggregateId: itemId },
+          );
+        }
       }
     }
 
@@ -498,8 +563,9 @@ export class StockEngine {
   ): Promise<BalanceRow[]> {
     const rows = await tx.$queryRawUnsafe<BalanceRow[]>(
       `SELECT item_id,
-              on_hand::text        AS on_hand,
-              avg_cost_base::text  AS avg_cost_base
+              on_hand::text               AS on_hand,
+              avg_cost_base::text         AS avg_cost_base,
+              low_stock_alerted_at::text  AS low_stock_alerted_at
          FROM stock_balances
         WHERE item_id = ANY($1::uuid[])
         ORDER BY item_id

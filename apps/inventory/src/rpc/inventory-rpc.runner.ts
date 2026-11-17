@@ -15,6 +15,9 @@ import {
   INVENTORY_ITEMS_LIST_RPC,
   INVENTORY_ITEMS_RESOLVE_RPC,
   INVENTORY_ITEMS_UPDATE_RPC,
+  INVENTORY_AVAILABILITY_CHECK_RPC,
+  INVENTORY_STOCK_BALANCES_LIST_RPC,
+  INVENTORY_STOCK_LEDGER_LIST_RPC,
 } from '@bkdash/contracts';
 import {
   EventPublisher,
@@ -29,23 +32,26 @@ import type { Logger as PinoLogger } from 'pino';
 import { CategoriesService } from '../catalog/categories.service.js';
 import { ItemsService } from '../catalog/items.service.js';
 import { AdjustmentsService } from '../stock/adjustments.service.js';
+import { StockReadsService } from '../stock/stock-reads.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   CategoriesRpcHandlers,
   ItemsRpcHandlers,
 } from './catalog-rpc.handlers.js';
 import { AdjustmentsRpcHandlers } from './adjustment-rpc.handlers.js';
+import { StockRpcHandlers } from './stock-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `inventory.*` queues (optional → brokerless). */
 export const INVENTORY_RPC_RABBIT_URL = Symbol('bkdash.inventory.rpc.rabbitUrl');
 
 /**
- * Runs the inventory service's fourteen queues for the lifetime of the app
- * (docs/tasks/m2.md M2.2 and M2.4): the eight catalogue queues — items
- * create/update/archive/list/resolve and categories create/update/list — plus
- * the six stock-adjustment queues — create/update/confirm/cancel/get/list —
- * and the CONFIRM channel feeding the transactional outbox that publishes
- * `inventory.item.changed.v1`.
+ * Runs the inventory service's seventeen queues for the lifetime of the app
+ * (docs/tasks/m2.md M2.2, M2.4 and M2.5): the eight catalogue queues — items
+ * create/update/archive/list/resolve and categories create/update/list — the
+ * six stock-adjustment queues — create/update/confirm/cancel/get/list — the
+ * three read queues — balances list, ledger list, availability check — and the
+ * CONFIRM channel feeding the transactional outbox that publishes
+ * `inventory.item.changed.v1` and `inventory.stock-low.v1`.
  *
  * A missing broker token makes the whole runner a no-op — bare boots (the
  * generated e2e, unit tests) stay legitimate, the M1.4 pattern.
@@ -88,6 +94,9 @@ export class InventoryRpcRunner {
     const adjustments = new AdjustmentsRpcHandlers(
       new AdjustmentsService({ prisma: this.prisma }),
     );
+    const reads = new StockRpcHandlers(
+      new StockReadsService({ prisma: this.prisma }),
+    );
 
     // Every item write carries the request's correlation id into its event;
     // the read queues ignore it.
@@ -109,6 +118,9 @@ export class InventoryRpcRunner {
       [INVENTORY_ADJUSTMENTS_CANCEL_RPC, (raw) => adjustments.handleCancel(raw)],
       [INVENTORY_ADJUSTMENTS_GET_RPC, (raw) => adjustments.handleGet(raw)],
       [INVENTORY_ADJUSTMENTS_LIST_RPC, (raw) => adjustments.handleList(raw)],
+      [INVENTORY_STOCK_BALANCES_LIST_RPC, (raw) => reads.handleBalancesList(raw)],
+      [INVENTORY_STOCK_LEDGER_LIST_RPC, (raw) => reads.handleLedgerList(raw)],
+      [INVENTORY_AVAILABILITY_CHECK_RPC, (raw) => reads.handleAvailabilityCheck(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));

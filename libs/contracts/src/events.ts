@@ -104,3 +104,22 @@ export type InventoryItemChangedData = z.infer<
 >;
 
 export type InventoryItemChangeType = InventoryItemChangedData['changeType'];
+
+/**
+ * The balance crossed below `minStockLevel` (M2.5) — consumer: notification.
+ * Published ONCE per crossing, in the same transaction as the movement that
+ * caused it, and again only after the balance recovered above the threshold
+ * (docs/design/05-inventory.md rule 5, `lowStockAlertedAt`).
+ */
+export const INVENTORY_STOCK_LOW_EVENT = 'inventory.stock-low.v1';
+
+export const inventoryStockLowDataSchema = z
+  .object({
+    itemId: z.uuid(),
+    sku: z.string().min(1).max(40),
+    onHand: z.string(),
+    minStockLevel: z.string(),
+  })
+  .strict();
+
+export type InventoryStockLowData = z.infer<typeof inventoryStockLowDataSchema>;

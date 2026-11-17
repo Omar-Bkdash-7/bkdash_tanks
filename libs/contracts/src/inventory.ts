@@ -809,3 +809,251 @@ export function parseAdjustmentListMessage(
 ): AdjustmentListMessage {
   return adjustmentListMessageSchema.parse(value);
 }
+
+/* ─── stock reads and alerts (M2.5) ─────────────────────────────────────────
+ *
+ * The read side of docs/design/05-inventory.md: balances with
+ * `available = onHand - reserved`, the item ledger with date/type/source
+ * filters, and the advisory `inventory.availability.check` of 12-events.md
+ * ("the final decision belongs to inventory").
+ *
+ * COST VISIBILITY: `costs:read` unlocks cost and margin fields in every service
+ * (docs/design/04-auth.md). The gateway verifies the JWT and forwards the
+ * caller's permission claims in `permissions`; the service only shapes the
+ * response, so `avgCostBase`, `valueBase`, `unitCostBase` and `avgCostAfter`
+ * are ABSENT (not null) without that permission — a caller cannot distinguish
+ * "no cost" from "zero cost".
+ *
+ * Decimals travel as strings and business dates as `YYYY-MM-DD`
+ * (02-conventions.md).
+ */
+
+export const INVENTORY_STOCK_BALANCES_LIST_RPC = 'inventory.stock.balances.list';
+export const INVENTORY_STOCK_LEDGER_LIST_RPC = 'inventory.stock.ledger.list';
+export const INVENTORY_AVAILABILITY_CHECK_RPC = 'inventory.availability.check';
+
+/** `stock_movements.type` (docs/design/05-inventory.md). */
+export const movementTypeSchema = z.enum([
+  'OPENING',
+  'PURCHASE',
+  'PRODUCTION_CONSUME',
+  'PRODUCTION_OUTPUT',
+  'FUEL_CONSUMPTION',
+  'SALE',
+  'SALE_RETURN',
+  'ADJUSTMENT',
+]);
+export type ContractMovementType = z.infer<typeof movementTypeSchema>;
+
+/** `stock_movements.sourceType`. */
+export const stockSourceTypeSchema = z.enum([
+  'PURCHASE_INVOICE',
+  'PRODUCTION_RUN',
+  'FUEL_USAGE',
+  'SALES_INVOICE',
+  'SALES_RETURN',
+  'STOCK_ADJUSTMENT',
+]);
+export type ContractStockSourceType = z.infer<
+  typeof stockSourceTypeSchema
+>;
+
+/** The permission that unlocks cost fields (docs/design/04-auth.md). */
+export const COSTS_READ_PERMISSION = 'costs:read';
+
+/** JWT permission claims the gateway forwards with a read request. */
+const permissionsField = z
+  .array(z.string().min(1).max(120))
+  .max(64)
+  .default([]);
+
+/** One balance row: on hand, reserved, and the derived `available`. */
+export const stockBalanceRowSchema = z
+  .object({
+    itemId: z.uuid(),
+    sku: z.string().min(1).max(40),
+    name: z.string().min(1).max(160),
+    nameEn: z.string().max(160).nullable(),
+    type: itemTypeSchema,
+    unitCode: z.string().min(1).max(10),
+    unitName: z.string().min(1).max(40),
+    onHand: z.string(),
+    reserved: z.string(),
+    /** onHand - reserved, computed per 05-inventory.md. */
+    available: z.string(),
+    minStockLevel: z.string().nullable(),
+    /** minStockLevel is set and available stock is below it. */
+    lowStock: z.boolean(),
+    lastMovementAt: z.string().nullable(),
+    /** Present only with `costs:read`. */
+    avgCostBase: z.string().optional(),
+    /** Present only with `costs:read`. */
+    valueBase: z.string().optional(),
+  })
+  .strict();
+
+export type StockBalanceRow = z.infer<typeof stockBalanceRowSchema>;
+
+export const balancesListMessageSchema = z
+  .object({
+    search: z.string().trim().min(1).max(120).optional(),
+    type: itemTypeSchema.optional(),
+    categoryId: z.uuid().optional(),
+    /** Only the items whose balance sits below their threshold. */
+    lowStockOnly: z.boolean().default(false),
+    permissions: permissionsField,
+    limit: z.number().int().min(1).max(100).default(50),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type BalancesListMessage = z.infer<typeof balancesListMessageSchema>;
+
+export const balancesListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    balances: z.array(stockBalanceRowSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+    /** Whether this response carried the cost fields. */
+    costsVisible: z.boolean(),
+  })
+  .strict();
+
+export type BalancesListResponse = z.infer<
+  typeof balancesListResponseSchema
+>;
+
+/** One ledger row — the append-only history of a balance. */
+export const stockLedgerRowSchema = z
+  .object({
+    movementId: z.uuid(),
+    itemId: z.uuid(),
+    sku: z.string().min(1).max(40),
+    name: z.string().min(1).max(160),
+    type: movementTypeSchema,
+    quantity: z.string(),
+    balanceAfter: z.string(),
+    sourceType: stockSourceTypeSchema,
+    sourceId: z.uuid(),
+    sourceLineId: z.uuid().nullable(),
+    reversalOfId: z.uuid().nullable(),
+    businessDate: businessDateSchema,
+    occurredAt: z.string(),
+    note: z.string().nullable(),
+    /** Present only with `costs:read`. */
+    unitCostBase: z.string().optional(),
+    /** Present only with `costs:read`. */
+    valueBase: z.string().optional(),
+    /** Present only with `costs:read`. */
+    avgCostAfter: z.string().optional(),
+  })
+  .strict();
+
+export type StockLedgerRow = z.infer<typeof stockLedgerRowSchema>;
+
+export const ledgerListMessageSchema = z
+  .object({
+    itemId: z.uuid().optional(),
+    type: movementTypeSchema.optional(),
+    sourceType: stockSourceTypeSchema.optional(),
+    sourceId: z.uuid().optional(),
+    /** Inclusive `businessDate` bounds. */
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
+    permissions: permissionsField,
+    limit: z.number().int().min(1).max(100).default(50),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type LedgerListMessage = z.infer<typeof ledgerListMessageSchema>;
+
+export const ledgerListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    movements: z.array(stockLedgerRowSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+    costsVisible: z.boolean(),
+  })
+  .strict();
+
+export type LedgerListResponse = z.infer<typeof ledgerListResponseSchema>;
+
+/* ─── availability.check ────────────────────────────────────────────────── */
+
+export const availabilityCheckMessageSchema = z
+  .object({
+    lines: z
+      .array(
+        z
+          .object({
+            itemId: z.uuid(),
+            /** The quantity the caller intends to take. */
+            quantity: quantity3Schema,
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(200),
+  })
+  .strict();
+
+export type AvailabilityCheckMessage = z.infer<
+  typeof availabilityCheckMessageSchema
+>;
+
+export const availabilityLineSchema = z
+  .object({
+    itemId: z.uuid(),
+    sku: z.string().min(1).max(40),
+    onHand: z.string(),
+    reserved: z.string(),
+    available: z.string(),
+    requested: z.string(),
+    /** available >= requested. Advisory: inventory decides at confirmation. */
+    sufficient: z.boolean(),
+  })
+  .strict();
+
+export type AvailabilityLine = z.infer<typeof availabilityLineSchema>;
+
+export const availabilityCheckResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      lines: z.array(availabilityLineSchema).min(1),
+      allSufficient: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.literal('unknown_item'),
+      itemIds: z.array(z.uuid()).min(1),
+    })
+    .strict(),
+]);
+
+export type AvailabilityCheckResponse = z.infer<
+  typeof availabilityCheckResponseSchema
+>;
+
+export function parseBalancesListMessage(
+  value: unknown,
+): BalancesListMessage {
+  return balancesListMessageSchema.parse(value);
+}
+
+export function parseLedgerListMessage(value: unknown): LedgerListMessage {
+  return ledgerListMessageSchema.parse(value);
+}
+
+export function parseAvailabilityCheckMessage(
+  value: unknown,
+): AvailabilityCheckMessage {
+  return availabilityCheckMessageSchema.parse(value);
+}
