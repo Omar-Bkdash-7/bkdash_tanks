@@ -377,6 +377,367 @@ export const categoriesListResponseSchema = z
 
 export type CategoriesListResponse = z.infer<typeof categoriesListResponseSchema>;
 
+/* ─── stock adjustments (M2.4) ──────────────────────────────────────────────
+ *
+ * The correction document of docs/design/05-inventory.md ("stock_adjustments",
+ * 13-flows.md flow 5): an OPENING (go-live), STOCKTAKE (physical count) or
+ * MANUAL (direct difference) document that stays DRAFT until it is confirmed.
+ * Confirming captures the system balance per line (`systemQty`), takes or
+ * computes the difference (`deltaQty`) and generates OPENING or ADJUSTMENT
+ * movements through the stock engine — all-or-nothing with the status flip.
+ *
+ * Decimals travel as strings (quantities dec(18,3), unit costs dec(18,6)),
+ * business dates as `YYYY-MM-DD`, timestamps as ISO-8601 UTC
+ * (02-conventions.md). Permission `inventory:adjust` is a JWT claim the
+ * gateway checks before the message is sent (M2.11); the service records the
+ * actor for the audit columns and the status history.
+ */
+
+export const INVENTORY_ADJUSTMENTS_CREATE_RPC = 'inventory.adjustments.create';
+export const INVENTORY_ADJUSTMENTS_UPDATE_RPC = 'inventory.adjustments.update';
+export const INVENTORY_ADJUSTMENTS_CONFIRM_RPC =
+  'inventory.adjustments.confirm';
+export const INVENTORY_ADJUSTMENTS_CANCEL_RPC = 'inventory.adjustments.cancel';
+export const INVENTORY_ADJUSTMENTS_GET_RPC = 'inventory.adjustments.get';
+export const INVENTORY_ADJUSTMENTS_LIST_RPC = 'inventory.adjustments.list';
+
+/** `stock_adjustments.type` (docs/design/05-inventory.md). */
+export const adjustmentTypeSchema = z.enum(['OPENING', 'STOCKTAKE', 'MANUAL']);
+export type ContractAdjustmentType = z.infer<typeof adjustmentTypeSchema>;
+
+/** `stock_adjustments.status` (the shared DocStatus of 02-conventions.md). */
+export const adjustmentStatusSchema = z.enum([
+  'DRAFT',
+  'CONFIRMED',
+  'CANCELLED',
+]);
+export type ContractAdjustmentStatus = z.infer<typeof adjustmentStatusSchema>;
+
+/** Business dates travel as `YYYY-MM-DD` (02-conventions.md). */
+export const businessDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'must be a YYYY-MM-DD date');
+
+/** Signed dec(18,3) on the wire: a line difference. Zero is a valid outcome
+ * (the count matched the system) and simply generates no movement. */
+const signedQuantity3Schema = z
+  .string()
+  .regex(
+    /^[+-]?\d{1,15}(\.\d{1,3})?$/,
+    'must be a signed decimal with at most 3 fraction digits',
+  );
+
+/** Non-negative dec(18,6) on the wire: a unit cost. */
+const cost6Schema = z
+  .string()
+  .regex(
+    /^\d{1,10}(\.\d{1,6})?$/,
+    'must be a non-negative decimal with at most 6 fraction digits',
+  );
+
+export const adjustmentLineInputSchema = z
+  .object({
+    itemId: z.uuid(),
+    /** Position of the line inside the document, from 1; defaults to the
+     * line's position in the array. */
+    lineNo: z.number().int().min(1).max(9_999).optional(),
+    /** The physical count (OPENING and STOCKTAKE). The delta is computed at
+     * confirm against the system balance of that moment. */
+    countedQty: quantity3Schema.optional(),
+    /** Entered directly for a MANUAL correction; computed otherwise. */
+    deltaQty: signedQuantity3Schema.optional(),
+    /** Required for a positive delta in OPENING and MANUAL
+     * (docs/design/05-inventory.md). A positive STOCKTAKE delta without one
+     * is priced at the item's current average. */
+    unitCostBase: cost6Schema.optional(),
+    note: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type AdjustmentLineInput = z.infer<typeof adjustmentLineInputSchema>;
+
+/**
+ * The per-type line rules of docs/design/05-inventory.md: an OPENING or
+ * STOCKTAKE line carries a count (the delta is computed at confirm against
+ * the system balance), while a MANUAL line enters deltaQty directly and needs
+ * a unit cost when it is positive. Returns one human message per violation
+ * (empty = valid).
+ *
+ * `adjustmentCreateMessageSchema` refines with it; the service reuses it when
+ * an update replaces the lines of a draft — the update message carries no
+ * `type` of its own, the document's is immutable.
+ */
+export function adjustmentLineIssues(
+  type: ContractAdjustmentType,
+  lines: ReadonlyArray<AdjustmentLineInput>,
+): string[] {
+  const issues: string[] = [];
+  for (const [index, line] of lines.entries()) {
+    const at = `lines[${index}]`;
+    if (type === 'MANUAL') {
+      if (line.countedQty !== undefined) {
+        issues.push(`${at}: a MANUAL line enters deltaQty directly, not a count`);
+      }
+      if (line.deltaQty === undefined) {
+        issues.push(`${at}: a MANUAL line needs deltaQty`);
+      } else if (Number(line.deltaQty) > 0 && line.unitCostBase === undefined) {
+        issues.push(`${at}: a positive MANUAL delta needs unitCostBase`);
+      }
+    } else {
+      if (line.deltaQty !== undefined) {
+        issues.push(
+          `${at}: the delta is computed at confirm; pass countedQty instead`,
+        );
+      }
+      if (line.countedQty === undefined) {
+        issues.push(`${at}: a ${type} line needs countedQty`);
+      }
+      if (type === 'OPENING' && line.unitCostBase === undefined) {
+        issues.push(`${at}: an OPENING line needs unitCostBase`);
+      }
+    }
+  }
+  return issues;
+}
+
+export const adjustmentCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    type: adjustmentTypeSchema,
+    businessDate: businessDateSchema,
+    reason: z.string().trim().min(1).max(2_000).optional(),
+    lines: z.array(adjustmentLineInputSchema).min(1).max(500),
+  })
+  .strict()
+  .superRefine((message, ctx) => {
+    for (const issue of adjustmentLineIssues(message.type, message.lines)) {
+      // The issue strings carry their own `lines[i]` position.
+      ctx.addIssue({ code: 'custom', message: issue });
+    }
+  });
+
+export type AdjustmentCreateMessage = z.infer<
+  typeof adjustmentCreateMessageSchema
+>;
+
+export const adjustmentLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    itemId: z.uuid(),
+    lineNo: z.number().int().min(1),
+    /** The system balance captured at confirm; 0 while the document is a
+     * draft (the column is not nullable — docs/design/05-inventory.md). */
+    systemQty: z.string(),
+    countedQty: z.string().nullable(),
+    deltaQty: z.string(),
+    unitCostBase: z.string().nullable(),
+    note: z.string().nullable(),
+  })
+  .strict();
+
+export type AdjustmentLineSnapshot = z.infer<
+  typeof adjustmentLineSnapshotSchema
+>;
+
+export const adjustmentSnapshotSchema = z
+  .object({
+    adjustmentId: z.uuid(),
+    docNo: z.string().min(1).max(30),
+    type: adjustmentTypeSchema,
+    status: adjustmentStatusSchema,
+    reason: z.string().nullable(),
+    businessDate: businessDateSchema,
+    version: z.number().int().min(1),
+    confirmedAt: z.string().nullable(),
+    confirmedBy: z.uuid().nullable(),
+    cancelledAt: z.string().nullable(),
+    cancelledBy: z.uuid().nullable(),
+    cancelReason: z.string().nullable(),
+    lines: z.array(adjustmentLineSnapshotSchema),
+  })
+  .strict();
+
+export type AdjustmentSnapshot = z.infer<typeof adjustmentSnapshotSchema>;
+
+/** One item that cannot cover a requested outbound — the engine's refusal,
+ * carried to the caller unchanged (`inventory.movements-rejected` shape). */
+export const stockShortageSchema = z
+  .object({
+    itemId: z.uuid(),
+    requested: z.string(),
+    available: z.string(),
+  })
+  .strict();
+
+export type StockShortage = z.infer<typeof stockShortageSchema>;
+
+export const adjustmentCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: adjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['unknown_item', 'duplicate_item']),
+    })
+    .strict(),
+]);
+
+export type AdjustmentCreateResponse = z.infer<
+  typeof adjustmentCreateResponseSchema
+>;
+
+export const adjustmentUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    adjustmentId: z.uuid(),
+    /** Optimistic lock: refuse when the document moved since it was read. */
+    expectedVersion: z.number().int().min(1).optional(),
+    businessDate: businessDateSchema.optional(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+    /** Replaces the draft's lines wholesale when present — a draft is the
+     * only editable state of a document. */
+    lines: z.array(adjustmentLineInputSchema).min(1).max(500).optional(),
+  })
+  .strict();
+
+export type AdjustmentUpdateMessage = z.infer<
+  typeof adjustmentUpdateMessageSchema
+>;
+
+export const adjustmentUpdateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: adjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_draft',
+        'version_conflict',
+        'invalid_line',
+        'unknown_item',
+        'duplicate_item',
+      ]),
+    })
+    .strict(),
+]);
+
+export type AdjustmentUpdateResponse = z.infer<
+  typeof adjustmentUpdateResponseSchema
+>;
+
+export const adjustmentConfirmMessageSchema = z
+  .object({
+    actor: actorField,
+    adjustmentId: z.uuid(),
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export type AdjustmentConfirmMessage = z.infer<
+  typeof adjustmentConfirmMessageSchema
+>;
+
+export const adjustmentConfirmResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: adjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_draft', 'version_conflict', 'invalid_movement']),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.literal('insufficient_stock'),
+      shortages: z.array(stockShortageSchema).min(1),
+    })
+    .strict(),
+]);
+
+export type AdjustmentConfirmResponse = z.infer<
+  typeof adjustmentConfirmResponseSchema
+>;
+
+export const adjustmentCancelMessageSchema = z
+  .object({
+    actor: actorField,
+    adjustmentId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type AdjustmentCancelMessage = z.infer<
+  typeof adjustmentCancelMessageSchema
+>;
+
+export const adjustmentCancelResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: adjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'invalid_movement']),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.literal('insufficient_stock'),
+      shortages: z.array(stockShortageSchema).min(1),
+    })
+    .strict(),
+]);
+
+export type AdjustmentCancelResponse = z.infer<
+  typeof adjustmentCancelResponseSchema
+>;
+
+export const adjustmentGetMessageSchema = z
+  .object({ adjustmentId: z.uuid() })
+  .strict();
+
+export type AdjustmentGetMessage = z.infer<typeof adjustmentGetMessageSchema>;
+
+export const adjustmentGetResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: adjustmentSnapshotSchema })
+    .strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type AdjustmentGetResponse = z.infer<typeof adjustmentGetResponseSchema>;
+
+export const adjustmentListMessageSchema = z
+  .object({
+    type: adjustmentTypeSchema.optional(),
+    status: adjustmentStatusSchema.optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type AdjustmentListMessage = z.infer<typeof adjustmentListMessageSchema>;
+
+export const adjustmentListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    adjustments: z.array(adjustmentSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type AdjustmentListResponse = z.infer<
+  typeof adjustmentListResponseSchema
+>;
+
 /* ─── parsers ───────────────────────────────────────────────────────────── */
 
 export function parseItemCreateMessage(value: unknown): ItemCreateMessage {
@@ -411,4 +772,40 @@ export function parseCategoriesListMessage(
   value: unknown,
 ): CategoriesListMessage {
   return categoriesListMessageSchema.parse(value);
+}
+
+export function parseAdjustmentCreateMessage(
+  value: unknown,
+): AdjustmentCreateMessage {
+  return adjustmentCreateMessageSchema.parse(value);
+}
+
+export function parseAdjustmentUpdateMessage(
+  value: unknown,
+): AdjustmentUpdateMessage {
+  return adjustmentUpdateMessageSchema.parse(value);
+}
+
+export function parseAdjustmentConfirmMessage(
+  value: unknown,
+): AdjustmentConfirmMessage {
+  return adjustmentConfirmMessageSchema.parse(value);
+}
+
+export function parseAdjustmentCancelMessage(
+  value: unknown,
+): AdjustmentCancelMessage {
+  return adjustmentCancelMessageSchema.parse(value);
+}
+
+export function parseAdjustmentGetMessage(
+  value: unknown,
+): AdjustmentGetMessage {
+  return adjustmentGetMessageSchema.parse(value);
+}
+
+export function parseAdjustmentListMessage(
+  value: unknown,
+): AdjustmentListMessage {
+  return adjustmentListMessageSchema.parse(value);
 }
