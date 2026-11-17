@@ -8,6 +8,14 @@
 # No `runAsNonRoot`: the migrate stage of the image is a build stage and has
 # no appuser. It is a one-shot, no-service pod, held to the rest of the
 # hardening (no privilege escalation, all capabilities dropped).
+#
+# M2.12 adds the seed: the milestone's smoke walk logs in as the bootstrap
+# ADMIN (a token's permissions come from the role, and no other user can
+# exist before the first admin). The seed is idempotent — `ON CONFLICT
+# (email) DO NOTHING` — so re-running `k8s:up` neither recreates nor
+# resurrects the account. It runs in the SAME container, after the migrate,
+# because a Job's containers run concurrently and a second container would
+# race the migration.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -36,11 +44,26 @@ spec:
           image: bkdash/migrate
           imagePullPolicy: IfNotPresent
           command:
-            - node
-            - scripts/prisma-loop.mjs
-            - migrate-deploy
-            - auth
+            - /bin/sh
+            - -c
+          args:
+            - node scripts/prisma-loop.mjs migrate-deploy auth && node scripts/prisma-loop.mjs db-seed auth
           env:
+            - name: BOOTSTRAP_ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-auth
+                  key: BOOTSTRAP_ADMIN_EMAIL
+            - name: BOOTSTRAP_ADMIN_PHONE
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-auth
+                  key: BOOTSTRAP_ADMIN_PHONE
+            - name: BOOTSTRAP_ADMIN_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-auth
+                  key: BOOTSTRAP_ADMIN_NAME
             - name: AUTH_DB_NAME
               valueFrom:
                 secretKeyRef:

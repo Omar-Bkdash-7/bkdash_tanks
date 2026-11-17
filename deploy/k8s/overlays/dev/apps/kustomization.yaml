@@ -1,10 +1,10 @@
-# dev/apps — the three services in the local kind cluster (M1.12.1), with
-# the one environment-specific tuning the platform needs (M1.12.2): TWO
-# gateway replicas, because the task's verify item deletes a gateway pod
-# while the service must keep answering. Auth and notification stay at one
-# replica: the gateway is the only stateless edge, and its two replicas
-# share their Redis budget and revocation flags by design (M1.8 — that is
-# the behavior its e2e proved).
+# dev/apps — the services in the local kind cluster (M1.12.1, extended in
+# M2.12 with inventory and procurement), with the one environment-specific
+# tuning the platform needs (M1.12.2): TWO gateway replicas, because the
+# task's verify item deletes a gateway pod while the service must keep
+# answering. The other services stay at one replica: the gateway is the only
+# stateless edge, and its two replicas share their Redis budget and
+# revocation flags by design (M1.8 — that is the behavior its e2e proved).
 #
 # Applied AFTER the infrastructure overlay (M1.11) and AFTER the migration
 # Jobs have completed; `npm run k8s:up` is the documented order:
@@ -23,6 +23,8 @@ resources:
   - ../../../base/auth
   - ../../../base/notification
   - ../../../base/gateway
+  - ../../../base/inventory
+  - ../../../base/procurement
 patches:
   - path: gateway-replicas.yaml
 images:
@@ -31,4 +33,8 @@ images:
   - name: bkdash/notification
     newTag: local
   - name: bkdash/gateway
+    newTag: local
+  - name: bkdash/inventory
+    newTag: local
+  - name: bkdash/procurement
     newTag: local
