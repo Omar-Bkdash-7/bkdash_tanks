@@ -18,6 +18,7 @@ import {
   LoggingModule,
   type AppConfig,
 } from '@bkdash/common';
+import { setupTopology } from '@bkdash/messaging';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
@@ -31,6 +32,7 @@ import {
   OTP_SEND_QUEUE,
   OtpSendCommandConsumer,
 } from './otp-command/otp-command.consumer.js';
+import { SalesEventsConsumer } from './events/sales-events.consumer.js';
 
 /** DI token carrying the validated notification environment. */
 export const NOTIFICATION_CONFIG = Symbol('bkdash.notification.config');
@@ -98,6 +100,65 @@ export class OtpCommandRunner
   }
 }
 
+/**
+ * Consumes the sales events of the catalog (M4.3: `sales.customer.approved` →
+ * the approval email). Like the OTP runner, a missing broker token makes it a
+ * no-op, so brokerless boots stay legitimate.
+ */
+@Injectable()
+export class SalesEventsRunner
+  implements OnApplicationBootstrap, OnApplicationShutdown
+{
+  private connection?: ChannelModel;
+  private channel?: Channel;
+  private consumer?: SalesEventsConsumer;
+  private consumerTag?: string;
+
+  constructor(
+    @Optional() @Inject(OTP_COMMAND_RABBIT_URL)
+    private readonly rabbitUrl?: string,
+    @Inject(NotificationService)
+    private readonly notifications?: NotificationService,
+    @Optional() @Inject(LOGGER)
+    private readonly logger?: PinoLogger,
+  ) {}
+
+  async onApplicationBootstrap(): Promise<void> {
+    if (!this.rabbitUrl || !this.notifications) {
+      return; // Brokerless boot.
+    }
+    this.connection = await amqp.connect(this.rabbitUrl);
+    this.connection.on('error', (err: Error) => {
+      this.logger?.error(
+        { err: err.message },
+        'notification.sales.connection_error',
+      );
+    });
+    this.channel = await this.connection.createChannel();
+    // The queue, its delay queues and the `sales.customer.approved.v1`
+    // binding are asserted here, before the consumer starts.
+    await setupTopology(this.channel, {
+      bindings: [
+        {
+          consumer: 'notification',
+          producer: 'sales',
+          patterns: [...SalesEventsConsumer.patterns],
+        },
+      ],
+    });
+    this.consumer = new SalesEventsConsumer(this.channel, this.notifications);
+    this.consumerTag = await this.consumer.start();
+  }
+
+  async onApplicationShutdown(): Promise<void> {
+    if (this.consumerTag) {
+      await this.consumer?.stop(this.consumerTag).catch(() => undefined);
+    }
+    await this.channel?.close().catch(() => undefined);
+    await this.connection?.close().catch(() => undefined);
+  }
+}
+
 @Module({})
 export class AppModule implements NestModule {
   /**
@@ -158,6 +219,7 @@ export class AppModule implements NestModule {
       providers.push(
         { provide: OTP_COMMAND_RABBIT_URL, useValue: options.rabbitUrl },
         OtpCommandRunner,
+        SalesEventsRunner,
       );
     }
 

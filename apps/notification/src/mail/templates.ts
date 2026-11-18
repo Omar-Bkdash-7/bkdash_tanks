@@ -12,7 +12,7 @@ import Handlebars from 'handlebars';
  * OTP"), enforced by the service and asserted by tests.
  */
 
-export const TEMPLATE_NAMES = ['OTP_LOGIN', 'WELCOME'] as const;
+export const TEMPLATE_NAMES = ['OTP_LOGIN', 'WELCOME', 'CUSTOMER_APPROVED'] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 
 /** Language of a message: `ar` (default, RTL), `en` (LTR). */
@@ -37,6 +37,13 @@ export interface WelcomeParams {
   fullName?: string;
 }
 
+/** One template in one language: subject plus both bodies. */
+interface TemplateSet {
+  subject: HandlebarsTemplateDelegate;
+  body: HandlebarsTemplateDelegate;
+  text: HandlebarsTemplateDelegate;
+}
+
 /**
  * The HTML shell: `<dir>`/`<lang>` carry the document's writing direction —
  * `rtl`+`ar` for Arabic, `ltr`+`en` for English — so MUAs lay the text out
@@ -58,7 +65,7 @@ const shell = Handlebars.compile<Record<string, unknown>>(
   ].join(''),
 );
 
-const otpLogin: Record<Locale, { subject: HandlebarsTemplateDelegate; body: HandlebarsTemplateDelegate; text: HandlebarsTemplateDelegate }> = {
+const otpLogin: Record<Locale, TemplateSet> = {
   ar: {
     subject: Handlebars.compile('رمز الدخول الخاص بك'),
     body: Handlebars.compile(
@@ -93,7 +100,7 @@ const otpLogin: Record<Locale, { subject: HandlebarsTemplateDelegate; body: Hand
   },
 };
 
-const welcome: Record<Locale, { subject: HandlebarsTemplateDelegate; body: HandlebarsTemplateDelegate; text: HandlebarsTemplateDelegate }> = {
+const welcome: Record<Locale, TemplateSet> = {
   ar: {
     subject: Handlebars.compile('مرحبًا بك في بكداش'),
     body: Handlebars.compile(
@@ -118,6 +125,41 @@ const welcome: Record<Locale, { subject: HandlebarsTemplateDelegate; body: Handl
       'Hello {{fullName}},\n\n' +
         'Your bkdash account has been created. You can now sign in and' +
         'start using the service.',
+    ),
+  },
+};
+
+/**
+ * Sent when staff approve a self-registered customer (M4.3,
+ * `sales.customer.approved.v1`). No parameters: the message says the account
+ * is approved and what it can do now, and 11-notification.md keeps
+ * persisted params to what the email shows.
+ */
+const customerApproved: Record<Locale, TemplateSet> = {
+  ar: {
+    subject: Handlebars.compile('\u062a\u0645 \u0627\u0639\u062a\u0645\u0627\u062f \u062d\u0633\u0627\u0628\u0643 \u0641\u064a \u0628\u0643\u062f\u0627\u0634'),
+    body: Handlebars.compile(
+      '<p>\u0645\u0631\u062d\u0628\u064b\u0627\u060c</p>' +
+        '<p>\u062a\u0645 \u0627\u0639\u062a\u0645\u0627\u062f \u062d\u0633\u0627\u0628\u0643 \u0643\u0639\u0645\u064a\u0644 \u0641\u064a \u0646\u0638\u0627\u0645 \u0628\u0643\u062f\u0627\u0634. \u064a\u0645\u0643\u0646\u0643 \u0627\u0644\u0622\u0646 \u062a\u0633\u062c\u064a\u0644 \u0627\u0644\u062f\u062e\u0648\u0644\u060c' +
+        '\u0648\u0627\u0644\u0627\u0637\u0644\u0627\u0639 \u0639\u0644\u0649 \u0623\u0633\u0639\u0627\u0631\u0643\u060c \u0648\u0625\u0646\u0634\u0627\u0621 \u0637\u0644\u0628\u0627\u062a\u0643.</p>',
+    ),
+    text: Handlebars.compile(
+      '\u0645\u0631\u062d\u0628\u064b\u0627\u060c\n\n' +
+        '\u062a\u0645 \u0627\u0639\u062a\u0645\u0627\u062f \u062d\u0633\u0627\u0628\u0643 \u0643\u0639\u0645\u064a\u0644 \u0641\u064a \u0646\u0638\u0627\u0645 \u0628\u0643\u062f\u0627\u0634. \u064a\u0645\u0643\u0646\u0643 \u0627\u0644\u0622\u0646 \u062a\u0633\u062c\u064a\u0644 \u0627\u0644\u062f\u062e\u0648\u0644\u060c' +
+        '\u0648\u0627\u0644\u0627\u0637\u0644\u0627\u0639 \u0639\u0644\u0649 \u0623\u0633\u0639\u0627\u0631\u0643\u060c \u0648\u0625\u0646\u0634\u0627\u0621 \u0637\u0644\u0628\u0627\u062a\u0643.',
+    ),
+  },
+  en: {
+    subject: Handlebars.compile('Your bkdash account is approved'),
+    body: Handlebars.compile(
+      '<p>Hello,</p>' +
+        '<p>Your customer account has been approved. You can now sign in,' +
+        'see your prices and place orders.</p>',
+    ),
+    text: Handlebars.compile(
+      'Hello,\n\n' +
+        'Your customer account has been approved. You can now sign in,' +
+        'see your prices and place orders.',
     ),
   },
 };
@@ -162,6 +204,14 @@ function asWelcomeParams(
   return { fullName };
 }
 
+/** CUSTOMER_APPROVED shows no caller data: nothing to validate, nothing used. */
+function asCustomerApprovedParams(
+  _params: Record<string, unknown>,
+  _template: TemplateName,
+): Record<string, never> {
+  return {};
+}
+
 /**
  * Renders one notification email. Throws a `RangeError` on an unknown
  * template and `TypeError` on missing/ill-typed parameters, so a bad row
@@ -176,15 +226,20 @@ export function renderNotification(
     throw new RangeError(`Unknown notification template: ${template}`);
   }
 
-  const set = template === 'OTP_LOGIN' ? otpLogin : welcome;
-  const chosen = set[locale];
+  const sets: Record<TemplateName, Record<Locale, TemplateSet>> = {
+    OTP_LOGIN: otpLogin,
+    WELCOME: welcome,
+    CUSTOMER_APPROVED: customerApproved,
+  };
+  const chosen = sets[template][locale];
   const rtl = locale === 'ar';
   const dir = rtl ? 'rtl' : 'ltr';
-
-  const inner =
+  const values =
     template === 'OTP_LOGIN'
-      ? chosen.body(asOtpLoginParams(params, template))
-      : chosen.body(asWelcomeParams(params, template));
+      ? asOtpLoginParams(params, template)
+      : template === 'WELCOME'
+        ? asWelcomeParams(params, template)
+        : asCustomerApprovedParams(params, template);
 
   return {
     subject: chosen.subject({}).trim(),
@@ -192,12 +247,9 @@ export function renderNotification(
       dir,
       lang: locale,
       rtl,
-      inner,
+      inner: chosen.body(values),
       footer: footers[locale],
     }),
-    text:
-      template === 'OTP_LOGIN'
-        ? (chosen.text(asOtpLoginParams(params, template)) as string).trim()
-        : (chosen.text(asWelcomeParams(params, template)) as string).trim(),
+    text: (chosen.text(values) as string).trim(),
   };
 }

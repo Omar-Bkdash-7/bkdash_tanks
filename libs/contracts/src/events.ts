@@ -396,3 +396,25 @@ export const productionFuelUsageVoidedDataSchema = z
 export type ProductionFuelUsageVoidedData = z.infer<
   typeof productionFuelUsageVoidedDataSchema
 >;
+
+/**
+ * Staff approved a self-registered customer (M4.3, 08-sales.md rule 6) —
+ * consumer: notification, which sends the approval email. `userId` and
+ * `email` are the auth account the customer is linked to; `locale` is the
+ * language the staff member approved in, because the customer's own locale
+ * lives in auth and is not copied here.
+ */
+export const SALES_CUSTOMER_APPROVED_EVENT = 'sales.customer.approved.v1';
+
+export const salesCustomerApprovedDataSchema = z
+  .object({
+    customerId: z.uuid(),
+    userId: z.uuid(),
+    email: z.string().max(254),
+    locale: z.enum(['ar', 'en']),
+  })
+  .strict();
+
+export type SalesCustomerApprovedData = z.infer<
+  typeof salesCustomerApprovedDataSchema
+>;
