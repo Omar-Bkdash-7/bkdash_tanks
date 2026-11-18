@@ -1,10 +1,14 @@
 import {
+  parseCustomerApproveMessage,
   parseCustomerCreateMessage,
   parseCustomerGetMessage,
+  parseCustomerMergeMessage,
   parseCustomersListMessage,
   parseCustomerUpdateMessage,
+  type CustomerApproveResponse,
   type CustomerCreateResponse,
   type CustomerGetResponse,
+  type CustomerMergeResponse,
   type CustomersListResponse,
   type CustomerUpdateResponse,
 } from '@bkdash/contracts';
@@ -36,5 +40,13 @@ export class CustomerRpcHandlers {
 
   async handleList(raw: unknown): Promise<CustomersListResponse> {
     return this.customers.list(parseCustomersListMessage(raw));
+  }
+
+  async handleApprove(raw: unknown): Promise<CustomerApproveResponse> {
+    return this.customers.approve(parseCustomerApproveMessage(raw));
+  }
+
+  async handleMerge(raw: unknown): Promise<CustomerMergeResponse> {
+    return this.customers.merge(parseCustomerMergeMessage(raw));
   }
 }

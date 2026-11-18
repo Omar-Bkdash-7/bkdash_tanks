@@ -4,8 +4,27 @@ import { renderNotification, TEMPLATE_NAMES } from './templates.js';
 const otpParams = { code: '483920', ttlMinutes: 5 };
 
 describe('renderNotification', () => {
-  it('exposes exactly the two templates of the task', () => {
-    expect([...TEMPLATE_NAMES]).toEqual(['OTP_LOGIN', 'WELCOME']);
+  it('exposes exactly the templates of the tasks', () => {
+    expect([...TEMPLATE_NAMES]).toEqual([
+      'OTP_LOGIN',
+      'WELCOME',
+      'CUSTOMER_APPROVED',
+    ]);
+  });
+
+  it('renders CUSTOMER_APPROVED in both languages without caller data', () => {
+    const ar = renderNotification('CUSTOMER_APPROVED', 'ar', {
+      customerId: '0190f0aa-0000-7000-8000-0000000000ee',
+    });
+    expect(ar.subject).toBe('\u062a\u0645 \u0627\u0639\u062a\u0645\u0627\u062f \u062d\u0633\u0627\u0628\u0643 \u0641\u064a \u0628\u0643\u062f\u0627\u0634');
+    expect(ar.html).toContain('<html dir="rtl" lang="ar">');
+    // The customer id is persisted for review, never rendered.
+    expect(ar.html).not.toContain('0190f0aa');
+
+    const en = renderNotification('CUSTOMER_APPROVED', 'en', {});
+    expect(en.subject).toBe('Your bkdash account is approved');
+    expect(en.html).toContain('<html dir="ltr" lang="en">');
+    expect(en.text).toContain('place orders');
   });
 
   it('renders OTP_LOGIN in Arabic as an RTL document carrying the code', () => {

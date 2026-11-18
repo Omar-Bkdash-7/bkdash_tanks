@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { OutboxService } from '@bkdash/outbox';
 import { startPostgres, type StartedPostgres } from '@bkdash/testing';
 
 import { PrismaModule } from '../src/prisma/prisma.module.js';
@@ -47,7 +48,7 @@ describe('sales customers (integration)', () => {
     app = moduleRef.createNestApplication();
     await app.init();
     prisma = app.get(PrismaService);
-    customers = new CustomerService({ prisma });
+    customers = new CustomerService({ prisma, outbox: new OutboxService() });
 
     const retail = await prisma.priceList.create({
       data: { code: 'RETAIL', name: 'Retail', isDefault: true },

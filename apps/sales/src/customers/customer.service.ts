@@ -1,14 +1,22 @@
-import type {
-  CustomerCreateMessage,
-  CustomerCreateResponse,
-  CustomerGetMessage,
-  CustomerGetResponse,
-  CustomerSnapshot,
-  CustomerUpdateMessage,
-  CustomerUpdateResponse,
-  CustomersListMessage,
-  CustomersListResponse,
+import {
+  SALES_CUSTOMER_APPROVED_EVENT,
+  makeEventEnvelope,
+  newEventId,
+  type CustomerApproveMessage,
+  type CustomerApproveResponse,
+  type CustomerCreateMessage,
+  type CustomerCreateResponse,
+  type CustomerGetMessage,
+  type CustomerGetResponse,
+  type CustomerMergeMessage,
+  type CustomerMergeResponse,
+  type CustomerSnapshot,
+  type CustomerUpdateMessage,
+  type CustomerUpdateResponse,
+  type CustomersListMessage,
+  type CustomersListResponse,
 } from '@bkdash/contracts';
+import type { OutboxService } from '@bkdash/outbox';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { recordAudit, sameDecimal } from '../audit/audit-trail.js';
@@ -76,9 +84,11 @@ function toSnapshot(row: CustomerRow): CustomerSnapshot {
 
 export class CustomerService {
   private readonly prisma: PrismaService;
+  private readonly outbox: OutboxService;
 
-  constructor(options: { prisma: PrismaService }) {
+  constructor(options: { prisma: PrismaService; outbox: OutboxService }) {
     this.prisma = options.prisma;
+    this.outbox = options.outbox;
   }
 
   private async priceListExists(priceListId: string): Promise<boolean> {
@@ -245,6 +255,154 @@ export class CustomerService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Staff approval of a self-registered customer (M4.3, rule 6): the type and
+   * the price list are the decision, the status becomes ACTIVE, and the
+   * approval email is published through the outbox in the same transaction.
+   *
+   * A customer without an account is not waiting for approval
+   * (`not_registered`), and a MERGED tombstone is never approved.
+   * Re-approving an ACTIVE customer updates the type/list but publishes no
+   * second email — the transition is what the customer is told about.
+   */
+  async approve(
+    message: CustomerApproveMessage,
+  ): Promise<CustomerApproveResponse> {
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: message.customerId },
+    });
+    if (existing === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (existing.status === 'MERGED') {
+      return { ok: false, reason: 'merged_customer' };
+    }
+    if (existing.userId === null) {
+      return { ok: false, reason: 'not_registered' };
+    }
+    if (
+      message.priceListId !== undefined &&
+      !(await this.priceListExists(message.priceListId))
+    ) {
+      return { ok: false, reason: 'unknown_price_list' };
+    }
+
+    const wasActive = existing.status === 'ACTIVE';
+    const priceListChanged =
+      message.priceListId !== undefined &&
+      message.priceListId !== existing.priceListId;
+    const customer = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({
+        where: { id: message.customerId },
+        data: {
+          type: message.type,
+          status: 'ACTIVE',
+          ...(message.priceListId === undefined
+            ? {}
+            : { priceListId: message.priceListId }),
+          updatedBy: message.actor.userId,
+        },
+      });
+
+      // Choosing the price list is a price decision, so it is audited with
+      // the credit limit of M4.2.
+      if (priceListChanged) {
+        await recordAudit(tx, {
+          entityType: 'Customer',
+          entityId: updated.id,
+          action: 'UPDATE',
+          changes: {
+            priceListId: [existing.priceListId, message.priceListId],
+          },
+          actorId: message.actor.userId,
+        });
+      }
+
+      if (!wasActive && updated.userId !== null && updated.email !== null) {
+        await this.outbox.add(
+          tx,
+          makeEventEnvelope({
+            type: SALES_CUSTOMER_APPROVED_EVENT,
+            version: 1,
+            producer: 'sales',
+            occurredAt: new Date().toISOString(),
+            correlationId: newEventId(),
+            actor: { userId: message.actor.userId },
+            data: {
+              customerId: updated.id,
+              userId: updated.userId,
+              email: updated.email,
+              locale: message.locale,
+            },
+          }),
+          { aggregateType: 'Customer', aggregateId: updated.id },
+        );
+      }
+      return updated;
+    });
+    return { ok: true, customer: toSnapshot(customer) };
+  }
+
+  /**
+   * Merge a self-registered customer into an existing one (rule 6). The
+   * account moves to the target, the source becomes a `MERGED` tombstone
+   * pointing at it, and `userId` is cleared there — so exactly one active
+   * record is linked to the account (`customers.user_id` is unique).
+   */
+  async merge(
+    message: CustomerMergeMessage,
+  ): Promise<CustomerMergeResponse> {
+    if (message.customerId === message.intoCustomerId) {
+      return { ok: false, reason: 'self_merge' };
+    }
+    const [source, target] = await Promise.all([
+      this.prisma.customer.findUnique({ where: { id: message.customerId } }),
+      this.prisma.customer.findUnique({
+        where: { id: message.intoCustomerId },
+      }),
+    ]);
+    if (source === null || target === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (source.status === 'MERGED') {
+      return { ok: false, reason: 'merged_customer' };
+    }
+    if (target.status === 'MERGED') {
+      return { ok: false, reason: 'target_not_available' };
+    }
+    if (source.userId === null) {
+      return { ok: false, reason: 'not_registered' };
+    }
+    if (target.userId !== null && target.userId !== source.userId) {
+      return { ok: false, reason: 'target_has_user' };
+    }
+
+    const userId = source.userId;
+    const { customer, merged } = await this.prisma.$transaction(async (tx) => {
+      // Clear the source first: `customers.user_id` is unique, so the two
+      // updates cannot be one statement.
+      const mergedRow = await tx.customer.update({
+        where: { id: source.id },
+        data: {
+          userId: null,
+          status: 'MERGED',
+          mergedIntoId: target.id,
+          updatedBy: message.actor.userId,
+        },
+      });
+      const targetRow = await tx.customer.update({
+        where: { id: target.id },
+        data: { userId, updatedBy: message.actor.userId },
+      });
+      return { customer: targetRow, merged: mergedRow };
+    });
+    return {
+      ok: true,
+      customer: toSnapshot(customer),
+      merged: toSnapshot(merged),
+    };
   }
 
   async get(message: CustomerGetMessage): Promise<CustomerGetResponse> {

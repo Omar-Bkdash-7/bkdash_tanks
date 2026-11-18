@@ -1,9 +1,14 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { LOGGER } from '@bkdash/common';
 import {
+  AUTH_USER_REGISTERED_EVENT,
+  AUTH_USER_STATUS_CHANGED_EVENT,
+  INVENTORY_ITEM_CHANGED_EVENT,
+  SALES_CUSTOMERS_APPROVE_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
   SALES_CUSTOMERS_GET_RPC,
   SALES_CUSTOMERS_LIST_RPC,
+  SALES_CUSTOMERS_MERGE_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
   SALES_PRICE_LISTS_CREATE_RPC,
   SALES_PRICE_LISTS_GET_RPC,
@@ -13,19 +18,22 @@ import {
   SALES_PRICE_LISTS_UPSERT_ITEM_RPC,
 } from '@bkdash/contracts';
 import {
+  EventPublisher,
   RpcClient,
   RpcServer,
   setupTopology,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
+import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CustomerService } from '../customers/customer.service.js';
 import { PriceListService } from '../pricing/price-lists.service.js';
 import { InventoryPriceItemsResolver } from '../pricing/items-resolver.js';
 import { ItemChangedConsumer } from '../consumers/item-changed.consumer.js';
+import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
 import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
 
@@ -36,15 +44,18 @@ export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
  * Runs the sales service's queues for the lifetime of the app:
  *
  * - customers (M4.2): create, update, get, list;
+ * - accounts (M4.3): approve a self-registered customer, merge it into an
+ *   existing one;
  * - price lists (M4.2): create, update, get, list, item upsert and item
  *   removal.
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
- * inventory's, not the caller's. On the events side the service only CONSUMES
- * `inventory.item.changed` (the snapshot refresh); sales publishes nothing
- * yet — its first event is `sales.order.requested` (M4.4), which adds the
- * outbox worker the way M3.3 did for production.
+ * inventory's, not the caller's. On the events side the service consumes
+ * `inventory.item.changed` (the snapshot refresh) and auth's
+ * `user.registered` / `user.status-changed` (the account link, M4.3), and
+ * publishes `sales.customer.approved` through the transactional outbox — its
+ * first event, so the outbox worker joins the runner here.
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e and unit tests) stay legitimate, the inventory/M1.4 pattern.
@@ -53,9 +64,10 @@ export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
 export class SalesRpcRunner {
   private connection?: ChannelModel;
   private channel?: Channel;
-  private eventsChannel?: Channel;
+  private eventsChannel?: ConfirmChannel;
   private consumerTags: string[] = [];
   private rpcClient?: RpcClient;
+  private outboxWorker?: OutboxWorker;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -82,8 +94,9 @@ export class SalesRpcRunner {
     this.rpcClient = rpcClient;
     const items = new InventoryPriceItemsResolver({ client: rpcClient });
 
+    const outbox = new OutboxService();
     const customers = new CustomerRpcHandlers(
-      new CustomerService({ prisma: this.prisma }),
+      new CustomerService({ prisma: this.prisma, outbox }),
     );
     const priceLists = new PriceListRpcHandlers(
       new PriceListService({ prisma: this.prisma, items }),
@@ -97,6 +110,8 @@ export class SalesRpcRunner {
       [SALES_CUSTOMERS_UPDATE_RPC, (raw) => customers.handleUpdate(raw)],
       [SALES_CUSTOMERS_GET_RPC, (raw) => customers.handleGet(raw)],
       [SALES_CUSTOMERS_LIST_RPC, (raw) => customers.handleList(raw)],
+      [SALES_CUSTOMERS_APPROVE_RPC, (raw) => customers.handleApprove(raw)],
+      [SALES_CUSTOMERS_MERGE_RPC, (raw) => customers.handleMerge(raw)],
       [SALES_PRICE_LISTS_CREATE_RPC, (raw) => priceLists.handleCreate(raw)],
       [SALES_PRICE_LISTS_UPDATE_RPC, (raw) => priceLists.handleUpdate(raw)],
       [SALES_PRICE_LISTS_GET_RPC, (raw) => priceLists.handleGet(raw)],
@@ -114,9 +129,10 @@ export class SalesRpcRunner {
       this.consumerTags.push(await server.serve(name, handler));
     }
 
-    // The catalogue side: assert the exchange and bind `sales.inventory` to
-    // inventory's item changes. Publishing is not wired yet (M4.4).
-    this.eventsChannel = await this.connection.createChannel();
+    // The events side: assert the exchange and both consumer bindings, then
+    // publish due outbox rows on a CONFIRM channel so a row resolves only
+    // after the broker confirms it.
+    this.eventsChannel = await this.connection.createConfirmChannel();
     this.eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'sales.events.channel_error');
     });
@@ -125,14 +141,42 @@ export class SalesRpcRunner {
         {
           consumer: 'sales',
           producer: 'inventory',
-          patterns: [...ItemChangedConsumer.patterns],
+          patterns: [INVENTORY_ITEM_CHANGED_EVENT],
+        },
+        {
+          consumer: 'sales',
+          producer: 'auth',
+          patterns: [AUTH_USER_REGISTERED_EVENT, AUTH_USER_STATUS_CHANGED_EVENT],
         },
       ],
     });
     const itemChanged = new ItemChangedConsumer(this.channel, {
       client: this.prisma,
     });
+    const authEvents = new AuthEventsConsumer(this.channel, {
+      client: this.prisma,
+    });
     this.consumerTags.push(await itemChanged.start());
+    this.consumerTags.push(await authEvents.start());
+
+    const publisher = new EventPublisher({ channel: this.eventsChannel });
+    this.outboxWorker = new OutboxWorker({
+      client: this.prisma,
+      publisher,
+      ...(this.logger
+        ? {
+            onError: (error: unknown) => {
+              this.logger?.error(
+                {
+                  err: error instanceof Error ? error.message : String(error),
+                },
+                'sales.outbox.worker_error',
+              );
+            },
+          }
+        : {}),
+    });
+    this.outboxWorker.start();
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
@@ -145,6 +189,8 @@ export class SalesRpcRunner {
       await this.channel?.cancel(tag).catch(() => undefined);
     }
     this.consumerTags = [];
+    await this.outboxWorker?.stop().catch(() => undefined);
+    this.outboxWorker = undefined;
     await this.rpcClient?.stop().catch(() => undefined);
     this.rpcClient = undefined;
     // A channel killed by the broker never settles its close promise — cap it

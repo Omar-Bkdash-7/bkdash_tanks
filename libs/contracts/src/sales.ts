@@ -17,6 +17,8 @@ export const SALES_CUSTOMERS_CREATE_RPC = 'sales.customers.create';
 export const SALES_CUSTOMERS_UPDATE_RPC = 'sales.customers.update';
 export const SALES_CUSTOMERS_GET_RPC = 'sales.customers.get';
 export const SALES_CUSTOMERS_LIST_RPC = 'sales.customers.list';
+export const SALES_CUSTOMERS_APPROVE_RPC = 'sales.customers.approve';
+export const SALES_CUSTOMERS_MERGE_RPC = 'sales.customers.merge';
 export const SALES_PRICE_LISTS_CREATE_RPC = 'sales.price-lists.create';
 export const SALES_PRICE_LISTS_UPDATE_RPC = 'sales.price-lists.update';
 export const SALES_PRICE_LISTS_GET_RPC = 'sales.price-lists.get';
@@ -193,6 +195,86 @@ export const customerGetResponseSchema = z.union([
 ]);
 
 export type CustomerGetResponse = z.infer<typeof customerGetResponseSchema>;
+
+/**
+ * Staff approval of a self-registered customer (M4.3, 08-sales.md rule 6):
+ * the type and the price list are the staff member's decision, and the
+ * account behind the customer is what makes the approval meaningful — a
+ * customer without a `userId` is not waiting for one (`not_registered`).
+ * `locale` is the language of the approval email.
+ */
+export const customerApproveMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    type: customerTypeSchema,
+    priceListId: z.uuid().optional(),
+    locale: z.enum(['ar', 'en']).default('ar'),
+  })
+  .strict();
+
+export type CustomerApproveMessage = z.infer<
+  typeof customerApproveMessageSchema
+>;
+
+export const customerApproveResponseSchema = z.union([
+  z.object({ ok: z.literal(true), customer: customerSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'merged_customer',
+        'unknown_price_list',
+        'not_registered',
+      ]),
+    })
+    .strict(),
+]);
+
+export type CustomerApproveResponse = z.infer<
+  typeof customerApproveResponseSchema
+>;
+
+/**
+ * Merge a self-registered customer into an existing one (rule 6): the
+ * `userId` moves to the target, the source stays as a `MERGED` tombstone
+ * pointing at it, and only one active record keeps the account.
+ */
+export const customerMergeMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    intoCustomerId: z.uuid(),
+  })
+  .strict();
+
+export type CustomerMergeMessage = z.infer<typeof customerMergeMessageSchema>;
+
+export const customerMergeResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      customer: customerSnapshotSchema,
+      merged: customerSnapshotSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'self_merge',
+        'merged_customer',
+        'not_registered',
+        'target_not_available',
+        'target_has_user',
+      ]),
+    })
+    .strict(),
+]);
+
+export type CustomerMergeResponse = z.infer<typeof customerMergeResponseSchema>;
 
 export const customersListMessageSchema = z
   .object({
@@ -452,6 +534,18 @@ export function parseCustomersListMessage(
   value: unknown,
 ): CustomersListMessage {
   return customersListMessageSchema.parse(value);
+}
+
+export function parseCustomerApproveMessage(
+  value: unknown,
+): CustomerApproveMessage {
+  return customerApproveMessageSchema.parse(value);
+}
+
+export function parseCustomerMergeMessage(
+  value: unknown,
+): CustomerMergeMessage {
+  return customerMergeMessageSchema.parse(value);
 }
 
 export function parsePriceListCreateMessage(
