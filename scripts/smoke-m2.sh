@@ -120,7 +120,7 @@ while :; do
 done
 CODE="$(
   curl -sS "$MAILPIT_URL/api/v1/message/$MESSAGE_ID" |
-    grep -oE 'code is: *[0-9]{4,10}' | grep -oE '[0-9]{4,10}' | head -1 || true
+    grep -oE '[0-9]{6}' | head -1 || true
 )"
 if [ -z "$CODE" ]; then die "the Mailpit message carried no login code"; fi
 echo "   code read (${#CODE} digits)"
