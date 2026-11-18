@@ -49,6 +49,9 @@ import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
 /** The RabbitMQ URL serving the `sales.*` queues (optional → brokerless). */
 export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
 
+/** `FACTORY_TIMEZONE` from the validated env (the order-date calendar). */
+export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
+
 /**
  * Runs the sales service's queues for the lifetime of the app:
  *
@@ -84,12 +87,20 @@ export class SalesRpcRunner {
     private readonly prisma: PrismaService,
     @Optional() @Inject(SALES_RPC_RABBIT_URL)
     private readonly rabbitUrl?: string,
+    @Optional() @Inject(SALES_FACTORY_TIMEZONE)
+    private readonly timeZone?: string,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
     if (!this.rabbitUrl) {
       return; // Brokerless boot.
+    }
+    // An order without a date takes the factory's calendar day; booting
+    // without the configured time zone would mean guessing it.
+    const timeZone = this.timeZone;
+    if (!timeZone) {
+      throw new Error('sales: FACTORY_TIMEZONE is not configured');
     }
     this.connection = await amqp.connect(this.rabbitUrl);
     this.connection.on('error', (err: Error) => {
@@ -114,7 +125,12 @@ export class SalesRpcRunner {
     );
     const orderItems = new InventoryOrderItemsResolver({ client: rpcClient });
     const orders = new OrderRpcHandlers(
-      new OrderService({ prisma: this.prisma, outbox, items: orderItems }),
+      new OrderService({
+        prisma: this.prisma,
+        outbox,
+        items: orderItems,
+        timeZone,
+      }),
     );
 
     const server = new RpcServer(this.channel);

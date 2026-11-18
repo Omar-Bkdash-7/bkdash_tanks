@@ -18,7 +18,7 @@ import {
   type OrdersListMessage,
   type OrdersListResponse,
 } from '@bkdash/contracts';
-import { formatDocNo, nextDocNo } from '@bkdash/common';
+import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
 import { Money, getMoneyConfiguration, toBase } from '@bkdash/money';
 import type { OutboxService } from '@bkdash/outbox';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -55,15 +55,24 @@ export class OrderService {
   private readonly prisma: PrismaService;
   private readonly outbox: OutboxService;
   private readonly items: OrderItemsResolver;
+  /** `FACTORY_TIMEZONE`: the calendar a default order date is taken from. */
+  private readonly timeZone: string;
+  private readonly now: () => Date;
 
   constructor(deps: {
     prisma: PrismaService;
     outbox: OutboxService;
     items: OrderItemsResolver;
+    /** From the validated env — never assumed, never UTC-by-default. */
+    timeZone: string;
+    /** Test seam for "what day is it in the factory". */
+    now?: () => Date;
   }) {
     this.prisma = deps.prisma;
     this.outbox = deps.outbox;
     this.items = deps.items;
+    this.timeZone = deps.timeZone;
+    this.now = deps.now ?? (() => new Date());
   }
 
   async create(message: OrderCreateMessage): Promise<OrderCreateResponse> {
@@ -189,8 +198,11 @@ export class OrderService {
       currencies.base,
     ).toString();
 
+    // Without an explicit date the order belongs to the factory's calendar
+    // day: `new Date().toISOString().slice(0, 10)` is the UTC day, which in
+    // Damascus (UTC+3) is still yesterday between midnight and 03:00.
     const orderDate = businessDateOf(
-      message.orderDate ?? new Date().toISOString().slice(0, 10),
+      message.orderDate ?? businessDate(this.timeZone, this.now()),
     );
     const status = message.source === 'CUSTOMER_APP' ? 'REQUESTED' : 'DRAFT';
 
