@@ -2,8 +2,10 @@ import {
   INVENTORY_MOVEMENTS_APPLIED_EVENT,
   INVENTORY_MOVEMENTS_REJECTED_EVENT,
   PRODUCTION_RUN_COMPLETED_EVENT,
+  PRODUCTION_RUN_REVERSED_EVENT,
   makeEventEnvelope,
   productionRunCompletedDataSchema,
+  productionRunReversedDataSchema,
   type EventEnvelope,
 } from '@bkdash/contracts';
 import {
@@ -55,6 +57,13 @@ const SAVEPOINT = 'production_run_movements';
  * event id for the same run stops at the engine's idempotency keys, which is
  * why `seq` numbers the run's whole movement list (materials, then outputs)
  * rather than giving every line `seq: 1`.
+ *
+ * `production.run.reversed.v1` (M3.5, rule 4) reverses every movement the run
+ * raised: the engine reads the originals and writes the negation at the
+ * originals' cost, with `reversalOfId` pointing back. A refused reversal (the
+ * produced stock was consumed) answers `rejected` and leaves the ledger as it
+ * was; the run's status is already REVERSED on production's side, so the two
+ * sides can be brought back together by re-sending.
  */
 export class ProductionRunConsumer extends IdempotentConsumer {
   private readonly engine: StockEngine;
@@ -81,8 +90,13 @@ export class ProductionRunConsumer extends IdempotentConsumer {
     envelope: EventEnvelope,
   ): Promise<void> {
     const client = tx as unknown as Prisma.TransactionClient;
-    const data = productionRunCompletedDataSchema.parse(envelope.data);
 
+    if (envelope.type === PRODUCTION_RUN_REVERSED_EVENT) {
+      await this.applyReversal(tx, client, envelope);
+      return;
+    }
+
+    const data = productionRunCompletedDataSchema.parse(envelope.data);
     const applied = await this.applyMovements(tx, client, data, envelope);
     if (applied === null || applied.length === 0) {
       // Refused (the rejection is already written), or every key already
@@ -90,7 +104,70 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       return;
     }
 
-    await this.publishApplied(client, data.runId, applied, envelope);
+    // The value ADDED to stock: what the outputs are worth (the consumption
+    // lines carry the negative side of the same cost).
+    const total = applied
+      .filter((movement) => movement.type === 'PRODUCTION_OUTPUT')
+      .reduce((sum, movement) => sum.plus(movement.valueBase), new Decimal(0));
+    await this.publishApplied(client, data.runId, applied, total, envelope);
+  }
+
+  /** Rule 4: every original movement of the run, reversed one by one. */
+  private async applyReversal(
+    raw: RawSqlClient,
+    tx: Prisma.TransactionClient,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const data = productionRunReversedDataSchema.parse(envelope.data);
+    const originals = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id
+         FROM stock_movements
+        WHERE source_type = 'PRODUCTION_RUN'
+          AND source_id = $1::uuid
+          AND reversal_of_id IS NULL
+        ORDER BY id`,
+      data.runId,
+    );
+    if (originals.length === 0) {
+      return; // A run inventory never applied has nothing to take back.
+    }
+
+    await raw.$executeRawUnsafe(`SAVEPOINT ${SAVEPOINT}`);
+    let result;
+    try {
+      result = await this.engine.apply(
+        tx,
+        originals.map((original, index) => ({
+          // The original dictates item, type, sign and cost. The line id is
+          // the original's id, so each reversal of a run has its own key.
+          itemId: original.id,
+          type: 'PRODUCTION_CONSUME' as const,
+          sourceType: 'PRODUCTION_RUN' as const,
+          sourceId: data.runId,
+          sourceLineId: original.id,
+          seq: index + 1,
+          businessDate: new Date().toISOString().slice(0, 10),
+          reversalOfId: original.id,
+        })),
+      );
+      await raw.$executeRawUnsafe(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+    } catch (error) {
+      await raw.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`);
+      if (error instanceof InsufficientStockError) {
+        await this.publishRejected(tx, data.runId, error, envelope);
+        return;
+      }
+      throw error;
+    }
+
+    if (result.applied.length === 0) {
+      return;
+    }
+    const net = result.applied.reduce(
+      (sum, movement) => sum.plus(movement.valueBase),
+      new Decimal(0),
+    );
+    await this.publishApplied(tx, data.runId, result.applied, net, envelope);
   }
 
   /**
@@ -160,6 +237,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
     tx: Prisma.TransactionClient,
     runId: string,
     applied: readonly AppliedMovement[],
+    totalValueBase: Decimal,
     envelope: EventEnvelope,
   ): Promise<void> {
     const lines = applied.map((movement) => ({
@@ -171,12 +249,6 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       unitCostBase: movement.unitCostBase,
       valueBase: movement.valueBase,
     }));
-    // The value ADDED to stock: what the outputs are worth (the consumption
-    // lines carry the negative side of the same cost).
-    const total = applied
-      .filter((movement) => movement.type === 'PRODUCTION_OUTPUT')
-      .reduce((sum, movement) => sum.plus(movement.valueBase), new Decimal(0));
-
     await this.outbox.add(
       tx,
       makeEventEnvelope({
@@ -191,7 +263,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
           sourceType: 'PRODUCTION_RUN',
           sourceId: runId,
           lines,
-          totalValueBase: total.toString(),
+          totalValueBase: totalValueBase.toString(),
         },
       }),
       { aggregateType: 'StockMovement', aggregateId: runId },
@@ -225,5 +297,8 @@ export class ProductionRunConsumer extends IdempotentConsumer {
   }
 
   /** The patterns this queue is bound to (the runner sets the topology). */
-  static readonly patterns = [PRODUCTION_RUN_COMPLETED_EVENT] as const;
+  static readonly patterns = [
+    PRODUCTION_RUN_COMPLETED_EVENT,
+    PRODUCTION_RUN_REVERSED_EVENT,
+  ] as const;
 }

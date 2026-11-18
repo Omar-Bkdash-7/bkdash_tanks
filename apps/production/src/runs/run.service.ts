@@ -1,5 +1,6 @@
 import {
   PRODUCTION_RUN_COMPLETED_EVENT,
+  PRODUCTION_RUN_REVERSED_EVENT,
   makeEventEnvelope,
   newEventId,
   type RunCancelMessage,
@@ -12,6 +13,10 @@ import {
   type RunGetResponse,
   type RunMaterialInput,
   type RunOutputInput,
+  type RunResendMessage,
+  type RunResendResponse,
+  type RunReverseMessage,
+  type RunReverseResponse,
   type RunSnapshot,
   type RunStartMessage,
   type RunStartResponse,
@@ -509,36 +514,7 @@ export class RunService {
 
       // The one transaction: the run's new state and its event commit
       // together (13-flows.md). inventory reads the weights, not the recipe.
-      await this.outbox.add(
-        tx,
-        makeEventEnvelope({
-          type: PRODUCTION_RUN_COMPLETED_EVENT,
-          version: 1,
-          producer: 'production',
-          occurredAt: completedAt.toISOString(),
-          correlationId: newEventId(),
-          actor: { userId: message.actor.userId },
-          data: {
-            runId: run.id,
-            businessDate: isoDate(businessDate ?? completedAt),
-            materials: run.materials.map((material) => ({
-              materialItemId: material.materialItemId,
-              actualQty: material.actualQty.toString(),
-            })),
-            outputs: run.outputs.map((output) => ({
-              itemId: output.itemId,
-              goodQty: output.goodQty.toString(),
-              rejectQty: output.rejectQty.toString(),
-              allocationWeight:
-                output.allocationWeight === null
-                  ? '0'
-                  : output.allocationWeight.toString(),
-            })),
-            extraCostBase: run.extraCostBase.toString(),
-          },
-        }),
-        { aggregateType: 'ProductionRun', aggregateId: run.id },
-      );
+      await this.publishCompleted(tx, run, message.actor.userId, completedAt);
 
       return { ok: true as const };
     });
@@ -579,6 +555,116 @@ export class RunService {
           ...(message.reason === undefined ? {} : { reason: message.reason }),
         },
       });
+      return { ok: true as const };
+    });
+
+    if (decision.ok === false) {
+      return decision;
+    }
+    return { ok: true, run: await this.snapshot(message.runId) };
+  }
+
+  /**
+   * Rule 3: re-send a rejected run. The event id is new, the MOVEMENT keys are
+   * not (`PRODUCTION_RUN:{runId}:{itemId}:{seq}`), so inventory applies only
+   * what is still missing — a partial attempt from an interrupted consumer is
+   * completed, not repeated.
+   */
+  async resend(message: RunResendMessage): Promise<RunResendResponse> {
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockRun(tx, message.runId);
+      if (locked === null) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      if (locked.status !== 'COMPLETED') {
+        return { ok: false as const, reason: 'not_resendable' as const };
+      }
+      if (
+        locked.inventoryStatus !== 'FAILED' &&
+        locked.inventoryStatus !== 'PENDING'
+      ) {
+        // APPLIED needs no re-send; NOT_REQUIRED never had movements.
+        return { ok: false as const, reason: 'not_resendable' as const };
+      }
+
+      const run = await tx.productionRun.findUniqueOrThrow({
+        where: { id: message.runId },
+        include: RUN_INCLUDE,
+      });
+      const occurredAt = new Date();
+      await tx.productionRun.update({
+        where: { id: run.id },
+        data: {
+          inventoryStatus: 'PENDING',
+          inventoryError: null,
+          version: run.version + 1,
+          updatedBy: message.actor.userId,
+        },
+      });
+      await this.publishCompleted(tx, run, message.actor.userId, occurredAt);
+      return { ok: true as const };
+    });
+
+    if (decision.ok === false) {
+      return decision;
+    }
+    return { ok: true, run: await this.snapshot(message.runId) };
+  }
+
+  /**
+   * Rule 4: undo a completed run that inventory applied. The costs and the
+   * quantities stay as they were; a second set of reversing movements (with
+   * `reversalOfId`) is what changes the stock, so the history of the run is
+   * never rewritten.
+   */
+  async reverse(message: RunReverseMessage): Promise<RunReverseResponse> {
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockRun(tx, message.runId);
+      if (locked === null) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      if (
+        locked.status !== 'COMPLETED' ||
+        locked.inventoryStatus !== 'APPLIED'
+      ) {
+        // Nothing is in stock to take back: a rejected run (FAILED) or one
+        // that never completed cannot be "reversed".
+        return { ok: false as const, reason: 'not_reversible' as const };
+      }
+
+      const reversedAt = new Date();
+      await tx.productionRun.update({
+        where: { id: message.runId },
+        data: {
+          status: 'REVERSED',
+          version: locked.version + 1,
+          updatedBy: message.actor.userId,
+        },
+      });
+      await tx.statusHistory.create({
+        data: {
+          entityType: 'ProductionRun',
+          entityId: message.runId,
+          fromStatus: 'COMPLETED',
+          toStatus: 'REVERSED',
+          actorId: message.actor.userId,
+          ...(message.reason === undefined ? {} : { reason: message.reason }),
+        },
+      });
+
+      await this.outbox.add(
+        tx,
+        makeEventEnvelope({
+          type: PRODUCTION_RUN_REVERSED_EVENT,
+          version: 1,
+          producer: 'production',
+          occurredAt: reversedAt.toISOString(),
+          correlationId: newEventId(),
+          actor: { userId: message.actor.userId },
+          data: { runId: message.runId },
+        }),
+        { aggregateType: 'ProductionRun', aggregateId: message.runId },
+      );
       return { ok: true as const };
     });
 
@@ -760,6 +846,45 @@ export class RunService {
     };
   }
 
+  /** The completion event's data, shared by completion and re-send. */
+  private async publishCompleted(
+    tx: Prisma.TransactionClient,
+    run: RunWithLines,
+    actorId: string,
+    occurredAt: Date,
+  ): Promise<void> {
+    await this.outbox.add(
+      tx,
+      makeEventEnvelope({
+        type: PRODUCTION_RUN_COMPLETED_EVENT,
+        version: 1,
+        producer: 'production',
+        occurredAt: occurredAt.toISOString(),
+        correlationId: newEventId(),
+        actor: { userId: actorId },
+        data: {
+          runId: run.id,
+          businessDate: isoDate(run.businessDate ?? occurredAt),
+          materials: run.materials.map((material) => ({
+            materialItemId: material.materialItemId,
+            actualQty: material.actualQty.toString(),
+          })),
+          outputs: run.outputs.map((output) => ({
+            itemId: output.itemId,
+            goodQty: output.goodQty.toString(),
+            rejectQty: output.rejectQty.toString(),
+            allocationWeight:
+              output.allocationWeight === null
+                ? '0'
+                : output.allocationWeight.toString(),
+          })),
+          extraCostBase: run.extraCostBase.toString(),
+        },
+      }),
+      { aggregateType: 'ProductionRun', aggregateId: run.id },
+    );
+  }
+
   private async snapshot(runId: string): Promise<RunSnapshot> {
     const run = await this.prisma.productionRun.findUniqueOrThrow({
       where: { id: runId },
@@ -775,19 +900,25 @@ export class RunService {
   ): Promise<{
     version: number;
     status: 'PLANNED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | 'REVERSED';
+    inventoryStatus: 'NOT_REQUIRED' | 'PENDING' | 'APPLIED' | 'FAILED';
   } | null> {
     const rows = await tx.$queryRawUnsafe<
       Array<{
         version: number;
         status: 'PLANNED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | 'REVERSED';
+        inventory_status: 'NOT_REQUIRED' | 'PENDING' | 'APPLIED' | 'FAILED';
       }>
     >(
-      'SELECT version, status FROM production_runs WHERE id = $1::uuid FOR UPDATE',
+      'SELECT version, status, inventory_status FROM production_runs WHERE id = $1::uuid FOR UPDATE',
       runId,
     );
     const row = rows[0];
     return row === undefined
       ? null
-      : { version: row.version, status: row.status };
+      : {
+          version: row.version,
+          status: row.status,
+          inventoryStatus: row.inventory_status,
+        };
   }
 }
