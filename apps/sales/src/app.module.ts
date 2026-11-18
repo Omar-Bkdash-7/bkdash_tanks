@@ -16,7 +16,11 @@ import {
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { PrismaModule } from './prisma/prisma.module.js';
-import { SALES_RPC_RABBIT_URL, SalesRpcRunner } from './rpc/sales-rpc.runner.js';
+import {
+  SALES_FACTORY_TIMEZONE,
+  SALES_RPC_RABBIT_URL,
+  SalesRpcRunner,
+} from './rpc/sales-rpc.runner.js';
 
 /**
  * The sales app (docs/tasks/m4.md M4.1/M4.2). `main.ts` validates the
@@ -50,10 +54,14 @@ export class AppModule implements NestModule {
     const prismaUrl = options.prismaUrl ?? process.env['DATABASE_URL'];
     if (prismaUrl) {
       imports.push(PrismaModule.forRoot({ url: prismaUrl }));
-      providers.push({
-        provide: SALES_RPC_RABBIT_URL,
-        useValue: options.rabbitUrl ?? process.env['SALES_RABBITMQ_URL'],
-      });
+      providers.push(
+        {
+          provide: SALES_RPC_RABBIT_URL,
+          useValue: options.rabbitUrl ?? process.env['SALES_RABBITMQ_URL'],
+        },
+        // A default order date is a calendar day in the factory's time zone.
+        { provide: SALES_FACTORY_TIMEZONE, useValue: options.config.factoryTimezone },
+      );
       providers.push(SalesRpcRunner);
     }
 

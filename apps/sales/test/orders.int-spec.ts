@@ -78,6 +78,7 @@ describe('sales orders (integration)', () => {
       prisma,
       outbox: new OutboxService(),
       items: resolver,
+      timeZone: 'Asia/Damascus',
     });
 
     const retail = await prisma.priceList.create({
@@ -242,6 +243,28 @@ describe('sales orders (integration)', () => {
     expect(await events(order.orderId)).toHaveLength(0);
   });
 
+  it('defaults the order date to the factory calendar day, not the UTC day', async () => {
+    const earlyMorning = new OrderService({
+      prisma,
+      outbox: new OutboxService(),
+      items: resolver,
+      timeZone: 'Asia/Damascus',
+      // 00:30 on 2026-03-02 in Damascus is still 2026-03-01 in UTC: taking
+      // the UTC day would file the order under yesterday.
+      now: () => new Date('2026-03-01T21:30:00Z'),
+    });
+    const created = await earlyMorning.create({
+      ...baseMessage(),
+      orderDate: undefined,
+      lines: [{ itemId: itemAId, quantity: '1' }],
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.order.orderDate).toBe('2026-03-02');
+    // The number follows the same calendar day's year.
+    expect(created.order.orderNo.startsWith('SO-2026-')).toBe(true);
+  });
+
   it('accepts a manual line price (the gateway checked sales:override-price)', async () => {
     const created = await orders.create({
       ...baseMessage(),
@@ -250,7 +273,7 @@ describe('sales orders (integration)', () => {
     });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
-    expect(created.order.orderNo).toBe('SO-2026-000002');
+    expect(created.order.orderNo).toMatch(/^SO-2026-\d{6}$/);
     expect(Number(created.order.lines[0]?.unitPrice)).toBe(8);
     expect(Number(created.order.total)).toBe(8);
   });

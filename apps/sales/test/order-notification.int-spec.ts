@@ -208,6 +208,7 @@ describe('order request alert (cross-service)', () => {
     orders = new OrderService({
       prisma: salesPrisma,
       outbox: new OutboxService(),
+      timeZone: 'Asia/Damascus',
       items: {
         resolve: async (itemId) =>
           itemId === ITEM_ID
