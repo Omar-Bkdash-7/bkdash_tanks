@@ -54,6 +54,24 @@ spec:
                   name: production-db
                   key: url
                   optional: true
+
+            # --- broker (bkdash-infra): the run-completion publisher ---
+            # Completing a run writes production.run.completed.v1 through the
+            # transactional outbox (M3.3). Without a broker URL the document
+            # still completes and the rows wait; M3.7 applies this manifest to
+            # the dev overlay and extends the smoke walk.
+            - name: RABBITMQ_DEFAULT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-infra
+                  key: RABBITMQ_DEFAULT_USER
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-infra
+                  key: RABBITMQ_DEFAULT_PASS
+            - name: PRODUCTION_RABBITMQ_URL
+              value: "amqp://$(RABBITMQ_DEFAULT_USER):$(RABBITMQ_DEFAULT_PASS)@rabbitmq:5672"
           startupProbe:
             httpGet:
               path: /health/live

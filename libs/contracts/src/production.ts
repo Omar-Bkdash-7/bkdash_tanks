@@ -414,3 +414,369 @@ export function parseBomGetMessage(value: unknown): BomGetMessage {
 export function parseBomsListMessage(value: unknown): BomsListMessage {
   return bomsListMessageSchema.parse(value);
 }
+
+/* ─── production runs (M3.3) ────────────────────────────────────────────────
+ *
+ * A run consumes materials from its outputs' recipes and yields the products
+ * (07-production.md, flow 3 of 13-flows.md). Its life is PLANNED ->
+ * IN_PROGRESS -> COMPLETED, or PLANNED/IN_PROGRESS -> CANCELLED; REVERSED is
+ * reached from COMPLETED in M3.5.
+ *
+ * The service derives everything it can from the recipes: `plannedQty` per
+ * material (recipe x (good + reject), waste included) and
+ * `allocationWeight` per output (rule 1). The operator edits `actualQty` and
+ * the good/rejected quantities; nothing derived is accepted from the caller.
+ *
+ * Completing writes `production.run.completed.v1` into the outbox in the SAME
+ * transaction that flips the status and sets `inventoryStatus = PENDING`.
+ *
+ * Numbers travel as decimal strings (02-conventions.md).
+ */
+
+export const PRODUCTION_RUNS_CREATE_RPC = 'production.runs.create';
+export const PRODUCTION_RUNS_UPDATE_RPC = 'production.runs.update';
+export const PRODUCTION_RUNS_START_RPC = 'production.runs.start';
+export const PRODUCTION_RUNS_COMPLETE_RPC = 'production.runs.complete';
+export const PRODUCTION_RUNS_CANCEL_RPC = 'production.runs.cancel';
+export const PRODUCTION_RUNS_GET_RPC = 'production.runs.get';
+export const PRODUCTION_RUNS_LIST_RPC = 'production.runs.list';
+
+/** `production_runs.status` (07-production.md). */
+export const runStatusSchema = z.enum([
+  'PLANNED',
+  'IN_PROGRESS',
+  'COMPLETED',
+  'CANCELLED',
+  'REVERSED',
+]);
+export type ContractRunStatus = z.infer<typeof runStatusSchema>;
+
+/** `production_runs.inventoryStatus` (the shared SyncStatus). */
+export const runSyncStatusSchema = z.enum([
+  'NOT_REQUIRED',
+  'PENDING',
+  'APPLIED',
+  'FAILED',
+]);
+export type ContractRunSyncStatus = z.infer<typeof runSyncStatusSchema>;
+
+/** Positive dec(18,3): what an output yielded. 0 good is legal (all rejected). */
+const runQuantitySchema = z
+  .string()
+  .regex(
+    /^\d{1,15}(\.\d{1,3})?$/,
+    'must be a non-negative decimal with at most 3 fraction digits',
+  );
+
+/** One product of the run, planned from a recipe. */
+export const runOutputInputSchema = z
+  .object({
+    /** The recipe version the output is made from. */
+    bomId: z.uuid(),
+    goodQty: runQuantitySchema,
+    /** Omitted = nothing was rejected. */
+    rejectQty: runQuantitySchema.optional(),
+  })
+  .strict();
+
+export type RunOutputInput = z.infer<typeof runOutputInputSchema>;
+
+/** The operator's consumption for one material; absent = the plan. */
+export const runMaterialInputSchema = z
+  .object({ materialItemId: z.uuid(), actualQty: runQuantitySchema })
+  .strict();
+
+export type RunMaterialInput = z.infer<typeof runMaterialInputSchema>;
+
+export const runOutputSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    lineNo: z.number().int().min(1),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    bomId: z.uuid().nullable(),
+    goodQty: z.string(),
+    rejectQty: z.string(),
+    allocationWeight: z.string().nullable(),
+    unitCostBase: z.string().nullable(),
+    totalCostBase: z.string().nullable(),
+  })
+  .strict();
+
+export type RunOutputSnapshot = z.infer<typeof runOutputSnapshotSchema>;
+
+export const runMaterialSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    materialItemId: z.uuid(),
+    materialSku: z.string().min(1).max(40),
+    materialName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    /** Recipe x (good + reject), waste included; the waste report's base. */
+    plannedQty: z.string().nullable(),
+    actualQty: z.string(),
+    unitCostBase: z.string().nullable(),
+    totalCostBase: z.string().nullable(),
+  })
+  .strict();
+
+export type RunMaterialSnapshot = z.infer<typeof runMaterialSnapshotSchema>;
+
+export const runSnapshotSchema = z
+  .object({
+    runId: z.uuid(),
+    runNo: z.string().min(1).max(30),
+    status: runStatusSchema,
+    inventoryStatus: runSyncStatusSchema,
+    inventoryError: z.string().nullable(),
+    equipmentId: z.uuid().nullable(),
+    shift: z.string().max(20).nullable(),
+    plannedDate: z.string().nullable(),
+    businessDate: z.string().nullable(),
+    startedAt: z.string().nullable(),
+    completedAt: z.string().nullable(),
+    salesOrderId: z.uuid().nullable(),
+    materialCostBase: z.string().nullable(),
+    extraCostBase: z.string(),
+    totalCostBase: z.string().nullable(),
+    note: z.string().nullable(),
+    version: z.number().int().min(1),
+    cancelledAt: z.string().nullable(),
+    cancelledBy: z.uuid().nullable(),
+    cancelReason: z.string().nullable(),
+    outputs: z.array(runOutputSnapshotSchema),
+    materials: z.array(runMaterialSnapshotSchema),
+  })
+  .strict();
+
+export type RunSnapshot = z.infer<typeof runSnapshotSchema>;
+
+/** The refusals a run entry can carry. */
+export const runFailureReasonSchema = z.enum([
+  'not_found',
+  'not_editable',
+  'not_planned',
+  'not_completable',
+  'not_cancellable',
+  'recipe_not_found',
+  'recipe_not_active',
+  'duplicate_output',
+  'unknown_item',
+  'unknown_material',
+  'invalid_quantity',
+  'version_conflict',
+]);
+export type RunFailureReason = z.infer<typeof runFailureReasonSchema>;
+
+export const runCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    equipmentId: z.uuid().optional(),
+    shift: z.string().trim().min(1).max(20).optional(),
+    plannedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    /** Defaults to today: a run is usually entered the day it is made. */
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    salesOrderId: z.uuid().optional(),
+    note: z.string().trim().max(4_000).optional(),
+    outputs: z.array(runOutputInputSchema).min(1).max(50),
+    /** Actual consumption; omitted = the planned quantity. */
+    materials: z.array(runMaterialInputSchema).max(500).optional(),
+  })
+  .strict();
+
+export type RunCreateMessage = z.infer<typeof runCreateMessageSchema>;
+
+export const runCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: runFailureReasonSchema,
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type RunCreateResponse = z.infer<typeof runCreateResponseSchema>;
+
+/**
+ * Editing a run: header fields, the outputs (re-planned from their recipes)
+ * and the materials' actual quantities. Only PLANNED and IN_PROGRESS runs are
+ * editable — a completed run is history (the M3.3 verify item).
+ */
+export const runUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    runId: z.uuid(),
+    equipmentId: z.uuid().nullable().optional(),
+    shift: z.string().trim().min(1).max(20).nullable().optional(),
+    plannedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    note: z.string().trim().max(4_000).nullable().optional(),
+    /** Replaces the run's outputs wholesale (and re-plans the materials). */
+    outputs: z.array(runOutputInputSchema).min(1).max(50).optional(),
+    /** Actual consumption, applied after the (re)plan. */
+    materials: z.array(runMaterialInputSchema).max(500).optional(),
+    /** Optimistic lock: refuse when the run moved since it was read. */
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export type RunUpdateMessage = z.infer<typeof runUpdateMessageSchema>;
+
+export const runUpdateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: runFailureReasonSchema,
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type RunUpdateResponse = z.infer<typeof runUpdateResponseSchema>;
+
+export const runStartMessageSchema = z
+  .object({ actor: actorField, runId: z.uuid() })
+  .strict();
+
+export type RunStartMessage = z.infer<typeof runStartMessageSchema>;
+
+export const runStartResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_planned']),
+    })
+    .strict(),
+]);
+
+export type RunStartResponse = z.infer<typeof runStartResponseSchema>;
+
+/**
+ * Completion: requires an actual quantity for every material (the plan
+ * prefills them) and a positive yielded quantity for every output. It writes
+ * `production.run.completed.v1` and `inventoryStatus = PENDING` in one
+ * transaction.
+ */
+export const runCompleteMessageSchema = z
+  .object({
+    actor: actorField,
+    runId: z.uuid(),
+    /** The day the run was made; defaults to the run's businessDate. */
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    expectedVersion: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export type RunCompleteMessage = z.infer<typeof runCompleteMessageSchema>;
+
+export const runCompleteResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_completable',
+        'version_conflict',
+        'invalid_quantity',
+      ]),
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type RunCompleteResponse = z.infer<typeof runCompleteResponseSchema>;
+
+export const runCancelMessageSchema = z
+  .object({
+    actor: actorField,
+    runId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type RunCancelMessage = z.infer<typeof runCancelMessageSchema>;
+
+export const runCancelResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_cancellable']),
+    })
+    .strict(),
+]);
+
+export type RunCancelResponse = z.infer<typeof runCancelResponseSchema>;
+
+export const runGetMessageSchema = z.object({ runId: z.uuid() }).strict();
+
+export type RunGetMessage = z.infer<typeof runGetMessageSchema>;
+
+export const runGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type RunGetResponse = z.infer<typeof runGetResponseSchema>;
+
+export const runsListMessageSchema = z
+  .object({
+    status: runStatusSchema.optional(),
+    inventoryStatus: runSyncStatusSchema.optional(),
+    equipmentId: z.uuid().optional(),
+    /** Inclusive `businessDate` bounds. */
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type RunsListMessage = z.infer<typeof runsListMessageSchema>;
+
+export const runsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    runs: z.array(runSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type RunsListResponse = z.infer<typeof runsListResponseSchema>;
+
+export function parseRunCreateMessage(value: unknown): RunCreateMessage {
+  return runCreateMessageSchema.parse(value);
+}
+
+export function parseRunUpdateMessage(value: unknown): RunUpdateMessage {
+  return runUpdateMessageSchema.parse(value);
+}
+
+export function parseRunStartMessage(value: unknown): RunStartMessage {
+  return runStartMessageSchema.parse(value);
+}
+
+export function parseRunCompleteMessage(value: unknown): RunCompleteMessage {
+  return runCompleteMessageSchema.parse(value);
+}
+
+export function parseRunCancelMessage(value: unknown): RunCancelMessage {
+  return runCancelMessageSchema.parse(value);
+}
+
+export function parseRunGetMessage(value: unknown): RunGetMessage {
+  return runGetMessageSchema.parse(value);
+}
+
+export function parseRunsListMessage(value: unknown): RunsListMessage {
+  return runsListMessageSchema.parse(value);
+}
