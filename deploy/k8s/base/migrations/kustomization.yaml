@@ -19,6 +19,7 @@ resources:
   - notification-job.yaml
   - inventory-job.yaml
   - procurement-job.yaml
+  - production-job.yaml
 images:
   - name: bkdash/migrate
     newTag: local

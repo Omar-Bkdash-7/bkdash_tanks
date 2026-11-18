@@ -14,6 +14,9 @@ import {
   PRODUCTION_FUEL_GET_RPC,
   PRODUCTION_FUEL_LIST_RPC,
   PRODUCTION_FUEL_VOID_RPC,
+  PRODUCTION_REPORTS_FUEL_RPC,
+  PRODUCTION_REPORTS_OUTPUT_RPC,
+  PRODUCTION_REPORTS_WASTE_RPC,
   PRODUCTION_RUNS_CANCEL_RPC,
   PRODUCTION_RUNS_COMPLETE_RPC,
   PRODUCTION_RUNS_CREATE_RPC,
@@ -41,11 +44,13 @@ import { BomService } from '../boms/bom.service.js';
 import { InventoryItemsResolver } from '../boms/items-resolver.js';
 import { RunService } from '../runs/run.service.js';
 import { FuelService } from '../fuel/fuel.service.js';
+import { ProductionReportsService } from '../reports/production-reports.service.js';
 import { InventoryRepliesConsumer } from '../consumers/inventory-replies.consumer.js';
 import { EquipmentRpcHandlers } from './equipment-rpc.handlers.js';
 import { BomRpcHandlers } from './bom-rpc.handlers.js';
 import { RunRpcHandlers } from './run-rpc.handlers.js';
 import { FuelRpcHandlers } from './fuel-rpc.handlers.js';
+import { ReportsRpcHandlers } from './reports-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `production.*` queues (optional → brokerless). */
 export const PRODUCTION_RPC_RABBIT_URL = Symbol(
@@ -59,7 +64,8 @@ export const PRODUCTION_RPC_RABBIT_URL = Symbol(
  * - recipes (M3.2): create, update, activate, get, list;
  * - runs (M3.3): create, update, start, complete, cancel, get, list;
  * - run replies (M3.5): re-send a rejected run, reverse a completed one;
- * - fuel logs (M3.6): create, void, get, list.
+ * - fuel logs (M3.6): create, void, get, list;
+ * - reports (M3.7): material waste, production per item, fuel per equipment.
  *
  * Recipe entry and run planning call `inventory.items.resolve` over the same
  * channel through an `RpcClient` with Direct Reply-To, so the snapshots and
@@ -119,6 +125,9 @@ export class ProductionRpcRunner {
     const fuel = new FuelRpcHandlers(
       new FuelService({ prisma: this.prisma, outbox, items }),
     );
+    const reports = new ReportsRpcHandlers(
+      new ProductionReportsService(this.prisma),
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -152,6 +161,9 @@ export class ProductionRpcRunner {
       [PRODUCTION_FUEL_VOID_RPC, (raw) => fuel.handleVoid(raw)],
       [PRODUCTION_FUEL_GET_RPC, (raw) => fuel.handleGet(raw)],
       [PRODUCTION_FUEL_LIST_RPC, (raw) => fuel.handleList(raw)],
+      [PRODUCTION_REPORTS_WASTE_RPC, (raw) => reports.handleWaste(raw)],
+      [PRODUCTION_REPORTS_OUTPUT_RPC, (raw) => reports.handleOutput(raw)],
+      [PRODUCTION_REPORTS_FUEL_RPC, (raw) => reports.handleFuel(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));

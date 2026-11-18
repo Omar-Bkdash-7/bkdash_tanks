@@ -35,6 +35,13 @@ import { SuppliersController } from './procurement/suppliers.controller.js';
 import { PurchaseInvoicesController } from './procurement/purchase-invoices.controller.js';
 import { SupplierPaymentsController } from './procurement/supplier-payments.controller.js';
 import {
+  BomsController,
+  EquipmentController,
+  FuelUsageController,
+  ProductionRunsController,
+} from './production/production.controller.js';
+import { ProductionReportsController } from './production/production-reports.controller.js';
+import {
   GatewayThrottlerGuard,
   buildThrottlerOptions,
 } from './throttle/throttler.setup.js';
@@ -176,6 +183,11 @@ export class AppModule implements NestModule {
         SuppliersController,
         PurchaseInvoicesController,
         SupplierPaymentsController,
+        EquipmentController,
+        BomsController,
+        ProductionRunsController,
+        FuelUsageController,
+        ProductionReportsController,
       ],
       providers,
     };

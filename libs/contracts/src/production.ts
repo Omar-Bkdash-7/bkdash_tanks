@@ -1006,3 +1006,154 @@ export function parseFuelGetMessage(value: unknown): FuelGetMessage {
 export function parseFuelLogsListMessage(value: unknown): FuelLogsListMessage {
   return fuelLogsListMessageSchema.parse(value);
 }
+
+/* ─── reports (M3.7) ────────────────────────────────────────────────────────
+ *
+ * Three read-only reports over a business-date period (07-production.md):
+ * material waste (what each run consumed against its plan), production per
+ * item (good and rejected), and fuel use per equipment. They read the
+ * COMPLETED runs and the CONFIRMED logs: a reversed run and a voided log
+ * describe production that was undone, and counting them would inflate the
+ * period.
+ */
+
+export const PRODUCTION_REPORTS_WASTE_RPC = 'production.reports.waste';
+export const PRODUCTION_REPORTS_OUTPUT_RPC = 'production.reports.output';
+export const PRODUCTION_REPORTS_FUEL_RPC = 'production.reports.fuel';
+
+export const productionReportPeriodSchema = z
+  .object({
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    equipmentId: z.uuid().optional(),
+  })
+  .strict();
+
+export const productionWasteReportMessageSchema = productionReportPeriodSchema
+  .extend({ itemId: z.uuid().optional() })
+  .strict();
+export type ProductionWasteReportMessage = z.infer<
+  typeof productionWasteReportMessageSchema
+>;
+
+export const productionWasteReportResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    from: z.string(),
+    to: z.string(),
+    rows: z.array(
+      z
+        .object({
+          runId: z.uuid(),
+          runNo: z.string(),
+          businessDate: z.string().nullable(),
+          equipmentId: z.uuid().nullable(),
+          materialItemId: z.uuid(),
+          materialSku: z.string(),
+          materialName: z.string(),
+          unitCode: z.string(),
+          plannedQty: z.string().nullable(),
+          actualQty: z.string(),
+          wasteQty: z.string().nullable(),
+          /** `wasteQty / plannedQty`, a percentage with 2 decimals. */
+          wastePercent: z.string().nullable(),
+        })
+        .strict(),
+    ),
+    totals: z
+      .object({
+        plannedQty: z.string(),
+        actualQty: z.string(),
+        wasteQty: z.string(),
+      })
+      .strict(),
+  })
+  .strict();
+export type ProductionWasteReportResponse = z.infer<
+  typeof productionWasteReportResponseSchema
+>;
+
+export const productionOutputReportMessageSchema = productionReportPeriodSchema;
+export type ProductionOutputReportMessage = z.infer<
+  typeof productionOutputReportMessageSchema
+>;
+
+export const productionOutputReportResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    from: z.string(),
+    to: z.string(),
+    rows: z.array(
+      z
+        .object({
+          itemId: z.uuid(),
+          itemSku: z.string(),
+          itemName: z.string(),
+          unitCode: z.string(),
+          goodQty: z.string(),
+          rejectQty: z.string(),
+          runs: z.number().int().min(0),
+          totalCostBase: z.string(),
+        })
+        .strict(),
+    ),
+    totals: z
+      .object({ goodQty: z.string(), rejectQty: z.string() })
+      .strict(),
+  })
+  .strict();
+export type ProductionOutputReportResponse = z.infer<
+  typeof productionOutputReportResponseSchema
+>;
+
+export const productionFuelReportMessageSchema = productionReportPeriodSchema;
+export type ProductionFuelReportMessage = z.infer<
+  typeof productionFuelReportMessageSchema
+>;
+
+export const productionFuelReportResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    from: z.string(),
+    to: z.string(),
+    rows: z.array(
+      z
+        .object({
+          equipmentId: z.uuid(),
+          equipmentCode: z.string().nullable(),
+          equipmentName: z.string().nullable(),
+          fuelItemId: z.uuid(),
+          fuelSku: z.string(),
+          unitCode: z.string(),
+          quantity: z.string(),
+          totalCostBase: z.string(),
+          logs: z.number().int().min(0),
+        })
+        .strict(),
+    ),
+    totals: z
+      .object({ quantity: z.string(), totalCostBase: z.string() })
+      .strict(),
+  })
+  .strict();
+export type ProductionFuelReportResponse = z.infer<
+  typeof productionFuelReportResponseSchema
+>;
+
+export function parseProductionWasteReportMessage(
+  value: unknown,
+): ProductionWasteReportMessage {
+  return productionWasteReportMessageSchema.parse(value);
+}
+
+export function parseProductionOutputReportMessage(
+  value: unknown,
+): ProductionOutputReportMessage {
+  return productionOutputReportMessageSchema.parse(value);
+}
+
+export function parseProductionFuelReportMessage(
+  value: unknown,
+): ProductionFuelReportMessage {
+  return productionFuelReportMessageSchema.parse(value);
+}

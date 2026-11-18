@@ -1,0 +1,62 @@
+# production — migration Job (M3.7). Same shape as migrate-inventory: the
+# migrate stage of the Dockerfile plus the repository's loop script, pointed
+# at the production triple of bkdash-db.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-production
+  labels:
+    app.kubernetes.io/name: migrate-production
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: bkdash
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate-production
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      restartPolicy: Never
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: bkdash/migrate
+          imagePullPolicy: IfNotPresent
+          command:
+            - node
+            - scripts/prisma-loop.mjs
+            - migrate-deploy
+            - production
+          env:
+            - name: PRODUCTION_DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: PRODUCTION_DB_NAME
+            - name: PRODUCTION_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: PRODUCTION_DB_USER
+            - name: PRODUCTION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: PRODUCTION_DB_PASSWORD
+            - name: PRODUCTION_DATABASE_URL
+              value: "postgresql://$(PRODUCTION_DB_USER):$(PRODUCTION_DB_PASSWORD)@postgres:5432/$(PRODUCTION_DB_NAME)"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
