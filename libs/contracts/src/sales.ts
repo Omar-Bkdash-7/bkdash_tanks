@@ -619,11 +619,13 @@ export type ContractOrderSyncStatus = z.infer<
 export const deliveryMethodSchema = z.enum(['PICKUP', 'DELIVERY']);
 export type ContractDeliveryMethod = z.infer<typeof deliveryMethodSchema>;
 
-/** `YYYY-MM-DD` (02-conventions.md: business dates travel as strings). */
-const businessDateSchema = z
-  .string()
-  .trim()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'must be a YYYY-MM-DD business date');
+/**
+ * A calendar day (02-conventions.md: business dates travel as `YYYY-MM-DD`).
+ * `z.iso.date()` checks the day EXISTS — a shape-only regex would let
+ * `2026-02-31` through, and `new Date('2026-02-31T00:00:00Z')` silently
+ * becomes 3 March, filing the order under a day nobody chose.
+ */
+const businessDateSchema = z.iso.date();
 
 /** dec(18,6) on the wire: exchange rates, strictly positive. */
 const fxRateSchema = z
