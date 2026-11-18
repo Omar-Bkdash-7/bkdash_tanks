@@ -18,8 +18,10 @@
 #      ship with the chart,
 #   4. applies the infrastructure overlay (namespace, PostgreSQL, Redis,
 #      RabbitMQ, Mailpit, and the GatewayClass/Gateway/EnvoyProxy/HTTPRoute),
-#   5. builds the service images that are missing and loads all four into the
-#      node with `kind load docker-image` — nothing is pulled from a registry,
+#   5. builds the service images that are missing or whose baked build-input
+#      hash (Dockerfile, lockfile, prune scripts) is stale, and loads all six
+#      into the node with `kind load docker-image` — nothing is pulled from a
+#      registry; K8S_REBUILD_IMAGES=1 forces a rebuild,
 #   6. applies the migration Jobs, waits for them to complete, and only then
 #      applies the Deployments, so no service ever boots against a schema that
 #      does not exist yet,
@@ -46,6 +48,7 @@ EG_NAMESPACE="envoy-gateway-system"
 EG_VERSION="${EG_VERSION:-v1.10.0}"
 ROLLOUT_TIMEOUT="${K8S_ROLLOUT_TIMEOUT:-600s}"
 JOB_TIMEOUT="${K8S_JOB_TIMEOUT:-600s}"
+REBUILD_IMAGES="${K8S_REBUILD_IMAGES:-0}"
 SERVICES=(auth notification gateway inventory procurement)
 MIGRATED_SERVICES=(auth notification inventory procurement)
 
@@ -60,6 +63,48 @@ require kind
 require kubectl
 require docker
 require helm
+require node
+
+# The images bake a hash of the shared build inputs into the
+# `org.bkdash.build-inputs` label (Dockerfile, migrate/runtime stages). An
+# image is rebuilt when it is missing, when the label does not match the
+# current hash, or when K8S_REBUILD_IMAGES=1. Comparing content avoids the
+# timestamp trap: Docker reuses the same image ID when a rebuild produces
+# identical content, so an image can look older than the Dockerfile forever.
+# Application source changes still need an explicit rebuild; the expensive,
+# size-defining inputs are the ones tracked here.
+BUILD_INPUT_FILES=(
+  "$ROOT_DIR/Dockerfile"
+  "$ROOT_DIR/package.json"
+  "$ROOT_DIR/package-lock.json"
+  "$ROOT_DIR/scripts/prune-node-modules.mjs"
+  "$ROOT_DIR/scripts/prune-migrate-node-modules.mjs"
+)
+BUILD_INPUTS_HASH="$(
+  node -e '
+    const fs = require("node:fs");
+    const crypto = require("node:crypto");
+    const hash = crypto.createHash("sha256");
+    for (const file of process.argv.slice(1)) {
+      hash.update(file);
+      hash.update(fs.readFileSync(file));
+    }
+    process.stdout.write(hash.digest("hex"));
+  ' "${BUILD_INPUT_FILES[@]}"
+)"
+
+image_needs_build() {
+  local image="$1"
+  [ "$REBUILD_IMAGES" = "1" ] && return 0
+  docker image inspect "$image" >/dev/null 2>&1 || return 0
+
+  local baked
+  baked="$(docker image inspect \
+    -f '{{ index .Config.Labels "org.bkdash.build-inputs" }}' \
+    "$image" 2>/dev/null)" || return 0
+  [ "$baked" = "$BUILD_INPUTS_HASH" ] && return 1
+  return 0
+}
 
 # --- 1. the development secrets -------------------------------------------
 if [ ! -f "$OVERLAY_DIR/secrets.yaml" ]; then
@@ -125,15 +170,22 @@ echo "== applying the infrastructure overlay"
 kubectl apply -k "$OVERLAY_DIR"
 
 # --- 5. the images ---------------------------------------------------------
+rebuilt_images=0
 for service in "${SERVICES[@]}"; do
-  if ! docker image inspect "bkdash/$service:local" >/dev/null 2>&1; then
+  if image_needs_build "bkdash/$service:local"; then
     echo "== building bkdash/$service:local"
-    docker build --build-arg SERVICE="$service" -t "bkdash/$service:local" "$ROOT_DIR"
+    docker build --target runtime --build-arg SERVICE="$service" \
+      --build-arg BUILD_INPUTS="$BUILD_INPUTS_HASH" \
+      -t "bkdash/$service:local" "$ROOT_DIR"
+    rebuilt_images=1
   fi
 done
-if ! docker image inspect bkdash/migrate:local >/dev/null 2>&1; then
+if image_needs_build bkdash/migrate:local; then
   echo "== building bkdash/migrate:local"
-  docker build --target migrate -t bkdash/migrate:local "$ROOT_DIR"
+  docker build --target migrate \
+    --build-arg BUILD_INPUTS="$BUILD_INPUTS_HASH" \
+    -t bkdash/migrate:local "$ROOT_DIR"
+  rebuilt_images=1
 fi
 
 load_images=()
@@ -157,8 +209,26 @@ for service in "${MIGRATED_SERVICES[@]}"; do
 done
 
 # --- 7. the applications ---------------------------------------------------
+apps_were_running=0
+if kubectl -n "$NAMESPACE" get deployment/auth >/dev/null 2>&1; then
+  apps_were_running=1
+fi
+
 echo "== applying the applications overlay"
 kubectl apply -k "$APPS_DIR"
+
+# A Deployment's pod template still names `:local`; rebuilding the tag does not
+# change the template, so a running pod would keep the old image. Restart the
+# deployments when this run rebuilt at least one image to make the rollout
+# resolve the freshly loaded tag.
+if [ "$rebuilt_images" = "1" ] && [ "$apps_were_running" = "1" ]; then
+  echo "== restarting the application deployments to use the rebuilt images"
+  restart_targets=()
+  for service in "${SERVICES[@]}"; do
+    restart_targets+=("deployment/$service")
+  done
+  kubectl -n "$NAMESPACE" rollout restart "${restart_targets[@]}"
+fi
 
 echo "== waiting for the workloads (timeout $ROLLOUT_TIMEOUT)"
 for workload in statefulset/postgres statefulset/redis statefulset/rabbitmq; do

@@ -198,6 +198,37 @@ npm run start:dev -- auth
 | `npm run start:debug` | Start with debugger attached |
 | `npm run start:prod` | Start built production bundle |
 
+## Docker Images
+
+Every service is built from the repository's single `Dockerfile`; the
+`SERVICE` build argument selects `apps/<service>`. The runtime target is
+the default, and the migration job has its own target:
+
+```bash
+# Service image (runtime is the default target)
+docker build --build-arg SERVICE=auth -t bkdash/auth:local .
+
+# Migration image
+docker build --target migrate -t bkdash/migrate:local .
+```
+
+The service images use `node:24-slim`, run as the non-root `appuser`
+(uid/gid 10001), listen on port 3000 and use node's own fetch for the
+`/health/live` healthcheck. They contain production dependencies only,
+pruned of development files and unused Prisma/libphonenumber builds
+(ADR-036). On amd64 the service images are about 392–393 MB displayed and
+the migrate image about 476 MB; the five services share most layers, so
+one more service adds about 90 MB of unique disk. `docker images` shows
+uncompressed layer sums, not disk usage — use `docker system df -v` for
+that.
+
+For a local kind cluster, `npm run k8s:up` builds and loads the images and
+runs the migration Jobs. It rebuilds an image when the baked content hash
+of the Dockerfile, package manifests, lockfile or prune scripts changes;
+application source changes still need an explicit rebuild. Set
+`K8S_REBUILD_IMAGES=1` to force a rebuild. See
+`docs/OPTIMIZATION-RESULTS.md` for measurements and validation.
+
 ## Project Structure
 
 ```
