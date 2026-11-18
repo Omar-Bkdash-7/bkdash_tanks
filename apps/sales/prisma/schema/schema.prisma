@@ -1,0 +1,17 @@
+// sales schema. The generator + datasource live in this file only; the
+// shared structural tables live in common.prisma (kept in sync from the repo
+// root by `npm run prisma:sync-common`). Per-service models join as separate
+// files in this schema folder (multi-file schema).
+
+generator client {
+  provider        = "prisma-client"
+  // Relative to this schema folder: apps/bkdash/src/generated/prisma.
+  output          = "../../src/generated/prisma"
+  // v7.10.1 supports partial indexes only behind this preview flag; the
+  // decision (native support vs hand-written migration SQL) is in ADR-002.
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}

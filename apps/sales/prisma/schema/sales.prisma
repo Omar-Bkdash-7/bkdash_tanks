@@ -1,0 +1,556 @@
+/// Customers, price lists, orders, invoices, payments, returns and the customer
+/// ledger (docs/design/08-sales.md). The shared structural tables live in
+/// common.prisma; CHECK constraints and partial indexes that Prisma cannot
+/// declare are hand-written in the migration SQL (02-conventions.md).
+///
+/// Inventory and auth live in other databases: every `*ItemId` and `userId`
+/// here is a soft reference that travels with its SKU, name and unit
+/// snapshot. Nothing joins across services at read time.
+
+enum CustomerType {
+  WHOLESALE
+  RETAIL
+  WALK_IN
+}
+
+/// PENDING_APPROVAL = self-registered in auth and waiting for staff (rule 6);
+/// MERGED = folded into another record, so the userId lives on the target.
+enum CustomerStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  BLOCKED
+  MERGED
+}
+
+enum OrderStatus {
+  DRAFT
+  REQUESTED
+  CONFIRMED
+  PARTIALLY_INVOICED
+  INVOICED
+  CANCELLED
+  REJECTED
+}
+
+/// A CUSTOMER_APP order starts REQUESTED and waits for staff approval.
+enum OrderSource {
+  STAFF
+  CUSTOMER_APP
+}
+
+/// How far a counterpart service has applied a document: NOT_REQUIRED before
+/// confirmation, PENDING until the answer arrives, FAILED on the retry screen.
+enum SyncStatus {
+  NOT_REQUIRED
+  PENDING
+  APPLIED
+  FAILED
+}
+
+enum DeliveryMethod {
+  PICKUP
+  DELIVERY
+}
+
+/// CONFIRMING = submitted to inventory and waiting for the saga's reply.
+enum InvoiceStatus {
+  DRAFT
+  CONFIRMING
+  CONFIRMED
+  REJECTED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+}
+
+enum DeliveryStatus {
+  NOT_REQUIRED
+  PENDING
+  DELIVERED
+}
+
+enum PaymentDocStatus {
+  CONFIRMED
+  VOIDED
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  OTHER
+}
+
+/// Document lifecycle shared by sales_returns (02-conventions.md).
+enum DocStatus {
+  DRAFT
+  CONFIRMED
+  CANCELLED
+}
+
+enum ReturnCondition {
+  RESTOCK
+  SCRAP
+}
+
+/// Signed customer-ledger entry type: positive means the customer owes us more.
+enum PartyEntryType {
+  OPENING_BALANCE
+  INVOICE
+  INVOICE_CANCEL
+  PAYMENT
+  PAYMENT_VOID
+  RETURN_CREDIT
+  ADJUSTMENT
+  WRITE_OFF
+}
+
+/// Master data: retired with `status`, never deleted (02-conventions.md). The
+/// seeded WALKIN row (type WALK_IN) is the customer of direct cash sales.
+model Customer {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code   String         @unique @db.VarChar(20)
+  type   CustomerType
+  status CustomerStatus @default(ACTIVE)
+  name   String         @db.VarChar(160)
+
+  contactName String? @map("contact_name") @db.VarChar(120)
+  phone       String? @db.VarChar(20)
+  email       String? @db.VarChar(254)
+  address     String? @db.Text
+  city        String? @db.VarChar(80)
+
+  /// CUSTOMER user in `auth` (soft reference, rule 6).
+  userId String? @unique @map("user_id") @db.Uuid
+
+  priceListId String? @map("price_list_id") @db.Uuid
+
+  /// null = no limit, 0 = cash only (rule 1).
+  creditLimitBase Decimal? @map("credit_limit_base") @db.Decimal(18, 2)
+  paymentTermsDays Int?     @map("payment_terms_days")
+  taxNumber       String?   @map("tax_number") @db.VarChar(40)
+
+  /// Set when this record was merged into another one.
+  mergedIntoId String? @map("merged_into_id") @db.Uuid
+  notes        String? @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  priceList PriceList? @relation(fields: [priceListId], references: [id])
+
+  orders        SalesOrder[]
+  invoices      Invoice[]
+  payments      Payment[]
+  ledgerEntries CustomerLedgerEntry[]
+
+  @@index([type, status])
+  @@index([name])
+  @@index([phone])
+  @@map("customers")
+}
+
+/// One default price list at a time, enforced by a partial unique index in the
+/// migration. A special price for one customer is a dedicated list assigned to
+/// that customer.
+model PriceList {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code     String  @unique @db.VarChar(20)
+  name     String  @db.VarChar(80)
+  isDefault Boolean @default(false) @map("is_default")
+  isActive  Boolean @default(true) @map("is_active")
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  items     PriceListItem[]
+  customers Customer[]
+
+  @@map("price_lists")
+}
+
+/// One price per (item, currency, quantity tier). The applied price is the
+/// highest `minQty` not above the line quantity.
+model PriceListItem {
+  id          String @id @default(uuid(7)) @db.Uuid
+  priceListId String @map("price_list_id") @db.Uuid
+
+  /// Soft reference to inventory.
+  itemId   String @map("item_id") @db.Uuid
+  itemSku  String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+
+  currency String  @db.Char(3)
+  minQty   Decimal @default(1) @map("min_qty") @db.Decimal(18, 3)
+  unitPrice Decimal @map("unit_price") @db.Decimal(18, 6)
+
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  priceList PriceList @relation(fields: [priceListId], references: [id], onDelete: Cascade)
+
+  @@unique([priceListId, itemId, currency, minQty])
+  @@index([itemId])
+  @@map("price_list_items")
+}
+
+/// A CUSTOMER_APP order starts as REQUESTED; after staff approval it becomes
+/// CONFIRMED and stock is reserved (M4.5).
+model SalesOrder {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// SO-YYYY-NNNNNN.
+  orderNo String @unique @map("order_no") @db.VarChar(30)
+
+  customerId String   @map("customer_id") @db.Uuid
+  status     OrderStatus  @default(DRAFT)
+  source     OrderSource
+  reservationStatus SyncStatus @default(NOT_REQUIRED) @map("reservation_status")
+
+  currency String  @db.Char(3)
+  fxRate   Decimal @map("fx_rate") @db.Decimal(18, 6)
+
+  orderDate             DateTime  @map("order_date") @db.Date
+  requestedDeliveryDate DateTime? @map("requested_delivery_date") @db.Date
+
+  deliveryMethod       DeliveryMethod @map("delivery_method")
+  deliveryAddress      String?        @map("delivery_address") @db.Text
+  deliveryContactName  String?        @map("delivery_contact_name") @db.VarChar(120)
+  deliveryContactPhone String?        @map("delivery_contact_phone") @db.VarChar(20)
+
+  deliveryFee    Decimal @default(0) @map("delivery_fee") @db.Decimal(18, 2)
+  subtotal       Decimal @db.Decimal(18, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(18, 2)
+  total          Decimal @db.Decimal(18, 2)
+  totalBase      Decimal @map("total_base") @db.Decimal(18, 2)
+
+  customerNote String? @map("customer_note") @db.Text
+  internalNote String? @map("internal_note") @db.Text
+  rejectReason String? @map("reject_reason") @db.Text
+
+  // <doc>.
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  customer Customer          @relation(fields: [customerId], references: [id])
+  lines    SalesOrderLine[]
+  invoices Invoice[]
+
+  @@index([customerId, orderDate])
+  @@index([status])
+  @@map("sales_orders")
+}
+
+model SalesOrderLine {
+  id      String @id @default(uuid(7)) @db.Uuid
+  orderId String @map("order_id") @db.Uuid
+  lineNo  Int    @map("line_no")
+
+  /// Soft reference plus the displayed snapshot.
+  itemId   String @map("item_id") @db.Uuid
+  itemSku  String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+  unitCode String @map("unit_code") @db.VarChar(10)
+
+  quantity       Decimal @db.Decimal(18, 3)
+  unitPrice      Decimal @map("unit_price") @db.Decimal(18, 6)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  lineTotal      Decimal @map("line_total") @db.Decimal(18, 2)
+
+  /// Invoicing progress (M4.6).
+  invoicedQty Decimal @default(0) @map("invoiced_qty") @db.Decimal(18, 3)
+
+  order       SalesOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  invoiceLines InvoiceLine[]
+
+  @@unique([orderId, lineNo])
+  @@map("sales_order_lines")
+}
+
+model Invoice {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// INV-YYYY-NNNNNN.
+  invoiceNo String @unique @map("invoice_no") @db.VarChar(30)
+
+  orderId    String? @map("order_id") @db.Uuid
+  customerId String  @map("customer_id") @db.Uuid
+
+  /// Snapshot; typed per sale for the WALK_IN customer.
+  customerName  String  @map("customer_name") @db.VarChar(160)
+  customerPhone String? @map("customer_phone") @db.VarChar(20)
+
+  status        InvoiceStatus @default(DRAFT)
+  paymentStatus PaymentStatus @default(UNPAID) @map("payment_status")
+  deliveryStatus DeliveryStatus @default(NOT_REQUIRED) @map("delivery_status")
+
+  /// The reason inventory rejected the submission (M4.7.2).
+  stockError String? @map("stock_error") @db.Text
+
+  currency String  @db.Char(3)
+  fxRate   Decimal @map("fx_rate") @db.Decimal(18, 6)
+
+  invoiceDate DateTime  @map("invoice_date") @db.Date
+  dueDate     DateTime? @map("due_date") @db.Date
+
+  deliveryMethod  DeliveryMethod @map("delivery_method")
+  deliveryAddress String?        @map("delivery_address") @db.Text
+  deliveryFee     Decimal        @default(0) @map("delivery_fee") @db.Decimal(18, 2)
+  deliveredAt     DateTime?      @map("delivered_at") @db.Timestamptz(6)
+
+  subtotal       Decimal @db.Decimal(18, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(18, 2)
+  total          Decimal @db.Decimal(18, 2)
+  totalBase      Decimal @map("total_base") @db.Decimal(18, 2)
+
+  /// Cost of goods sold, set after the inventory reply (M4.7.2).
+  cogsBase Decimal? @map("cogs_base") @db.Decimal(18, 4)
+
+  /// Cached, in the invoice currency (rule 8); the ledger stays authoritative.
+  paidAmount Decimal @default(0) @map("paid_amount") @db.Decimal(18, 2)
+
+  note String? @db.Text
+
+  // <doc>.
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  order       SalesOrder? @relation(fields: [orderId], references: [id])
+  customer    Customer    @relation(fields: [customerId], references: [id])
+  lines       InvoiceLine[]
+  allocations PaymentAllocation[]
+  returns     SalesReturn[]
+
+  @@index([customerId, invoiceDate])
+  @@index([status])
+  @@index([paymentStatus, dueDate])
+  @@map("invoices")
+}
+
+model InvoiceLine {
+  id          String  @id @default(uuid(7)) @db.Uuid
+  invoiceId   String  @map("invoice_id") @db.Uuid
+  orderLineId String? @map("order_line_id") @db.Uuid
+  lineNo      Int     @map("line_no")
+
+  itemId   String @map("item_id") @db.Uuid
+  itemSku  String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+  unitCode String @map("unit_code") @db.VarChar(10)
+
+  quantity       Decimal @db.Decimal(18, 3)
+  unitPrice      Decimal @map("unit_price") @db.Decimal(18, 6)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  lineTotal      Decimal @map("line_total") @db.Decimal(18, 2)
+
+  /// After the inventory reply (M4.7.2).
+  unitCostBase Decimal? @map("unit_cost_base") @db.Decimal(18, 6)
+  returnedQty  Decimal  @default(0) @map("returned_qty") @db.Decimal(18, 3)
+
+  invoice     Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  orderLine   SalesOrderLine? @relation(fields: [orderLineId], references: [id])
+  returnLines SalesReturnLine[]
+
+  @@unique([invoiceId, lineNo])
+  @@map("invoice_lines")
+}
+
+/// A receipt: what was handed over (`tender*`) and what it settles
+/// (`settle*`), 02-conventions.md "Two-currency model".
+model Payment {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// RCT-YYYY-NNNNNN.
+  receiptNo String @unique @map("receipt_no") @db.VarChar(30)
+
+  customerId String           @map("customer_id") @db.Uuid
+  status     PaymentDocStatus @default(CONFIRMED)
+  paymentDate DateTime        @map("payment_date") @db.Date
+
+  tenderCurrency String  @map("tender_currency") @db.Char(3)
+  tenderAmount   Decimal @map("tender_amount") @db.Decimal(18, 2)
+  /// Base value of one tender unit.
+  fxRate     Decimal @map("fx_rate") @db.Decimal(18, 6)
+  baseAmount Decimal @map("base_amount") @db.Decimal(18, 2)
+
+  settleCurrency String  @map("settle_currency") @db.Char(3)
+  settleAmount   Decimal @map("settle_amount") @db.Decimal(18, 2)
+
+  method    PaymentMethod
+  /// Account in `finance` (soft reference).
+  accountId String?       @map("account_id") @db.Uuid
+  reference String?       @db.VarChar(80)
+  note      String?       @db.Text
+
+  receivedBy String @map("received_by") @db.Uuid
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  customer    Customer            @relation(fields: [customerId], references: [id])
+  allocations PaymentAllocation[]
+
+  @@index([customerId, paymentDate])
+  @@map("payments")
+}
+
+/// Allocations of one payment never exceed its `settleAmount` (rule 3). An
+/// invoice in another currency is never allocated.
+model PaymentAllocation {
+  id        String @id @default(uuid(7)) @db.Uuid
+  paymentId String @map("payment_id") @db.Uuid
+  invoiceId String @map("invoice_id") @db.Uuid
+
+  /// In the settle currency, which equals the invoice currency.
+  amount Decimal @db.Decimal(18, 2)
+
+  voidedAt  DateTime? @map("voided_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@index([paymentId])
+  @@index([invoiceId])
+  @@map("payment_allocations")
+}
+
+model SalesReturn {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  /// RET-YYYY-NNNNNN.
+  returnNo String @unique @map("return_no") @db.VarChar(30)
+
+  invoiceId  String @map("invoice_id") @db.Uuid
+  customerId String @map("customer_id") @db.Uuid
+
+  status          DocStatus  @default(DRAFT)
+  inventoryStatus SyncStatus @default(NOT_REQUIRED) @map("inventory_status")
+
+  reason     String   @db.Text
+  returnDate DateTime @map("return_date") @db.Date
+
+  /// Same as the invoice.
+  currency String  @db.Char(3)
+  fxRate   Decimal @map("fx_rate") @db.Decimal(18, 6)
+  total    Decimal @db.Decimal(18, 2)
+  totalBase Decimal @map("total_base") @db.Decimal(18, 2)
+
+  // <doc>.
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  // <audit>.
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?  @map("created_by") @db.Uuid
+  updatedBy String?  @map("updated_by") @db.Uuid
+
+  invoice Invoice           @relation(fields: [invoiceId], references: [id])
+  lines   SalesReturnLine[]
+
+  @@index([customerId, returnDate])
+  @@index([status])
+  @@map("sales_returns")
+}
+
+model SalesReturnLine {
+  id              String @id @default(uuid(7)) @db.Uuid
+  returnId        String @map("return_id") @db.Uuid
+  invoiceLineId   String @map("invoice_line_id") @db.Uuid
+
+  itemId   String @map("item_id") @db.Uuid
+  itemSku  String @map("item_sku") @db.VarChar(40)
+  itemName String @map("item_name") @db.VarChar(160)
+
+  quantity  Decimal @db.Decimal(18, 3)
+  /// From the invoice line.
+  unitPrice Decimal @map("unit_price") @db.Decimal(18, 6)
+  lineTotal Decimal @map("line_total") @db.Decimal(18, 2)
+
+  /// RESTOCK goes back to stock (M4.9), SCRAP does not.
+  condition ReturnCondition
+
+  return      SalesReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  invoiceLine InvoiceLine @relation(fields: [invoiceLineId], references: [id])
+
+  @@index([invoiceLineId])
+  @@map("sales_return_lines")
+}
+
+/// Append-only (02-conventions.md "Ledger conventions"); a correction is a
+/// reversing entry that points at the original through `reversalOfId`. The
+/// balance of a customer in one currency is the sum of `amount`.
+model CustomerLedgerEntry {
+  id         String @id @default(uuid(7)) @db.Uuid
+  customerId String @map("customer_id") @db.Uuid
+
+  currency String @db.Char(3)
+  /// Signed; positive = the customer owes us.
+  amount Decimal @db.Decimal(18, 2)
+  fxRate Decimal @map("fx_rate") @db.Decimal(18, 6)
+  /// Signed, for period reports only.
+  baseAmount Decimal @map("base_amount") @db.Decimal(18, 2)
+
+  entryType    PartyEntryType @map("entry_type")
+  sourceType   String         @map("source_type") @db.VarChar(30)
+  sourceId     String?        @map("source_id") @db.Uuid
+  reversalOfId String?        @map("reversal_of_id") @db.Uuid
+
+  businessDate DateTime @map("business_date") @db.Date
+  occurredAt   DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  note         String?  @db.Text
+  createdBy    String?  @map("created_by") @db.Uuid
+
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(160)
+
+  customer Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId, currency, occurredAt])
+  @@index([sourceType, sourceId])
+  @@map("customer_ledger_entries")
+}
