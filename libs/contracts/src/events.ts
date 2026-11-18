@@ -357,3 +357,42 @@ export const productionRunReversedDataSchema = z
 export type ProductionRunReversedData = z.infer<
   typeof productionRunReversedDataSchema
 >;
+
+/**
+ * Fuel was logged on an equipment (M3.6) — consumer: inventory.
+ *
+ * Inventory consumes it as `FUEL_CONSUMPTION` at the current average and
+ * answers with the cost, which is how a generator's diesel reaches the
+ * period's production cost without production knowing any price.
+ */
+export const PRODUCTION_FUEL_USAGE_RECORDED_EVENT =
+  'production.fuel-usage.recorded.v1';
+
+export const productionFuelUsageRecordedDataSchema = z
+  .object({
+    usageId: z.uuid(),
+    fuelItemId: z.uuid(),
+    quantity: z.string(),
+    equipmentId: z.uuid(),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  })
+  .strict();
+
+export type ProductionFuelUsageRecordedData = z.infer<
+  typeof productionFuelUsageRecordedDataSchema
+>;
+
+/**
+ * A fuel log was voided (M3.6) — inventory reverses its consumption. The
+ * document keeps its cost; the reversal is a second movement.
+ */
+export const PRODUCTION_FUEL_USAGE_VOIDED_EVENT =
+  'production.fuel-usage.voided.v1';
+
+export const productionFuelUsageVoidedDataSchema = z
+  .object({ usageId: z.uuid() })
+  .strict();
+
+export type ProductionFuelUsageVoidedData = z.infer<
+  typeof productionFuelUsageVoidedDataSchema
+>;

@@ -844,3 +844,165 @@ export function parseRunResendMessage(value: unknown): RunResendMessage {
 export function parseRunReverseMessage(value: unknown): RunReverseMessage {
   return runReverseMessageSchema.parse(value);
 }
+
+/* ─── fuel usage logs (M3.6) ────────────────────────────────────────────────
+ *
+ * Fuel belongs to the EQUIPMENT, not to a run: the generator serves the whole
+ * plant, so `runId` is optional and reports distribute the cost over the
+ * period (07-production.md). The snapshot of the fuel item comes from
+ * inventory at entry time, and the cost comes back from inventory after it
+ * consumed the fuel at the current average.
+ */
+
+export const PRODUCTION_FUEL_CREATE_RPC = 'production.fuel-usage.create';
+export const PRODUCTION_FUEL_VOID_RPC = 'production.fuel-usage.void';
+export const PRODUCTION_FUEL_GET_RPC = 'production.fuel-usage.get';
+export const PRODUCTION_FUEL_LIST_RPC = 'production.fuel-usage.list';
+
+/** `fuel_usage_logs.status`: a confirmed log can be voided, never edited. */
+export const fuelLogStatusSchema = z.enum(['CONFIRMED', 'VOIDED']);
+export type ContractFuelLogStatus = z.infer<typeof fuelLogStatusSchema>;
+
+export const fuelLogSnapshotSchema = z
+  .object({
+    usageId: z.uuid(),
+    equipmentId: z.uuid(),
+    equipmentCode: z.string().nullable(),
+    fuelItemId: z.uuid(),
+    fuelSku: z.string(),
+    fuelName: z.string(),
+    unitCode: z.string(),
+    quantity: z.string(),
+    businessDate: z.string(),
+    runId: z.uuid().nullable(),
+    hoursRun: z.string().nullable(),
+    status: fuelLogStatusSchema,
+    inventoryStatus: runSyncStatusSchema,
+    unitCostBase: z.string().nullable(),
+    totalCostBase: z.string().nullable(),
+    note: z.string().nullable(),
+    voidedAt: z.string().nullable(),
+    voidedBy: z.uuid().nullable(),
+    voidReason: z.string().nullable(),
+  })
+  .strict();
+
+export type FuelLogSnapshot = z.infer<typeof fuelLogSnapshotSchema>;
+
+export const fuelCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    equipmentId: z.uuid(),
+    fuelItemId: z.uuid(),
+    quantity: z
+      .string()
+      .regex(
+        /^\d{1,15}(\.\d{1,3})?$/,
+        'must be a non-negative decimal with at most 3 fraction digits',
+      ),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    /** Optional link to the run the fuel was burnt for. */
+    runId: z.uuid().optional(),
+    hoursRun: z
+      .string()
+      .regex(/^\d{1,4}(\.\d{1,2})?$/, 'must be a decimal with at most 2 digits')
+      .optional(),
+    note: z.string().trim().max(4_000).optional(),
+  })
+  .strict();
+
+export type FuelCreateMessage = z.infer<typeof fuelCreateMessageSchema>;
+
+export const fuelCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'equipment_not_found',
+        'fuel_item_not_found',
+        'run_not_found',
+        'invalid_quantity',
+      ]),
+      itemIds: z.array(z.uuid()).optional(),
+    })
+    .strict(),
+]);
+
+export type FuelCreateResponse = z.infer<typeof fuelCreateResponseSchema>;
+
+export const fuelVoidMessageSchema = z
+  .object({
+    actor: actorField,
+    usageId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type FuelVoidMessage = z.infer<typeof fuelVoidMessageSchema>;
+
+export const fuelVoidResponseSchema = z.union([
+  z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_voidable']),
+    })
+    .strict(),
+]);
+
+export type FuelVoidResponse = z.infer<typeof fuelVoidResponseSchema>;
+
+export const fuelGetMessageSchema = z.object({ usageId: z.uuid() }).strict();
+export type FuelGetMessage = z.infer<typeof fuelGetMessageSchema>;
+
+export const fuelGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+export type FuelGetResponse = z.infer<typeof fuelGetResponseSchema>;
+
+export const fuelLogsListMessageSchema = z
+  .object({
+    equipmentId: z.uuid().optional(),
+    runId: z.uuid().optional(),
+    status: fuelLogStatusSchema.optional(),
+    inventoryStatus: runSyncStatusSchema.optional(),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
+
+export type FuelLogsListMessage = z.infer<typeof fuelLogsListMessageSchema>;
+
+export const fuelLogsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    logs: z.array(fuelLogSnapshotSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+  })
+  .strict();
+
+export type FuelLogsListResponse = z.infer<
+  typeof fuelLogsListResponseSchema
+>;
+
+export function parseFuelCreateMessage(value: unknown): FuelCreateMessage {
+  return fuelCreateMessageSchema.parse(value);
+}
+
+export function parseFuelVoidMessage(value: unknown): FuelVoidMessage {
+  return fuelVoidMessageSchema.parse(value);
+}
+
+export function parseFuelGetMessage(value: unknown): FuelGetMessage {
+  return fuelGetMessageSchema.parse(value);
+}
+
+export function parseFuelLogsListMessage(value: unknown): FuelLogsListMessage {
+  return fuelLogsListMessageSchema.parse(value);
+}

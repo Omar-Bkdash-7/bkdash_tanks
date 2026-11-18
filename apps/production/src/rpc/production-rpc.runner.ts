@@ -10,6 +10,10 @@ import {
   PRODUCTION_EQUIPMENT_GET_RPC,
   PRODUCTION_EQUIPMENT_LIST_RPC,
   PRODUCTION_EQUIPMENT_UPDATE_RPC,
+  PRODUCTION_FUEL_CREATE_RPC,
+  PRODUCTION_FUEL_GET_RPC,
+  PRODUCTION_FUEL_LIST_RPC,
+  PRODUCTION_FUEL_VOID_RPC,
   PRODUCTION_RUNS_CANCEL_RPC,
   PRODUCTION_RUNS_COMPLETE_RPC,
   PRODUCTION_RUNS_CREATE_RPC,
@@ -36,10 +40,12 @@ import { EquipmentService } from '../equipment/equipment.service.js';
 import { BomService } from '../boms/bom.service.js';
 import { InventoryItemsResolver } from '../boms/items-resolver.js';
 import { RunService } from '../runs/run.service.js';
+import { FuelService } from '../fuel/fuel.service.js';
 import { InventoryRepliesConsumer } from '../consumers/inventory-replies.consumer.js';
 import { EquipmentRpcHandlers } from './equipment-rpc.handlers.js';
 import { BomRpcHandlers } from './bom-rpc.handlers.js';
 import { RunRpcHandlers } from './run-rpc.handlers.js';
+import { FuelRpcHandlers } from './fuel-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `production.*` queues (optional → brokerless). */
 export const PRODUCTION_RPC_RABBIT_URL = Symbol(
@@ -52,7 +58,8 @@ export const PRODUCTION_RPC_RABBIT_URL = Symbol(
  * - equipment (M3.1): create, update, get, list;
  * - recipes (M3.2): create, update, activate, get, list;
  * - runs (M3.3): create, update, start, complete, cancel, get, list;
- * - run replies (M3.5): re-send a rejected run, reverse a completed one.
+ * - run replies (M3.5): re-send a rejected run, reverse a completed one;
+ * - fuel logs (M3.6): create, void, get, list.
  *
  * Recipe entry and run planning call `inventory.items.resolve` over the same
  * channel through an `RpcClient` with Direct Reply-To, so the snapshots and
@@ -105,8 +112,12 @@ export class ProductionRpcRunner {
     const boms = new BomRpcHandlers(
       new BomService({ prisma: this.prisma, items }),
     );
+    const outbox = new OutboxService();
     const runs = new RunRpcHandlers(
-      new RunService({ prisma: this.prisma, outbox: new OutboxService(), items }),
+      new RunService({ prisma: this.prisma, outbox, items }),
+    );
+    const fuel = new FuelRpcHandlers(
+      new FuelService({ prisma: this.prisma, outbox, items }),
     );
 
     const server = new RpcServer(this.channel);
@@ -137,6 +148,10 @@ export class ProductionRpcRunner {
       [PRODUCTION_RUNS_LIST_RPC, (raw) => runs.handleList(raw)],
       [PRODUCTION_RUNS_RESEND_RPC, (raw) => runs.handleResend(raw)],
       [PRODUCTION_RUNS_REVERSE_RPC, (raw) => runs.handleReverse(raw)],
+      [PRODUCTION_FUEL_CREATE_RPC, (raw) => fuel.handleCreate(raw)],
+      [PRODUCTION_FUEL_VOID_RPC, (raw) => fuel.handleVoid(raw)],
+      [PRODUCTION_FUEL_GET_RPC, (raw) => fuel.handleGet(raw)],
+      [PRODUCTION_FUEL_LIST_RPC, (raw) => fuel.handleList(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
