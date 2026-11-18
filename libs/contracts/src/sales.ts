@@ -1,0 +1,491 @@
+import { z } from 'zod';
+
+/**
+ * The sales master-data RPCs of docs/tasks/m4.md M4.2 (`sales.customers.*`,
+ * `sales.price-lists.*`) over docs/design/08-sales.md. Same conventions as the
+ * procurement and production contracts: the message name IS the queue name,
+ * payloads are plain validated objects, every schema is `.strict()`, and a
+ * business refusal is `{ ok: false, reason }` rather than a transport error.
+ *
+ * Permissions: `sales:read` and `sales:write` are JWT claims the gateway
+ * checks before a message is sent (M4.11); sales has no users table, so the
+ * service records the actor on the audit columns and decides nothing about
+ * authorization.
+ */
+
+export const SALES_CUSTOMERS_CREATE_RPC = 'sales.customers.create';
+export const SALES_CUSTOMERS_UPDATE_RPC = 'sales.customers.update';
+export const SALES_CUSTOMERS_GET_RPC = 'sales.customers.get';
+export const SALES_CUSTOMERS_LIST_RPC = 'sales.customers.list';
+export const SALES_PRICE_LISTS_CREATE_RPC = 'sales.price-lists.create';
+export const SALES_PRICE_LISTS_UPDATE_RPC = 'sales.price-lists.update';
+export const SALES_PRICE_LISTS_GET_RPC = 'sales.price-lists.get';
+export const SALES_PRICE_LISTS_LIST_RPC = 'sales.price-lists.list';
+export const SALES_PRICE_LISTS_UPSERT_ITEM_RPC = 'sales.price-lists.items.upsert';
+export const SALES_PRICE_LISTS_REMOVE_ITEM_RPC = 'sales.price-lists.items.remove';
+
+/** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
+const actorField = z.object({ userId: z.uuid() }).strict();
+
+/** `customers.code` and `price_lists.code`. */
+const codeSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(20)
+  .regex(/^[A-Za-z0-9._-]+$/, 'must be letters, digits, dot, dash or underscore');
+
+/** ISO 4217 as the design stores it: `CHAR(3)`. */
+export const salesCurrencySchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Z]{3}$/, 'must be a three-letter ISO 4217 code');
+
+/** dec(18,2) on the wire. */
+const amountSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,16}(\.\d{1,2})?$/, 'must be an amount with at most two decimals');
+
+/** dec(18,6) on the wire: unit prices. */
+const priceSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be a price with at most six decimals');
+
+/** dec(18,3) on the wire: quantity tiers, which are positive (min_qty > 0). */
+const quantitySchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,15}(\.\d{1,3})?$/, 'must be a quantity with at most three decimals')
+  .refine((value) => Number(value) > 0, 'must be greater than zero');
+
+export const customerTypeSchema = z.enum(['WHOLESALE', 'RETAIL', 'WALK_IN']);
+export type ContractCustomerType = z.infer<typeof customerTypeSchema>;
+
+/**
+ * `MERGED` is set by the merge of M4.3; a customer document never moves back
+ * out of it.
+ */
+export const customerStatusSchema = z.enum([
+  'PENDING_APPROVAL',
+  'ACTIVE',
+  'BLOCKED',
+  'MERGED',
+]);
+export type ContractCustomerStatus = z.infer<typeof customerStatusSchema>;
+
+export const customerSnapshotSchema = z
+  .object({
+    customerId: z.uuid(),
+    code: z.string().min(1).max(20),
+    type: customerTypeSchema,
+    status: customerStatusSchema,
+    name: z.string().min(1).max(160),
+    contactName: z.string().max(120).nullable(),
+    phone: z.string().max(20).nullable(),
+    email: z.string().max(254).nullable(),
+    address: z.string().nullable(),
+    city: z.string().max(80).nullable(),
+    /** CUSTOMER user in `auth` (soft reference). */
+    userId: z.uuid().nullable(),
+    priceListId: z.uuid().nullable(),
+    /** null = no limit, 0 = cash only. */
+    creditLimitBase: z.string().nullable(),
+    paymentTermsDays: z.number().int().nullable(),
+    taxNumber: z.string().max(40).nullable(),
+    mergedIntoId: z.uuid().nullable(),
+    notes: z.string().nullable(),
+  })
+  .strict();
+
+export type CustomerSnapshot = z.infer<typeof customerSnapshotSchema>;
+
+export const customerCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    code: codeSchema,
+    type: customerTypeSchema,
+    /**
+     * Staff create master data that is immediately usable; self-registration
+     * (M4.3) passes PENDING_APPROVAL explicitly.
+     */
+    status: customerStatusSchema.optional(),
+    name: z.string().trim().min(1).max(160),
+    contactName: z.string().trim().min(1).max(120).optional(),
+    phone: z.string().trim().min(6).max(20).optional(),
+    email: z.email().max(254).optional(),
+    address: z.string().trim().max(4_000).optional(),
+    city: z.string().trim().min(1).max(80).optional(),
+    userId: z.uuid().optional(),
+    priceListId: z.uuid().optional(),
+    creditLimitBase: amountSchema.optional(),
+    paymentTermsDays: z.number().int().min(0).max(365).optional(),
+    taxNumber: z.string().trim().min(1).max(40).optional(),
+    notes: z.string().trim().max(4_000).optional(),
+  })
+  .strict();
+
+export type CustomerCreateMessage = z.infer<typeof customerCreateMessageSchema>;
+
+export const customerCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), customer: customerSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['duplicate_code', 'unknown_price_list', 'duplicate_user']),
+    })
+    .strict(),
+]);
+
+export type CustomerCreateResponse = z.infer<typeof customerCreateResponseSchema>;
+
+/** Absent = unchanged, `null` = cleared (the item-update convention). */
+export const customerUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    code: codeSchema.optional(),
+    type: customerTypeSchema.optional(),
+    status: customerStatusSchema.optional(),
+    name: z.string().trim().min(1).max(160).optional(),
+    contactName: z.string().trim().min(1).max(120).nullable().optional(),
+    phone: z.string().trim().min(6).max(20).nullable().optional(),
+    email: z.email().max(254).nullable().optional(),
+    address: z.string().trim().max(4_000).nullable().optional(),
+    city: z.string().trim().min(1).max(80).nullable().optional(),
+    priceListId: z.uuid().nullable().optional(),
+    creditLimitBase: amountSchema.nullable().optional(),
+    paymentTermsDays: z.number().int().min(0).max(365).nullable().optional(),
+    taxNumber: z.string().trim().min(1).max(40).nullable().optional(),
+    notes: z.string().trim().max(4_000).nullable().optional(),
+  })
+  .strict();
+
+export type CustomerUpdateMessage = z.infer<typeof customerUpdateMessageSchema>;
+
+export const customerUpdateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), customer: customerSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'duplicate_code',
+        'unknown_price_list',
+        'merged_customer',
+      ]),
+    })
+    .strict(),
+]);
+
+export type CustomerUpdateResponse = z.infer<typeof customerUpdateResponseSchema>;
+
+export const customerGetMessageSchema = z
+  .object({ customerId: z.uuid() })
+  .strict();
+
+export type CustomerGetMessage = z.infer<typeof customerGetMessageSchema>;
+
+export const customerGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), customer: customerSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type CustomerGetResponse = z.infer<typeof customerGetResponseSchema>;
+
+export const customersListMessageSchema = z
+  .object({
+    /** Matches the code, the name, the contact, the phone or the email. */
+    search: z.string().trim().min(1).max(120).optional(),
+    type: customerTypeSchema.optional(),
+    status: customerStatusSchema.optional(),
+    priceListId: z.uuid().optional(),
+    /** Merged records are dead by design; the default list hides them. */
+    includeMerged: z.boolean().default(false),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type CustomersListMessage = z.infer<typeof customersListMessageSchema>;
+
+export const customersListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    customers: z.array(customerSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type CustomersListResponse = z.infer<typeof customersListResponseSchema>;
+
+/* ─── price lists ─────────────────────────────────────────────────────────── */
+
+export const priceListItemSnapshotSchema = z
+  .object({
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    currency: z.string().length(3),
+    /** The tier's floor; the applied price is the highest tier at or below. */
+    minQty: z.string(),
+    unitPrice: z.string(),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type PriceListItemSnapshot = z.infer<
+  typeof priceListItemSnapshotSchema
+>;
+
+export const priceListSnapshotSchema = z
+  .object({
+    priceListId: z.uuid(),
+    code: z.string().min(1).max(20),
+    name: z.string().min(1).max(80),
+    isDefault: z.boolean(),
+    isActive: z.boolean(),
+  })
+  .strict();
+
+export type PriceListSnapshot = z.infer<typeof priceListSnapshotSchema>;
+
+/** `get` and every write answer the list with its items. */
+export const priceListDetailSchema = priceListSnapshotSchema
+  .extend({ items: z.array(priceListItemSnapshotSchema) })
+  .strict();
+
+export type PriceListDetail = z.infer<typeof priceListDetailSchema>;
+
+/** One price per (item, currency, quantity tier). */
+export const priceListItemInputSchema = z
+  .object({
+    itemId: z.uuid(),
+    currency: salesCurrencySchema,
+    minQty: quantitySchema.default('1'),
+    unitPrice: priceSchema,
+  })
+  .strict();
+
+export type PriceListItemInput = z.infer<typeof priceListItemInputSchema>;
+
+export const priceListCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    code: codeSchema,
+    name: z.string().trim().min(1).max(80),
+    isDefault: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    items: z.array(priceListItemInputSchema).min(1).max(200).optional(),
+  })
+  .strict();
+
+export type PriceListCreateMessage = z.infer<typeof priceListCreateMessageSchema>;
+
+export const priceListCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), priceList: priceListDetailSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'duplicate_code',
+        'unknown_item',
+        'archived_item',
+        'duplicate_item_tier',
+      ]),
+    })
+    .strict(),
+]);
+
+export type PriceListCreateResponse = z.infer<
+  typeof priceListCreateResponseSchema
+>;
+
+/** Items are changed through the two item RPCs, never by replacement here. */
+export const priceListUpdateMessageSchema = z
+  .object({
+    actor: actorField,
+    priceListId: z.uuid(),
+    code: codeSchema.optional(),
+    name: z.string().trim().min(1).max(80).optional(),
+    isDefault: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict();
+
+export type PriceListUpdateMessage = z.infer<typeof priceListUpdateMessageSchema>;
+
+export const priceListUpdateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), priceList: priceListDetailSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'duplicate_code']),
+    })
+    .strict(),
+]);
+
+export type PriceListUpdateResponse = z.infer<
+  typeof priceListUpdateResponseSchema
+>;
+
+export const priceListGetMessageSchema = z
+  .object({ priceListId: z.uuid() })
+  .strict();
+
+export type PriceListGetMessage = z.infer<typeof priceListGetMessageSchema>;
+
+export const priceListGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), priceList: priceListDetailSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type PriceListGetResponse = z.infer<typeof priceListGetResponseSchema>;
+
+export const priceListsListMessageSchema = z
+  .object({
+    search: z.string().trim().min(1).max(120).optional(),
+    includeInactive: z.boolean().default(false),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type PriceListsListMessage = z.infer<typeof priceListsListMessageSchema>;
+
+export const priceListsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    priceLists: z.array(priceListSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type PriceListsListResponse = z.infer<
+  typeof priceListsListResponseSchema
+>;
+
+/**
+ * Sets or replaces the price of one (item, currency, minQty) on a list; the
+ * inventory SKU and name are resolved by the service, never sent by the
+ * caller.
+ */
+export const priceListItemUpsertMessageSchema = z
+  .object({
+    actor: actorField,
+    priceListId: z.uuid(),
+    items: z.array(priceListItemInputSchema).min(1).max(200),
+  })
+  .strict();
+
+export type PriceListItemUpsertMessage = z.infer<
+  typeof priceListItemUpsertMessageSchema
+>;
+
+export const priceListItemUpsertResponseSchema = z.union([
+  z.object({ ok: z.literal(true), priceList: priceListDetailSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'unknown_item', 'archived_item']),
+    })
+    .strict(),
+]);
+
+export type PriceListItemUpsertResponse = z.infer<
+  typeof priceListItemUpsertResponseSchema
+>;
+
+/** Removes one tier; `minQty` defaults to the base tier of 1. */
+export const priceListItemRemoveMessageSchema = z
+  .object({
+    actor: actorField,
+    priceListId: z.uuid(),
+    itemId: z.uuid(),
+    currency: salesCurrencySchema,
+    minQty: quantitySchema.default('1'),
+  })
+  .strict();
+
+export type PriceListItemRemoveMessage = z.infer<
+  typeof priceListItemRemoveMessageSchema
+>;
+
+export const priceListItemRemoveResponseSchema = z.union([
+  z.object({ ok: z.literal(true), priceList: priceListDetailSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'item_not_found']),
+    })
+    .strict(),
+]);
+
+export type PriceListItemRemoveResponse = z.infer<
+  typeof priceListItemRemoveResponseSchema
+>;
+
+/* ─── parsers ─────────────────────────────────────────────────────────────── */
+
+export function parseCustomerCreateMessage(
+  value: unknown,
+): CustomerCreateMessage {
+  return customerCreateMessageSchema.parse(value);
+}
+
+export function parseCustomerUpdateMessage(
+  value: unknown,
+): CustomerUpdateMessage {
+  return customerUpdateMessageSchema.parse(value);
+}
+
+export function parseCustomerGetMessage(value: unknown): CustomerGetMessage {
+  return customerGetMessageSchema.parse(value);
+}
+
+export function parseCustomersListMessage(
+  value: unknown,
+): CustomersListMessage {
+  return customersListMessageSchema.parse(value);
+}
+
+export function parsePriceListCreateMessage(
+  value: unknown,
+): PriceListCreateMessage {
+  return priceListCreateMessageSchema.parse(value);
+}
+
+export function parsePriceListUpdateMessage(
+  value: unknown,
+): PriceListUpdateMessage {
+  return priceListUpdateMessageSchema.parse(value);
+}
+
+export function parsePriceListGetMessage(
+  value: unknown,
+): PriceListGetMessage {
+  return priceListGetMessageSchema.parse(value);
+}
+
+export function parsePriceListsListMessage(
+  value: unknown,
+): PriceListsListMessage {
+  return priceListsListMessageSchema.parse(value);
+}
+
+export function parsePriceListItemUpsertMessage(
+  value: unknown,
+): PriceListItemUpsertMessage {
+  return priceListItemUpsertMessageSchema.parse(value);
+}
+
+export function parsePriceListItemRemoveMessage(
+  value: unknown,
+): PriceListItemRemoveMessage {
+  return priceListItemRemoveMessageSchema.parse(value);
+}
