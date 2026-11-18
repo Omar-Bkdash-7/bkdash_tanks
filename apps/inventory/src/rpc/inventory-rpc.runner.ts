@@ -27,6 +27,7 @@ import {
 } from '@bkdash/messaging';
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import { PurchaseInvoiceConsumer } from '../consumers/purchase-invoice.consumer.js';
+import { ProductionRunConsumer } from '../consumers/production-run.consumer.js';
 import { StockEngine } from '../stock/stock-engine.js';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
@@ -135,8 +136,9 @@ export class InventoryRpcRunner {
     this.eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'inventory.outbox.channel_error');
     });
-    // The purchase side (M2.8): procurement's confirmation and cancellation
-    // land on `inventory.procurement`, and the consumer answers on the same
+    // The purchase side (M2.8) and the production side (M3.4): procurement's
+    // confirmation/cancellation land on `inventory.procurement`, a completed
+    // run on `inventory.production`, and both consumers answer on the same
     // exchange through the outbox.
     await setupTopology(this.eventsChannel, {
       bindings: [
@@ -145,14 +147,26 @@ export class InventoryRpcRunner {
           producer: 'procurement',
           patterns: [...PurchaseInvoiceConsumer.patterns],
         },
+        {
+          consumer: 'inventory',
+          producer: 'production',
+          patterns: [...ProductionRunConsumer.patterns],
+        },
       ],
     });
+    const engine = new StockEngine(outbox);
     const purchaseConsumer = new PurchaseInvoiceConsumer(this.channel, {
       client: this.prisma,
-      engine: new StockEngine(outbox),
+      engine,
       outbox,
     });
     this.consumerTags.push(await purchaseConsumer.start());
+    const productionConsumer = new ProductionRunConsumer(this.channel, {
+      client: this.prisma,
+      engine,
+      outbox,
+    });
+    this.consumerTags.push(await productionConsumer.start());
     const publisher = new EventPublisher({ channel: this.eventsChannel });
     this.outboxWorker = new OutboxWorker({
       client: this.prisma,
