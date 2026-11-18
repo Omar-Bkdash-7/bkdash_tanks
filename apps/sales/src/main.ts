@@ -13,9 +13,19 @@ async function bootstrap(): Promise<void> {
   const logger = createLogger({ level: config.logLevel });
 
   const app = await NestFactory.create(
-    AppModule.forRoot({ config, logger }),
+    AppModule.forRoot({
+      config,
+      logger,
+      ...(process.env['DATABASE_URL']
+        ? { prismaUrl: process.env['DATABASE_URL'] }
+        : {}),
+      ...(process.env['SALES_RABBITMQ_URL']
+        ? { rabbitUrl: process.env['SALES_RABBITMQ_URL'] }
+        : {}),
+    }),
     { logger: new PinoLoggerService(logger) },
   );
+  app.enableShutdownHooks();
   app.useGlobalFilters(new AllExceptionsFilter(logger));
   await app.listen(config.port);
 }
