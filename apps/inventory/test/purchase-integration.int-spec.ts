@@ -100,7 +100,7 @@ describe('purchase invoice to stock (cross-service integration)', () => {
 
   beforeAll(async () => {
     configureMoney({
-      base: { code: 'IQD', decimals: 3 },
+      base: { code: 'SYP', decimals: 0 },
       secondary: { code: 'USD', decimals: 2 },
     });
     inventoryDb = await startPostgres();
@@ -294,7 +294,7 @@ describe('purchase invoice to stock (cross-service integration)', () => {
       (row) => row !== null && row.onHand.toString() === '10',
       'the PURCHASE movement',
     );
-    // 10 x 100 USD = 1,000 USD x 1,500 = 1,500,000 IQD -> 150,000 per kg.
+    // 10 x 100 USD = 1,000 USD x 1,500 = 1,500,000 SYP -> 150,000 per kg.
     expect(balance!.avgCostBase.toString()).toBe('150000');
     expect(balance!.valueBase.toString()).toBe('1500000');
 

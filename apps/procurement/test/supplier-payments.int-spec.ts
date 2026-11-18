@@ -47,10 +47,10 @@ describe('supplier payments (integration)', () => {
   };
 
   beforeAll(async () => {
-    // IQD is BASE (3 decimals), USD the secondary currency (2 decimals): the
-    // design's 1 USD = 15,000 IQD example.
+    // SYP is BASE (0 decimals), USD the secondary currency (2 decimals): the
+    // design's 1 USD = 15,000 SYP example.
     configureMoney({
-      base: { code: 'IQD', decimals: 3 },
+      base: { code: 'SYP', decimals: 0 },
       secondary: { code: 'USD', decimals: 2 },
     });
 
@@ -135,7 +135,7 @@ describe('supplier payments (integration)', () => {
     });
   }
 
-  it('settles 500 USD of debt with a 7,500,000 IQD tender at the design rate', async () => {
+  it('settles 500 USD of debt with a 7,500,000 SYP tender at the design rate', async () => {
     const supplierId = await newSupplier();
     const invoice = await confirmedInvoice({ supplierId, amount: '1000' });
 
@@ -143,7 +143,7 @@ describe('supplier payments (integration)', () => {
       actor: ACTOR,
       supplierId,
       paymentDate: '2026-02-01',
-      tenderCurrency: 'IQD',
+      tenderCurrency: 'SYP',
       tenderAmount: '7500000',
       fxRate: '1',
       settleCurrency: 'USD',
@@ -156,7 +156,7 @@ describe('supplier payments (integration)', () => {
 
     const payment = response.payment;
     expect(payment.docNo).toMatch(/^SPY-2026-\d{6}$/);
-    expect(payment.tenderCurrency).toBe('IQD');
+    expect(payment.tenderCurrency).toBe('SYP');
     expect(payment.tenderAmount).toBe('7500000');
     expect(payment.fxRate).toBe('1');
     expect(payment.baseAmount).toBe('7500000');
@@ -197,7 +197,7 @@ describe('supplier payments (integration)', () => {
       paymentId: payment.paymentId,
       supplierId,
       supplierName: `Payment supplier ${seq - 1}`,
-      tenderCurrency: 'IQD',
+      tenderCurrency: 'SYP',
       tenderAmount: '7500000',
       fxRate: '1',
       baseAmount: '7500000',
@@ -296,10 +296,10 @@ describe('supplier payments (integration)', () => {
       actor: ACTOR,
       supplierId,
       paymentDate: '2026-02-03',
-      tenderCurrency: 'IQD',
+      tenderCurrency: 'SYP',
       tenderAmount: '150000',
       fxRate: '1',
-      settleCurrency: 'IQD',
+      settleCurrency: 'SYP',
       allocations: [{ invoiceId: invoice.invoiceId, amount: '100' }],
       method: 'CASH',
     });
@@ -342,10 +342,10 @@ describe('supplier payments (integration)', () => {
       actor: ACTOR,
       supplierId,
       paymentDate: '2026-02-03',
-      tenderCurrency: 'IQD',
+      tenderCurrency: 'SYP',
       tenderAmount: '1000',
       fxRate: '2',
-      settleCurrency: 'IQD',
+      settleCurrency: 'SYP',
       method: 'CASH',
     });
     expect(wrongRate).toEqual({ ok: false, reason: 'invalid_fx_rate' });
@@ -549,7 +549,7 @@ describe('supplier payments (integration)', () => {
     expect(entries).toHaveLength(2);
     expect(entries[1].entryType).toBe('PAYMENT_VOID');
     expect(entries[1].amount.toString()).toBe('100');
-    // 100 USD at 15,000 IQD.
+    // 100 USD at 15,000 SYP.
     expect(entries[1].baseAmount.toString()).toBe('1500000');
     expect(entries[1].reversalOfId).toBe(entries[0].id);
 

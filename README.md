@@ -343,9 +343,9 @@ JWT_PUBLIC_KEY="..."
 JWT_PRIVATE_KEY="..."
 
 # Application
-BASE_CURRENCY="IQD"
+BASE_CURRENCY="SYP"
 SECONDARY_CURRENCY="USD"
-FACTORY_TIMEZONE="Asia/Baghdad"
+FACTORY_TIMEZONE="Asia/Damascus"
 ```
 
 See `deploy/compose/.env.example` for a complete template.

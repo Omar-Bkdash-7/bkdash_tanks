@@ -54,9 +54,9 @@ describe('purchase invoices (integration)', () => {
   };
 
   beforeAll(async () => {
-    // USD is the secondary currency of these tests: 2 decimals. IQD the base.
+    // USD is the secondary currency of these tests: 2 decimals. SYP the base.
     configureMoney({
-      base: { code: 'IQD', decimals: 3 },
+      base: { code: 'SYP', decimals: 0 },
       secondary: { code: 'USD', decimals: 2 },
     });
 
@@ -100,7 +100,7 @@ describe('purchase invoices (integration)', () => {
   });
 
   let seq = 0;
-  /** A USD invoice at the design's example rate (1 USD = 1,500 IQD). */
+  /** A USD invoice at the design's example rate (1 USD = 1,500 SYP). */
   function createMessage(overrides: Record<string, unknown> = {}) {
     seq += 1;
     return {
@@ -138,7 +138,7 @@ describe('purchase invoices (integration)', () => {
     expect(invoice.docNo).toMatch(/^PUR-2026-\d{6}$/);
     expect(invoice.subtotal).toBe('900');
     expect(invoice.total).toBe('900');
-    // 900 USD x 1,500 = 1,350,000 IQD.
+    // 900 USD x 1,500 = 1,350,000 SYP.
     expect(invoice.totalBase).toBe('1350000');
     expect(invoice.lines).toHaveLength(1);
     expect(invoice.lines[0]).toMatchObject({
@@ -151,7 +151,7 @@ describe('purchase invoices (integration)', () => {
       unitPrice: '100',
       discountAmount: '100',
       lineTotal: '900',
-      // (900 / 10) x 1,500 = 135,000 IQD per kg.
+      // (900 / 10) x 1,500 = 135,000 SYP per kg.
       unitCostBase: '135000',
     });
 

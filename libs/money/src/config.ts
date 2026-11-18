@@ -10,14 +10,14 @@ import './decimal-config.js';
  * The two configured currencies are the WHOLE universe of currencies this
  * deployment knows (02-conventions.md: `CHAR(3)`, allowed values are
  * `BASE_CURRENCY` and `SECONDARY_CURRENCY` only, there is no currency
- * table). Exponents are the ISO 4217 minor-unit exponents (e.g. IQD = 3,
+ * table). Exponents are the ISO 4217 minor-unit exponents (e.g. KWD = 3,
  * USD = 2, JPY = 0) and are configuration too — nothing derives them from
  * the code.
  */
 
 /** One configured currency: ISO code + minor-unit exponent ("decimals"). */
 export interface CurrencyDefinition {
-  /** Canonical (trimmed, uppercased) ISO 4217 code, e.g. `IQD`. */
+  /** Canonical (trimmed, uppercased) ISO 4217 code, e.g. `KWD`. */
   readonly code: string;
   /** Minor-unit exponent the configured deployment treats the code as. */
   readonly decimals: number;

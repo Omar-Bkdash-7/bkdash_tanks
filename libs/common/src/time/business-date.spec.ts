@@ -14,7 +14,7 @@ describe('businessDate / formatBusinessDate (across time zones)', () => {
 
   it('rolls to the next calendar day east of UTC', () => {
     // 23:30Z + 03:00 → 2026-01-16T02:30 local
-    expect(businessDate('Asia/Baghdad', instant)).toBe('2026-01-16');
+    expect(businessDate('Asia/Damascus', instant)).toBe('2026-01-16');
   });
 
   it('rolls to the previous calendar day west of UTC', () => {
@@ -87,7 +87,7 @@ describe('parseBusinessDate', () => {
   });
 
   it('round-trips format → parse', () => {
-    const iso = businessDate('Asia/Baghdad', Date.UTC(2026, 5, 30, 23, 0));
+    const iso = businessDate('Asia/Damascus', Date.UTC(2026, 5, 30, 23, 0));
     expect(parseBusinessDate(iso).iso).toBe(iso);
   });
 });
