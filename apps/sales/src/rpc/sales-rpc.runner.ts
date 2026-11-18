@@ -10,6 +10,12 @@ import {
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
+  SALES_ORDERS_CANCEL_RPC,
+  SALES_ORDERS_CONFIRM_RPC,
+  SALES_ORDERS_CREATE_RPC,
+  SALES_ORDERS_GET_RPC,
+  SALES_ORDERS_LIST_RPC,
+  SALES_ORDERS_REJECT_RPC,
   SALES_PRICE_LISTS_CREATE_RPC,
   SALES_PRICE_LISTS_GET_RPC,
   SALES_PRICE_LISTS_LIST_RPC,
@@ -32,6 +38,9 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { CustomerService } from '../customers/customer.service.js';
 import { PriceListService } from '../pricing/price-lists.service.js';
 import { InventoryPriceItemsResolver } from '../pricing/items-resolver.js';
+import { InventoryOrderItemsResolver } from '../pricing/order-items-resolver.js';
+import { OrderService } from '../orders/order.service.js';
+import { OrderRpcHandlers } from './order-rpc.handlers.js';
 import { ItemChangedConsumer } from '../consumers/item-changed.consumer.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
@@ -47,7 +56,8 @@ export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
  * - accounts (M4.3): approve a self-registered customer, merge it into an
  *   existing one;
  * - price lists (M4.2): create, update, get, list, item upsert and item
- *   removal.
+ *   removal;
+ * - orders (M4.4): create, get, list, confirm, cancel and reject.
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
@@ -55,7 +65,8 @@ export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
  * `inventory.item.changed` (the snapshot refresh) and auth's
  * `user.registered` / `user.status-changed` (the account link, M4.3), and
  * publishes `sales.customer.approved` through the transactional outbox — its
- * first event, so the outbox worker joins the runner here.
+ * first event, so the outbox worker joins the runner here — and, since M4.4,
+ * `sales.order.requested`, `confirmed` and `cancelled` from the same worker.
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e and unit tests) stay legitimate, the inventory/M1.4 pattern.
@@ -101,6 +112,10 @@ export class SalesRpcRunner {
     const priceLists = new PriceListRpcHandlers(
       new PriceListService({ prisma: this.prisma, items }),
     );
+    const orderItems = new InventoryOrderItemsResolver({ client: rpcClient });
+    const orders = new OrderRpcHandlers(
+      new OrderService({ prisma: this.prisma, outbox, items: orderItems }),
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -112,6 +127,12 @@ export class SalesRpcRunner {
       [SALES_CUSTOMERS_LIST_RPC, (raw) => customers.handleList(raw)],
       [SALES_CUSTOMERS_APPROVE_RPC, (raw) => customers.handleApprove(raw)],
       [SALES_CUSTOMERS_MERGE_RPC, (raw) => customers.handleMerge(raw)],
+      [SALES_ORDERS_CREATE_RPC, (raw) => orders.handleCreate(raw)],
+      [SALES_ORDERS_GET_RPC, (raw) => orders.handleGet(raw)],
+      [SALES_ORDERS_LIST_RPC, (raw) => orders.handleList(raw)],
+      [SALES_ORDERS_CONFIRM_RPC, (raw) => orders.handleConfirm(raw)],
+      [SALES_ORDERS_CANCEL_RPC, (raw) => orders.handleCancel(raw)],
+      [SALES_ORDERS_REJECT_RPC, (raw) => orders.handleReject(raw)],
       [SALES_PRICE_LISTS_CREATE_RPC, (raw) => priceLists.handleCreate(raw)],
       [SALES_PRICE_LISTS_UPDATE_RPC, (raw) => priceLists.handleUpdate(raw)],
       [SALES_PRICE_LISTS_GET_RPC, (raw) => priceLists.handleGet(raw)],

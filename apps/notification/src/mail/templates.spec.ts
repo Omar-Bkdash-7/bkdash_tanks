@@ -9,7 +9,34 @@ describe('renderNotification', () => {
       'OTP_LOGIN',
       'WELCOME',
       'CUSTOMER_APPROVED',
+      'ORDER_REQUESTED',
     ]);
+  });
+
+  it('renders the ORDER_REQUESTED staff alert in both languages', () => {
+    const params = {
+      orderNo: 'SO-2026-000012',
+      customerName: 'Al Noor Trading',
+      total: '120.50',
+      currency: 'USD',
+    };
+    const ar = renderNotification('ORDER_REQUESTED', 'ar', params);
+    expect(ar.subject).toBe(
+      '\u0637\u0644\u0628 \u062c\u062f\u064a\u062f \u0641\u064a \u0628\u0643\u062f\u0627\u0634',
+    );
+    expect(ar.html).toContain('<html dir="rtl" lang="ar">');
+    expect(ar.html).toContain('SO-2026-000012');
+    expect(ar.text).toContain('120.50 USD');
+
+    const en = renderNotification('ORDER_REQUESTED', 'en', params);
+    expect(en.subject).toBe('New customer order in bkdash');
+    expect(en.html).toContain('Al Noor Trading');
+    expect(en.text).toContain('SO-2026-000012');
+    expect(en.text).toContain('confirm or reject');
+
+    expect(() =>
+      renderNotification('ORDER_REQUESTED', 'en', { orderNo: 'SO-1' }),
+    ).toThrow(TypeError);
   });
 
   it('renders CUSTOMER_APPROVED in both languages without caller data', () => {
