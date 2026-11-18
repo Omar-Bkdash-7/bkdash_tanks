@@ -145,9 +145,9 @@ describe('notification OTP command, full path (integration)', () => {
     const config: AppConfig = {
       port: 0,
       logLevel: 'warn',
-      baseCurrency: 'IQD',
+      baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
-      factoryTimezone: 'Asia/Baghdad',
+      factoryTimezone: 'Asia/Damascus',
     };
 
     const moduleRef = await Test.createTestingModule({

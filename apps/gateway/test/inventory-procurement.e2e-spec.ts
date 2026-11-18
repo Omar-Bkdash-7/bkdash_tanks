@@ -43,9 +43,9 @@ const SID = '0190f0aa-0000-7000-8000-0000000000c1';
 const config: AppConfig = {
   port: 0,
   logLevel: 'silent',
-  baseCurrency: 'IQD',
+  baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
-  factoryTimezone: 'Asia/Baghdad',
+  factoryTimezone: 'Asia/Damascus',
 };
 
 /**
@@ -137,7 +137,7 @@ describe('gateway inventory and procurement routes (e2e)', () => {
 
   beforeAll(async () => {
     configureMoney({
-      base: { code: 'IQD', decimals: 3 },
+      base: { code: 'SYP', decimals: 0 },
       secondary: { code: 'USD', decimals: 2 },
     });
     inventoryDb = await startPostgres();
@@ -327,7 +327,7 @@ describe('gateway inventory and procurement routes (e2e)', () => {
     state.invoiceId = invoice.body.invoice.invoiceId as string;
     expect(invoice.body.invoice.total).toBe('1000');
     expect(invoice.body.invoice.totalBase).toBe('15000000');
-    // (1000 USD / 10 kg) x 15,000 IQD.
+    // (1000 USD / 10 kg) x 15,000 SYP.
     expect(invoice.body.invoice.lines[0].unitCostBase).toBe('1500000');
 
     const confirmed = await http()
@@ -392,7 +392,7 @@ describe('gateway inventory and procurement routes (e2e)', () => {
       .send({
         supplierId: state.supplierId,
         paymentDate: '2026-04-10',
-        tenderCurrency: 'IQD',
+        tenderCurrency: 'SYP',
         tenderAmount: '7500000',
         fxRate: '1',
         settleCurrency: 'USD',

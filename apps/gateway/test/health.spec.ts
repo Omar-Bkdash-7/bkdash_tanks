@@ -20,9 +20,9 @@ import { ThrottlerStorageService } from '@nestjs/throttler';
 const config: AppConfig = {
   port: 0,
   logLevel: 'silent',
-  baseCurrency: 'IQD',
+  baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
-  factoryTimezone: 'Asia/Baghdad',
+  factoryTimezone: 'Asia/Damascus',
 };
 
 /**

@@ -19,7 +19,7 @@ import {
  */
 
 const TEST_CONFIG = {
-  base: { code: 'IQD', decimals: 3 },
+  base: { code: 'KWD', decimals: 3 },
   secondary: { code: 'USD', decimals: 2 },
 };
 
@@ -37,8 +37,8 @@ function scaledString(scale: 2 | 3): fc.Arbitrary<{ value: string; units: number
 }
 
 /** Money of the CONFIGURED pair, at its currency scale, strings only. */
-function arbMoney(currency: 'IQD' | 'USD'): fc.Arbitrary<Money> {
-  return scaledString(currency === 'IQD' ? 3 : 2).map(
+function arbMoney(currency: 'KWD' | 'USD'): fc.Arbitrary<Money> {
+  return scaledString(currency === 'KWD' ? 3 : 2).map(
     (raw) => new Money(raw.value, currency),
   );
 }
@@ -51,7 +51,7 @@ describe('money properties', () => {
 
   it('add is commutative and stays at the currency scale', () => {
     fc.assert(
-      fc.property(arbMoney('IQD'), arbMoney('IQD'), (a, b) => {
+      fc.property(arbMoney('KWD'), arbMoney('KWD'), (a, b) => {
         expect(a.add(b).equals(b.add(a))).toBe(true);
         expect(a.add(b).toString()).toBe(b.add(a).toString());
         const scaleCheck = a.add(b).amount.toDecimalPlaces(3).eq(a.add(b).amount);
@@ -62,7 +62,7 @@ describe('money properties', () => {
 
   it('(a − b) + b returns a, exactly', () => {
     fc.assert(
-      fc.property(arbMoney('IQD'), arbMoney('IQD'), (a, b) => {
+      fc.property(arbMoney('KWD'), arbMoney('KWD'), (a, b) => {
         expect(a.subtract(b).add(b).equals(a)).toBe(true);
       }),
     );
@@ -70,11 +70,11 @@ describe('money properties', () => {
 
   it('add and subtract throw on a currency mismatch, every time', () => {
     fc.assert(
-      fc.property(arbMoney('IQD'), arbMoney('USD'), (iqd, usd) => {
-        expect(() => iqd.add(usd)).toThrow(/cannot add IQD and USD/);
-        expect(() => usd.add(iqd)).toThrow(/cannot add USD and IQD/);
-        expect(() => iqd.subtract(usd)).toThrow(
-          /cannot subtract IQD and USD/,
+      fc.property(arbMoney('KWD'), arbMoney('USD'), (kwd, usd) => {
+        expect(() => kwd.add(usd)).toThrow(/cannot add KWD and USD/);
+        expect(() => usd.add(kwd)).toThrow(/cannot add USD and KWD/);
+        expect(() => kwd.subtract(usd)).toThrow(
+          /cannot subtract KWD and USD/,
         );
       }),
     );
@@ -112,7 +112,7 @@ describe('money properties', () => {
 
   it('serialization round-trips: toString → constructor → toString', () => {
     fc.assert(
-      fc.property(arbMoney('IQD'), (m) => {
+      fc.property(arbMoney('KWD'), (m) => {
         const reparsed = new Money(m.toString(), m.currency);
         expect(reparsed.equals(m)).toBe(true);
         expect(reparsed.toString()).toBe(m.toString());
@@ -130,10 +130,10 @@ describe('money properties', () => {
           const baseAmount = toBase(
             new Money(String(n), 'USD'),
             String(rate),
-            'IQD',
+            'KWD',
           );
           // exact scaling (numeric equality, string-independent)
-          expect(baseAmount.equals(new Money(String(n * rate), 'IQD'))).toBe(true);
+          expect(baseAmount.equals(new Money(String(n * rate), 'KWD'))).toBe(true);
           // The reference example generalizes: what was handed over in BASE
           // settles exactly n secondary again.
           const settle = convertSettle(baseAmount, '1', 'USD', String(rate));
@@ -148,13 +148,13 @@ describe('money properties', () => {
     fc.assert(
       fc.property(nonPositive, (rate) => {
         expect(() =>
-          toBase(new Money('1', 'USD'), rate, 'IQD'),
+          toBase(new Money('1', 'USD'), rate, 'KWD'),
         ).toThrow(/fxRate must be > 0/);
         expect(() =>
-          convertSettle(new Money('1', 'IQD'), '1', 'USD', rate),
+          convertSettle(new Money('1', 'KWD'), '1', 'USD', rate),
         ).toThrow(/settleFxRate must be > 0/);
         expect(() =>
-          convertSettle(new Money('1', 'IQD'), rate, 'USD', '1'),
+          convertSettle(new Money('1', 'KWD'), rate, 'USD', '1'),
         ).toThrow(/tenderFxRate must be > 0/);
       }),
     );
@@ -162,8 +162,8 @@ describe('money properties', () => {
 
   it('configuration defines the whole universe (no third currency exists)', () => {
     fc.assert(
-      fc.property(arbMoney('IQD'), arbMoney('USD'), (iqd, usd) => {
-        expect(currencyOf(iqd.currency).decimals).toBe(3);
+      fc.property(arbMoney('KWD'), arbMoney('USD'), (kwd, usd) => {
+        expect(currencyOf(kwd.currency).decimals).toBe(3);
         expect(currencyOf(usd.currency).decimals).toBe(2);
         expect(() => currencyOf('GBP')).toThrow(/unknown currency "GBP"/);
       }),

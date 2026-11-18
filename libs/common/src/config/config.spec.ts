@@ -4,9 +4,9 @@ import { loadConfig } from './config.js';
 const validEnv = {
   PORT: '8080',
   LOG_LEVEL: 'debug',
-  BASE_CURRENCY: 'IQD',
+  BASE_CURRENCY: 'SYP',
   SECONDARY_CURRENCY: 'USD',
-  FACTORY_TIMEZONE: 'Asia/Baghdad',
+  FACTORY_TIMEZONE: 'Asia/Damascus',
 } satisfies Record<string, string>;
 
 describe('loadConfig (schema-validated, fail fast)', () => {
@@ -15,9 +15,9 @@ describe('loadConfig (schema-validated, fail fast)', () => {
     expect(config).toEqual({
       port: 8080,
       logLevel: 'debug',
-      baseCurrency: 'IQD',
+      baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
-      factoryTimezone: 'Asia/Baghdad',
+      factoryTimezone: 'Asia/Damascus',
     });
     expect(Object.isFrozen(config)).toBe(true);
   });
@@ -52,18 +52,18 @@ describe('loadConfig (schema-validated, fail fast)', () => {
 
   it('rejects a 4-letter currency code', () => {
     expect(() =>
-      loadConfig({ ...validEnv, BASE_CURRENCY: 'IQDD' }),
+      loadConfig({ ...validEnv, BASE_CURRENCY: 'SYPD' }),
     ).toThrow(/3-letter ISO 4217/);
   });
 
   it('normalizes lowercase currency codes to uppercase', () => {
-    const config = loadConfig({ ...validEnv, BASE_CURRENCY: 'iqd' });
-    expect(config.baseCurrency).toBe('IQD');
+    const config = loadConfig({ ...validEnv, BASE_CURRENCY: 'syp' });
+    expect(config.baseCurrency).toBe('SYP');
   });
 
   it('rejects identical BASE_CURRENCY and SECONDARY_CURRENCY', () => {
     expect(() =>
-      loadConfig({ ...validEnv, SECONDARY_CURRENCY: 'IQD' }),
+      loadConfig({ ...validEnv, SECONDARY_CURRENCY: 'SYP' }),
     ).toThrow(/must differ/);
   });
 
@@ -75,7 +75,7 @@ describe('loadConfig (schema-validated, fail fast)', () => {
 
   it('coerces PORT from a string and defaults missing optional values', () => {
     const config = loadConfig({
-      BASE_CURRENCY: 'IQD',
+      BASE_CURRENCY: 'SYP',
       SECONDARY_CURRENCY: 'USD',
       FACTORY_TIMEZONE: 'UTC',
     });
@@ -93,6 +93,6 @@ describe('loadConfig (schema-validated, fail fast)', () => {
       ...validEnv,
       SOME_RANDOM: 'value',
     });
-    expect(config.baseCurrency).toBe('IQD');
+    expect(config.baseCurrency).toBe('SYP');
   });
 });

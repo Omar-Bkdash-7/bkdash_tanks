@@ -247,9 +247,9 @@ describe('auth OTP RPC flow, full path (e2e)', () => {
     const config: AppConfig = {
       port: 0,
       logLevel: 'warn',
-      baseCurrency: 'IQD',
+      baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
-      factoryTimezone: 'Asia/Baghdad',
+      factoryTimezone: 'Asia/Damascus',
     };
 
     // The OTP store wiring reads the Redis URL from the environment at

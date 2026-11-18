@@ -162,11 +162,11 @@ spec:
             - name: LOG_LEVEL
               value: "info"
             - name: BASE_CURRENCY
-              value: "IQD"
+              value: "SYP"
             - name: SECONDARY_CURRENCY
               value: "USD"
             - name: FACTORY_TIMEZONE
-              value: "Asia/Baghdad"
+              value: "Asia/Damascus"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

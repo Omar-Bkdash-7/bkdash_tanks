@@ -97,7 +97,7 @@ const createBodySchema = z
 const PAYMENT_EXAMPLE = {
   supplierId: '018f0000-0000-7cc2-9d3e-0000000000b1',
   paymentDate: '2026-04-10',
-  tenderCurrency: 'IQD',
+  tenderCurrency: 'SYP',
   tenderAmount: '7500000',
   fxRate: '1',
   settleCurrency: 'USD',
@@ -167,7 +167,7 @@ export class SupplierPaymentsController {
     schema: { type: 'object' },
     examples: {
       twoCurrencies: {
-        summary: '7,500,000 IQD settles 500 USD',
+        summary: '7,500,000 SYP settles 500 USD',
         value: PAYMENT_EXAMPLE,
       },
     },

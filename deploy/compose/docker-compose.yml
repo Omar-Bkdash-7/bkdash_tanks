@@ -218,9 +218,9 @@ services:
     environment:
       PORT: 3000
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      BASE_CURRENCY: ${BASE_CURRENCY:-SYP}
       SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
-      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Damascus}
       # PrismaModule reads DATABASE_URL when no explicit url is passed.
       DATABASE_URL: postgresql://${AUTH_DB_USER}:${AUTH_DB_PASSWORD}@postgres:5432/${AUTH_DB_NAME}
       AUTH_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
@@ -264,9 +264,9 @@ services:
     environment:
       PORT: 3000
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      BASE_CURRENCY: ${BASE_CURRENCY:-SYP}
       SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
-      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Damascus}
       # The app passes this to its Prisma module directly (no DATABASE_URL).
       NOTIFICATION_DATABASE_URL: postgresql://${NOTIFICATION_DB_USER}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME}
       NOTIFICATION_SMTP_HOST: mailpit
@@ -298,9 +298,9 @@ services:
     environment:
       PORT: 3000
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      BASE_CURRENCY: ${BASE_CURRENCY:-IQD}
+      BASE_CURRENCY: ${BASE_CURRENCY:-SYP}
       SECONDARY_CURRENCY: ${SECONDARY_CURRENCY:-USD}
-      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Baghdad}
+      FACTORY_TIMEZONE: ${FACTORY_TIMEZONE:-Asia/Damascus}
       # The PUBLIC half only — the gateway never holds the signing key.
       GATEWAY_JWT_PUBLIC_KEY: ${AUTH_JWT_PUBLIC_KEY:?set the base64 JWT pair in deploy/compose/.env}
       GATEWAY_JWT_KID: ${AUTH_JWT_KID:-bkdash-auth-1}

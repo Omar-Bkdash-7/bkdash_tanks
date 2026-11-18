@@ -12,29 +12,29 @@ import {
 
 /**
  * The operations of 16-libs.md under a test currency configuration
- * (base IQD, exponent 3; secondary USD, exponent 2).
+ * (base KWD, exponent 3; secondary USD, exponent 2).
  */
 const TEST_CONFIG = {
-  base: { code: 'IQD', decimals: 3 },
+  base: { code: 'KWD', decimals: 3 },
   secondary: { code: 'USD', decimals: 2 },
 };
 
 describe('money operations', () => {
-  let IQD: string;
+  let KWD: string;
   let USD: string;
 
   beforeAll(() => {
     configureMoney(TEST_CONFIG);
-    IQD = currencyOf('IQD').code;
+    KWD = currencyOf('KWD').code;
     USD = currencyOf('USD').code;
   });
 
   describe('lineTotal', () => {
     it('multiplies quantity × unit price at the price currency scale', () => {
       // 2.5 × 19.200 → 48.000, serialized fixed at 3 decimals
-      const total = lineTotal(new Quantity('2.5'), new Money('19.2', IQD));
+      const total = lineTotal(new Quantity('2.5'), new Money('19.2', KWD));
       expect(total.toString()).toBe('48.000');
-      expect(total.currency).toBe(IQD);
+      expect(total.currency).toBe(KWD);
     });
 
     it('rounds half-up per line (02-conventions rounding row)', () => {
@@ -66,7 +66,7 @@ describe('money operations', () => {
       expect(
         documentTotals(USD, [], '0', '0', '0').toString(),
       ).toBe('0.00');
-      expect(documentTotals(IQD, []).currency).toBe(IQD);
+      expect(documentTotals(KWD, []).currency).toBe(KWD);
     });
 
     it('accepts Money or raw decimals for the components (wrapped with currency)', () => {
@@ -84,17 +84,17 @@ describe('money operations', () => {
 
     it('defaults discount, delivery and tax to 0', () => {
       expect(
-        documentTotals(IQD, [new Money('100.999', IQD), new Money('1.001', IQD)]).toString(),
+        documentTotals(KWD, [new Money('100.999', KWD), new Money('1.001', KWD)]).toString(),
       ).toBe('102.000');
     });
 
     it('throws when a line or a component is in another currency', () => {
       expect(() =>
-        documentTotals(IQD, [new Money('1', IQD), new Money('1', USD)]),
-      ).toThrow(/mismatch — line is USD, document is IQD/);
+        documentTotals(KWD, [new Money('1', KWD), new Money('1', USD)]),
+      ).toThrow(/mismatch — line is USD, document is KWD/);
       expect(() =>
-        documentTotals(USD, [], new Money('1', IQD)),
-      ).toThrow(/component is IQD, document is USD/);
+        documentTotals(USD, [], new Money('1', KWD)),
+      ).toThrow(/component is KWD, document is USD/);
     });
 
     it('throws for an unknown document currency', () => {
@@ -118,8 +118,8 @@ describe('money operations', () => {
   describe('toBase', () => {
     it('multiplies by the fxRate and rounds half-up onto the base scale', () => {
       // The 02-conventions invoice example: 1000 SECONDARY at fxRate 15000.
-      const base = toBase(new Money('1000', USD), '15000', IQD);
-      expect(base.currency).toBe(IQD);
+      const base = toBase(new Money('1000', USD), '15000', KWD);
+      expect(base.currency).toBe(KWD);
       expect(base.toString()).toBe('15000000.000');
     });
 
@@ -128,22 +128,22 @@ describe('money operations', () => {
       // (1000.23 stays a 2-dp value here). 1000.23 × 14999.9995 =
       // 15003449.499885 → HALF_UP at 3 dp → .500
       expect(
-        toBase(new Money('1000.23', USD), '14999.9995', IQD).toString(),
+        toBase(new Money('1000.23', USD), '14999.9995', KWD).toString(),
       ).toBe('15003449.500');
     });
 
     it('is transparent when the currency already is the base (fxRate 1)', () => {
-      expect(toBase(new Money('1000', IQD), 1, IQD).toString()).toBe('1000.000');
+      expect(toBase(new Money('1000', KWD), 1, KWD).toString()).toBe('1000.000');
     });
 
     it('rejects a non-positive or unparseable fxRate', () => {
-      expect(() => toBase(new Money('1', USD), '0', IQD)).toThrow(
+      expect(() => toBase(new Money('1', USD), '0', KWD)).toThrow(
         /fxRate must be > 0/,
       );
-      expect(() => toBase(new Money('1', USD), '-2', IQD)).toThrow(
+      expect(() => toBase(new Money('1', USD), '-2', KWD)).toThrow(
         /fxRate must be > 0/,
       );
-      expect(() => toBase(new Money('1', USD), '15000,5', IQD)).toThrow(); // garbage
+      expect(() => toBase(new Money('1', USD), '15000,5', KWD)).toThrow(); // garbage
     });
 
     it('throws for an unknown base currency', () => {
@@ -156,7 +156,7 @@ describe('money operations', () => {
   describe('convertSettle', () => {
     it('solves the reference example: 7,500,000 base at fxRate 15,000 = 500 secondary', () => {
       const settle = convertSettle(
-        new Money('7500000', IQD),
+        new Money('7500000', KWD),
         '1', // tender IS base → tenderFxRate 1 (02-conventions.md)
         USD,
         '15000',
@@ -169,16 +169,16 @@ describe('money operations', () => {
     it('rounds the quotient once to the settle currency decimals', () => {
       // 10 / 3 = 3.333… (34 significant digits carried) → 3.33 HALF_UP
       expect(
-        convertSettle(new Money('10', IQD), '1', USD, '3').toString(),
+        convertSettle(new Money('10', KWD), '1', USD, '3').toString(),
       ).toBe('3.33');
       // a tie at the settle scale rounds up: 1 / 8 = 0.125 → 0.13
-      expect(convertSettle(new Money('1', IQD), '1', USD, '8').toString()).toBe(
+      expect(convertSettle(new Money('1', KWD), '1', USD, '8').toString()).toBe(
         '0.13',
       );
     });
 
     it('applies both rates: tender currency ≠ base', () => {
-      // Tender 100 USD (tenderFxRate 15000) = 1,500,000 IQD base;
+      // Tender 100 USD (tenderFxRate 15000) = 1,500,000 KWD base;
       // /15 → 100,000 USD settle.
       const settle = convertSettle(
         new Money('100', USD),
@@ -191,16 +191,16 @@ describe('money operations', () => {
 
     it('rejects non-positive rates in either leg', () => {
       expect(() =>
-        convertSettle(new Money('1', IQD), '0', USD, '15000'),
+        convertSettle(new Money('1', KWD), '0', USD, '15000'),
       ).toThrow(/tenderFxRate must be > 0/);
       expect(() =>
-        convertSettle(new Money('1', IQD), '1', USD, '0'),
+        convertSettle(new Money('1', KWD), '1', USD, '0'),
       ).toThrow(/settleFxRate must be > 0/);
     });
 
     it('throws for an unknown settle currency', () => {
       expect(() =>
-        convertSettle(new Money('1', IQD), '1', 'EUR', '1'),
+        convertSettle(new Money('1', KWD), '1', 'EUR', '1'),
       ).toThrow(/unknown currency "EUR"/);
     });
   });

@@ -48,9 +48,9 @@ describe('supplier statements (integration)', () => {
   };
 
   beforeAll(async () => {
-    // IQD is BASE (3 decimals), USD the secondary currency (2 decimals).
+    // SYP is BASE (0 decimals), USD the secondary currency (2 decimals).
     configureMoney({
-      base: { code: 'IQD', decimals: 3 },
+      base: { code: 'SYP', decimals: 0 },
       secondary: { code: 'USD', decimals: 2 },
     });
 
@@ -102,7 +102,7 @@ describe('supplier statements (integration)', () => {
   async function confirmedInvoice(options: {
     supplierId: string;
     amount: string;
-    currency?: 'USD' | 'IQD';
+    currency?: 'USD' | 'SYP';
     dueDate?: string;
     invoiceDate?: string;
   }) {
@@ -115,7 +115,7 @@ describe('supplier statements (integration)', () => {
       invoiceDate: options.invoiceDate ?? '2026-01-15',
       ...(options.dueDate === undefined ? {} : { dueDate: options.dueDate }),
       currency,
-      fxRate: currency === 'IQD' ? '1' : '15000',
+      fxRate: currency === 'SYP' ? '1' : '15000',
       lines: [{ itemId: ITEM, quantity: '1', unitPrice: options.amount }],
     });
     if (!created.ok) {
@@ -137,7 +137,7 @@ describe('supplier statements (integration)', () => {
     const opening = await openings.open({
       actor: ACTOR,
       supplierId,
-      currency: 'IQD',
+      currency: 'SYP',
       amount: '500000',
       businessDate: '2025-12-31',
     });
@@ -159,9 +159,9 @@ describe('supplier statements (integration)', () => {
       actor: ACTOR,
       supplierId,
       paymentDate: '2026-02-01',
-      tenderCurrency: 'IQD',
+      tenderCurrency: 'SYP',
       tenderAmount: '200000',
-      settleCurrency: 'IQD',
+      settleCurrency: 'SYP',
       method: 'CASH',
     });
     expect(inIqd.ok).toBe(true);
@@ -180,8 +180,8 @@ describe('supplier statements (integration)', () => {
     expect(usd.openingBalance).toBe('0');
     expect(usd.closingBalance).toBe('600');
 
-    // IQD: an OPENING_BALANCE of 500,000 and a PAYMENT of 200,000 -> 300,000.
-    const iqd = await reports.statement({ supplierId, currency: 'IQD' });
+    // SYP: an OPENING_BALANCE of 500,000 and a PAYMENT of 200,000 -> 300,000.
+    const iqd = await reports.statement({ supplierId, currency: 'SYP' });
     expect(iqd.ok).toBe(true);
     if (!iqd.ok) return;
     expect(iqd.entries.map((entry) => [entry.entryType, entry.amount])).toEqual([
@@ -193,7 +193,7 @@ describe('supplier statements (integration)', () => {
     // The manual calculation: the sum of `amount` per currency.
     for (const [currency, closing] of [
       ['USD', usd.closingBalance],
-      ['IQD', iqd.closingBalance],
+      ['SYP', iqd.closingBalance],
     ] as const) {
       const sum = await prisma.supplierLedgerEntry.aggregate({
         where: { supplierId, currency },
@@ -263,7 +263,7 @@ describe('supplier statements (integration)', () => {
     const wrongRate = await openings.open({
       actor: ACTOR,
       supplierId,
-      currency: 'IQD',
+      currency: 'SYP',
       amount: '10',
       fxRate: '2',
       businessDate: '2025-12-31',

@@ -61,9 +61,9 @@ class ProbeController {
 const config: AppConfig = {
   port: 0,
   logLevel: 'silent',
-  baseCurrency: 'IQD',
+  baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
-  factoryTimezone: 'Asia/Baghdad',
+  factoryTimezone: 'Asia/Damascus',
 };
 
 /** Polls until `condition` holds or the budget is spent (asserts inside). */

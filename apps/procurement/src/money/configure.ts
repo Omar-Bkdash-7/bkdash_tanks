@@ -7,8 +7,9 @@ import { configureMoney } from '@bkdash/money';
  * ISO 4217 ones as published by ICU (`Intl.NumberFormat`) — an unknown code
  * throws, there is no fallback and no hard-coded currency table.
  *
- * `Intl` is asked for the currency's own fraction digits, so IQD resolves to 3,
- * USD to 2 and JPY to 0 without this service ever listing currencies.
+ * `Intl` is asked for the currency's own fraction digits, so SYP resolves to 0
+ * (CLDR prices the pound in whole units), USD to 2 and JPY to 0 without this
+ * service ever listing currencies.
  */
 export function isoCurrencyDecimals(code: string): number {
   const resolved = new Intl.NumberFormat('en', {

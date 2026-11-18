@@ -65,9 +65,9 @@ class ThrottleProbeController {
 const config: AppConfig = {
   port: 0,
   logLevel: 'silent',
-  baseCurrency: 'IQD',
+  baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
-  factoryTimezone: 'Asia/Baghdad',
+  factoryTimezone: 'Asia/Damascus',
 };
 
 /** The shared runtime: 5/IP + 2/user per 2s window, 1/OTP-route per 2s. */

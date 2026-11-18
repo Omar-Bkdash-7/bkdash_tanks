@@ -9,9 +9,9 @@ export default defineConfig({
     // The e2e app boots through ConfigModule.forRoot() (fail-fast validated),
     // so a minimal valid environment is required for tests.
     env: {
-      BASE_CURRENCY: 'IQD',
+      BASE_CURRENCY: 'SYP',
       SECONDARY_CURRENCY: 'USD',
-      FACTORY_TIMEZONE: 'Asia/Baghdad',
+      FACTORY_TIMEZONE: 'Asia/Damascus',
     },
   },
 });
