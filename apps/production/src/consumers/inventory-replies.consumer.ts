@@ -63,6 +63,10 @@ export class InventoryRepliesConsumer extends IdempotentConsumer {
     envelope: EventEnvelope,
   ): Promise<void> {
     const data = inventoryMovementsAppliedDataSchema.parse(envelope.data);
+    if (data.sourceType === 'FUEL_USAGE') {
+      await this.applyAppliedFuel(tx, data);
+      return;
+    }
     if (data.sourceType !== 'PRODUCTION_RUN') {
       return; // Another document type's movements are not ours.
     }
@@ -138,12 +142,49 @@ export class InventoryRepliesConsumer extends IdempotentConsumer {
     });
   }
 
+  /**
+   * M3.6: a fuel log is one consumption line. Its cost is stored while the log
+   * is CONFIRMED; the reply for a VOIDED log only refreshes the status, exactly
+   * like a reversed run.
+   */
+  private async applyAppliedFuel(
+    tx: Prisma.TransactionClient,
+    data: {
+      sourceId: string;
+      lines: Array<{ unitCostBase: string; valueBase: string }>;
+    },
+  ): Promise<void> {
+    const log = await tx.fuelUsageLog.findUnique({
+      where: { id: data.sourceId },
+      select: { id: true, status: true },
+    });
+    if (log === null) {
+      return;
+    }
+    const line = data.lines[0];
+    if (log.status !== 'CONFIRMED' || line === undefined) {
+      await tx.fuelUsageLog.update({
+        where: { id: log.id },
+        data: { inventoryStatus: 'APPLIED' },
+      });
+      return;
+    }
+    await tx.fuelUsageLog.update({
+      where: { id: log.id },
+      data: {
+        inventoryStatus: 'APPLIED',
+        unitCostBase: line.unitCostBase,
+        totalCostBase: new Decimal(line.valueBase).abs().toDecimalPlaces(4).toString(),
+      },
+    });
+  }
+
   private async applyRejected(
     tx: Prisma.TransactionClient,
     envelope: EventEnvelope,
   ): Promise<void> {
     const data = inventoryMovementsRejectedDataSchema.parse(envelope.data);
-    if (data.sourceType !== 'PRODUCTION_RUN') {
+    if (data.sourceType !== 'PRODUCTION_RUN' && data.sourceType !== 'FUEL_USAGE') {
       return;
     }
     const message = data.reasons
@@ -152,6 +193,13 @@ export class InventoryRepliesConsumer extends IdempotentConsumer {
           `${reason.itemId} requested ${reason.requested}, available ${reason.available}`,
       )
       .join('; ');
+    if (data.sourceType === 'FUEL_USAGE') {
+      await tx.fuelUsageLog.updateMany({
+        where: { id: data.sourceId, status: 'CONFIRMED' },
+        data: { inventoryStatus: 'FAILED', inventoryError: message },
+      });
+      return;
+    }
     await tx.productionRun.updateMany({
       where: { id: data.sourceId, status: 'COMPLETED' },
       data: { inventoryStatus: 'FAILED', inventoryError: message },
