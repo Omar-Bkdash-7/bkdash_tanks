@@ -291,3 +291,51 @@ export const inventoryMovementsRejectedDataSchema = z
 export type InventoryMovementsRejectedData = z.infer<
   typeof inventoryMovementsRejectedDataSchema
 >;
+
+/**
+ * A production run was completed (M3.3) — consumers: inventory, finance.
+ *
+ * The event is written in the SAME transaction that flips the run to
+ * COMPLETED and sets `inventoryStatus = PENDING` (13-flows.md flow 3), so a
+ * committed run always has its event and an event never describes a run that
+ * was not completed. `allocationWeight` is the number inventory splits the
+ * material cost by (07-production.md rule 1); `extraCostBase` is 0 in v1 and
+ * exists so the shape does not change when it stops being 0.
+ */
+export const PRODUCTION_RUN_COMPLETED_EVENT =
+  'production.run.completed.v1';
+
+export const productionRunCompletedDataSchema = z
+  .object({
+    runId: z.uuid(),
+    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    materials: z
+      .array(
+        z
+          .object({
+            materialItemId: z.uuid(),
+            /** What was actually consumed, not what was planned. */
+            actualQty: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+    outputs: z
+      .array(
+        z
+          .object({
+            itemId: z.uuid(),
+            goodQty: z.string(),
+            rejectQty: z.string(),
+            allocationWeight: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+    extraCostBase: z.string(),
+  })
+  .strict();
+
+export type ProductionRunCompletedData = z.infer<
+  typeof productionRunCompletedDataSchema
+>;

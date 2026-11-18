@@ -10,12 +10,22 @@ import {
   PRODUCTION_EQUIPMENT_GET_RPC,
   PRODUCTION_EQUIPMENT_LIST_RPC,
   PRODUCTION_EQUIPMENT_UPDATE_RPC,
+  PRODUCTION_RUNS_CANCEL_RPC,
+  PRODUCTION_RUNS_COMPLETE_RPC,
+  PRODUCTION_RUNS_CREATE_RPC,
+  PRODUCTION_RUNS_GET_RPC,
+  PRODUCTION_RUNS_LIST_RPC,
+  PRODUCTION_RUNS_START_RPC,
+  PRODUCTION_RUNS_UPDATE_RPC,
 } from '@bkdash/contracts';
 import {
+  EventPublisher,
   RpcClient,
   RpcServer,
+  setupTopology,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
+import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
@@ -23,8 +33,10 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { EquipmentService } from '../equipment/equipment.service.js';
 import { BomService } from '../boms/bom.service.js';
 import { InventoryItemsResolver } from '../boms/items-resolver.js';
+import { RunService } from '../runs/run.service.js';
 import { EquipmentRpcHandlers } from './equipment-rpc.handlers.js';
 import { BomRpcHandlers } from './bom-rpc.handlers.js';
+import { RunRpcHandlers } from './run-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `production.*` queues (optional → brokerless). */
 export const PRODUCTION_RPC_RABBIT_URL = Symbol(
@@ -35,13 +47,16 @@ export const PRODUCTION_RPC_RABBIT_URL = Symbol(
  * Runs the production service's queues for the lifetime of the app:
  *
  * - equipment (M3.1): create, update, get, list;
- * - recipes (M3.2): create, update, activate, get, list.
+ * - recipes (M3.2): create, update, activate, get, list;
+ * - runs (M3.3): create, update, start, complete, cancel, get, list.
  *
- * Recipe entry calls `inventory.items.resolve` over the same channel through
- * an `RpcClient` with Direct Reply-To, so the snapshots are inventory's, not
- * guesses. M3.3 adds the runs (and the outbox that publishes
- * `production.run.completed.v1`), M3.5 the replies and M3.6 the fuel logs —
- * all of them join this runner the way procurement's queues joined its own.
+ * Recipe entry and run planning call `inventory.items.resolve` over the same
+ * channel through an `RpcClient` with Direct Reply-To, so the snapshots and
+ * the finished product's unit are inventory's, not guesses. The events
+ * channel carries the transactional outbox that publishes
+ * `production.run.completed.v1` (M3.3); M3.5 adds the replies and M3.6 the
+ * fuel logs — all of them join this runner the way procurement's queues
+ * joined its own.
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e, unit tests) stay legitimate, the inventory/M1.4 pattern.
@@ -50,8 +65,10 @@ export const PRODUCTION_RPC_RABBIT_URL = Symbol(
 export class ProductionRpcRunner {
   private connection?: ChannelModel;
   private channel?: Channel;
+  private eventsChannel?: amqp.ConfirmChannel;
   private consumerTags: string[] = [];
   private rpcClient?: RpcClient;
+  private outboxWorker?: OutboxWorker;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -80,11 +97,12 @@ export class ProductionRpcRunner {
     const equipment = new EquipmentRpcHandlers(
       new EquipmentService({ prisma: this.prisma }),
     );
+    const items = new InventoryItemsResolver({ client: rpcClient });
     const boms = new BomRpcHandlers(
-      new BomService({
-        prisma: this.prisma,
-        items: new InventoryItemsResolver({ client: rpcClient }),
-      }),
+      new BomService({ prisma: this.prisma, items }),
+    );
+    const runs = new RunRpcHandlers(
+      new RunService({ prisma: this.prisma, outbox: new OutboxService(), items }),
     );
 
     const server = new RpcServer(this.channel);
@@ -106,10 +124,47 @@ export class ProductionRpcRunner {
       [PRODUCTION_BOMS_ACTIVATE_RPC, (raw) => boms.handleActivate(raw)],
       [PRODUCTION_BOMS_GET_RPC, (raw) => boms.handleGet(raw)],
       [PRODUCTION_BOMS_LIST_RPC, (raw) => boms.handleList(raw)],
+      [PRODUCTION_RUNS_CREATE_RPC, (raw) => runs.handleCreate(raw)],
+      [PRODUCTION_RUNS_UPDATE_RPC, (raw) => runs.handleUpdate(raw)],
+      [PRODUCTION_RUNS_START_RPC, (raw) => runs.handleStart(raw)],
+      [PRODUCTION_RUNS_COMPLETE_RPC, (raw) => runs.handleComplete(raw)],
+      [PRODUCTION_RUNS_CANCEL_RPC, (raw) => runs.handleCancel(raw)],
+      [PRODUCTION_RUNS_GET_RPC, (raw) => runs.handleGet(raw)],
+      [PRODUCTION_RUNS_LIST_RPC, (raw) => runs.handleList(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
     }
+
+    // The events side: assert the exchange (idempotent), then publish due
+    // outbox rows on a CONFIRM channel — a row resolves only after the broker
+    // confirms it. Production binds no consumer queue yet (M3.5).
+    this.eventsChannel = await this.connection.createConfirmChannel();
+    this.eventsChannel.on('error', (err: Error) => {
+      this.logger?.error(
+        { err: err.message },
+        'production.outbox.channel_error',
+      );
+    });
+    await setupTopology(this.eventsChannel, { bindings: [] });
+    const publisher = new EventPublisher({ channel: this.eventsChannel });
+    this.outboxWorker = new OutboxWorker({
+      client: this.prisma,
+      publisher,
+      ...(this.logger
+        ? {
+            onError: (error: unknown) => {
+              this.logger?.error(
+                {
+                  err: error instanceof Error ? error.message : String(error),
+                },
+                'production.outbox.worker_error',
+              );
+            },
+          }
+        : {}),
+    });
+    this.outboxWorker.start();
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
@@ -122,6 +177,8 @@ export class ProductionRpcRunner {
       await this.channel?.cancel(tag).catch(() => undefined);
     }
     this.consumerTags = [];
+    await this.outboxWorker?.stop().catch(() => undefined);
+    this.outboxWorker = undefined;
     await this.rpcClient?.stop().catch(() => undefined);
     this.rpcClient = undefined;
     // A channel killed by the broker never settles its close promise — cap it
@@ -130,6 +187,7 @@ export class ProductionRpcRunner {
       this.channel?.close().catch(() => undefined),
       new Promise((resolve) => setTimeout(resolve, 1_000)),
     ]);
+    await this.eventsChannel?.close().catch(() => undefined);
     await this.connection?.close().catch(() => undefined);
   }
 }
