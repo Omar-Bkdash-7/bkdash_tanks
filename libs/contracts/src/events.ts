@@ -418,3 +418,67 @@ export const salesCustomerApprovedDataSchema = z
 export type SalesCustomerApprovedData = z.infer<
   typeof salesCustomerApprovedDataSchema
 >;
+
+/**
+ * A customer-app order was placed (M4.4) — consumer: notification, which
+ * alerts the staff who may confirm it (`sales:write`). Staff orders start as
+ * DRAFTs and never raise this event.
+ */
+export const SALES_ORDER_REQUESTED_EVENT = 'sales.order.requested.v1';
+
+export const salesOrderRequestedDataSchema = z
+  .object({
+    orderId: z.uuid(),
+    /** The staff alert prints the number, so the event carries it. */
+    orderNo: z.string().min(1).max(30),
+    customerName: z.string().min(1).max(160),
+    total: z.string(),
+    currency: z.string().length(3),
+  })
+  .strict();
+
+export type SalesOrderRequestedData = z.infer<
+  typeof salesOrderRequestedDataSchema
+>;
+
+/**
+ * An order was confirmed by staff (M4.4) — consumers: inventory (reserves the
+ * stock, M4.5) and notification.
+ */
+export const SALES_ORDER_CONFIRMED_EVENT = 'sales.order.confirmed.v1';
+
+export const salesOrderConfirmedDataSchema = z
+  .object({
+    orderId: z.uuid(),
+    customerId: z.uuid(),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type SalesOrderConfirmedData = z.infer<
+  typeof salesOrderConfirmedDataSchema
+>;
+
+/** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
+export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
+
+export const salesOrderCancelledDataSchema = z
+  .object({
+    orderId: z.uuid(),
+    reason: z.string().nullable(),
+  })
+  .strict();
+
+export type SalesOrderCancelledData = z.infer<
+  typeof salesOrderCancelledDataSchema
+>;

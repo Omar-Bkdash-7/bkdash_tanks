@@ -25,6 +25,12 @@ export const SALES_PRICE_LISTS_GET_RPC = 'sales.price-lists.get';
 export const SALES_PRICE_LISTS_LIST_RPC = 'sales.price-lists.list';
 export const SALES_PRICE_LISTS_UPSERT_ITEM_RPC = 'sales.price-lists.items.upsert';
 export const SALES_PRICE_LISTS_REMOVE_ITEM_RPC = 'sales.price-lists.items.remove';
+export const SALES_ORDERS_CREATE_RPC = 'sales.orders.create';
+export const SALES_ORDERS_GET_RPC = 'sales.orders.get';
+export const SALES_ORDERS_LIST_RPC = 'sales.orders.list';
+export const SALES_ORDERS_CONFIRM_RPC = 'sales.orders.confirm';
+export const SALES_ORDERS_CANCEL_RPC = 'sales.orders.cancel';
+export const SALES_ORDERS_REJECT_RPC = 'sales.orders.reject';
 
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
@@ -582,4 +588,293 @@ export function parsePriceListItemRemoveMessage(
   value: unknown,
 ): PriceListItemRemoveMessage {
   return priceListItemRemoveMessageSchema.parse(value);
+}
+
+/* ─── orders ──────────────────────────────────────────────────────────────── */
+
+export const orderStatusSchema = z.enum([
+  'DRAFT',
+  'REQUESTED',
+  'CONFIRMED',
+  'PARTIALLY_INVOICED',
+  'INVOICED',
+  'CANCELLED',
+  'REJECTED',
+]);
+export type ContractOrderStatus = z.infer<typeof orderStatusSchema>;
+
+export const orderSourceSchema = z.enum(['STAFF', 'CUSTOMER_APP']);
+export type ContractOrderSource = z.infer<typeof orderSourceSchema>;
+
+export const orderSyncStatusSchema = z.enum([
+  'NOT_REQUIRED',
+  'PENDING',
+  'APPLIED',
+  'FAILED',
+]);
+export type ContractOrderSyncStatus = z.infer<
+  typeof orderSyncStatusSchema
+>;
+
+export const deliveryMethodSchema = z.enum(['PICKUP', 'DELIVERY']);
+export type ContractDeliveryMethod = z.infer<typeof deliveryMethodSchema>;
+
+/** `YYYY-MM-DD` (02-conventions.md: business dates travel as strings). */
+const businessDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'must be a YYYY-MM-DD business date');
+
+/** dec(18,6) on the wire: exchange rates, strictly positive. */
+const fxRateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be a rate with at most six decimals')
+  .refine((value) => Number(value) > 0, 'must be greater than zero');
+
+/**
+ * One order line. `unitPrice` is the manual price: the gateway checks
+ * `sales:override-price` before sending it, and the service otherwise prices
+ * the line from the customer's list (or the default one).
+ */
+export const orderLineInputSchema = z
+  .object({
+    itemId: z.uuid(),
+    quantity: quantitySchema,
+    unitPrice: priceSchema.optional(),
+    discountAmount: amountSchema.optional(),
+  })
+  .strict();
+
+export type OrderLineInput = z.infer<typeof orderLineInputSchema>;
+
+export const orderLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    lineNo: z.int().min(1),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    quantity: z.string(),
+    unitPrice: z.string(),
+    discountAmount: z.string(),
+    lineTotal: z.string(),
+    invoicedQty: z.string(),
+  })
+  .strict();
+
+export type OrderLineSnapshot = z.infer<typeof orderLineSnapshotSchema>;
+
+export const orderSnapshotSchema = z
+  .object({
+    orderId: z.uuid(),
+    orderNo: z.string().min(1).max(30),
+    customerId: z.uuid(),
+    status: orderStatusSchema,
+    source: orderSourceSchema,
+    reservationStatus: orderSyncStatusSchema,
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    orderDate: z.string(),
+    requestedDeliveryDate: z.string().nullable(),
+    deliveryMethod: deliveryMethodSchema,
+    deliveryAddress: z.string().nullable(),
+    deliveryContactName: z.string().max(120).nullable(),
+    deliveryContactPhone: z.string().max(20).nullable(),
+    deliveryFee: z.string(),
+    subtotal: z.string(),
+    discountAmount: z.string(),
+    taxAmount: z.string(),
+    total: z.string(),
+    totalBase: z.string(),
+    customerNote: z.string().nullable(),
+    internalNote: z.string().nullable(),
+    rejectReason: z.string().nullable(),
+    version: z.int().min(1),
+    lines: z.array(orderLineSnapshotSchema),
+  })
+  .strict();
+
+export type OrderSnapshot = z.infer<typeof orderSnapshotSchema>;
+
+export const orderCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    /** A CUSTOMER_APP order starts REQUESTED; a staff one starts DRAFT. */
+    source: orderSourceSchema,
+    customerId: z.uuid(),
+    currency: salesCurrencySchema,
+    /** Required (and > 0) when the currency is not the base one. */
+    fxRate: fxRateSchema.optional(),
+    /** Defaults to today (UTC) — the gateway sends the factory day. */
+    orderDate: businessDateSchema.optional(),
+    requestedDeliveryDate: businessDateSchema.optional(),
+    deliveryMethod: deliveryMethodSchema,
+    deliveryAddress: z.string().trim().max(4_000).optional(),
+    deliveryContactName: z.string().trim().min(1).max(120).optional(),
+    deliveryContactPhone: z.string().trim().min(6).max(20).optional(),
+    deliveryFee: amountSchema.optional(),
+    discountAmount: amountSchema.optional(),
+    taxAmount: amountSchema.optional(),
+    customerNote: z.string().trim().max(4_000).optional(),
+    internalNote: z.string().trim().max(4_000).optional(),
+    lines: z.array(orderLineInputSchema).min(1).max(100),
+  })
+  .strict();
+
+export type OrderCreateMessage = z.infer<typeof orderCreateMessageSchema>;
+
+export const orderCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), order: orderSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'unknown_customer',
+        'customer_inactive',
+        'unknown_item',
+        'archived_item',
+        'unsupported_currency',
+        'missing_fx_rate',
+        'no_price',
+        'invalid_line',
+      ]),
+    })
+    .strict(),
+]);
+
+export type OrderCreateResponse = z.infer<typeof orderCreateResponseSchema>;
+
+/** When `customerId` is present it is a hard scope: a foreign order is
+ * `not_found`, never another customer's document (the gateway sets it from
+ * the session for a CUSTOMER caller, M4.11). */
+export const orderGetMessageSchema = z
+  .object({ orderId: z.uuid(), customerId: z.uuid().optional() })
+  .strict();
+
+export type OrderGetMessage = z.infer<typeof orderGetMessageSchema>;
+
+export const orderGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), order: orderSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type OrderGetResponse = z.infer<typeof orderGetResponseSchema>;
+
+export const ordersListMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    status: orderStatusSchema.optional(),
+    source: orderSourceSchema.optional(),
+    /** Matches the order number or the customer note. */
+    search: z.string().trim().min(1).max(120).optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type OrdersListMessage = z.infer<typeof ordersListMessageSchema>;
+
+export const ordersListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    orders: z.array(orderSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type OrdersListResponse = z.infer<typeof ordersListResponseSchema>;
+
+export const orderConfirmMessageSchema = z
+  .object({ actor: actorField, orderId: z.uuid() })
+  .strict();
+
+export type OrderConfirmMessage = z.infer<typeof orderConfirmMessageSchema>;
+
+export const orderConfirmResponseSchema = z.union([
+  z.object({ ok: z.literal(true), order: orderSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_confirmable',
+        'customer_inactive',
+        'empty_order',
+      ]),
+    })
+    .strict(),
+]);
+
+export type OrderConfirmResponse = z.infer<typeof orderConfirmResponseSchema>;
+
+export const orderCancelMessageSchema = z
+  .object({
+    actor: actorField,
+    orderId: z.uuid(),
+    reason: z.string().trim().min(1).max(500).optional(),
+  })
+  .strict();
+
+export type OrderCancelMessage = z.infer<typeof orderCancelMessageSchema>;
+
+export const orderCancelResponseSchema = z.union([
+  z.object({ ok: z.literal(true), order: orderSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_cancellable']),
+    })
+    .strict(),
+]);
+
+export type OrderCancelResponse = z.infer<typeof orderCancelResponseSchema>;
+
+export const orderRejectMessageSchema = z
+  .object({
+    actor: actorField,
+    orderId: z.uuid(),
+    reason: z.string().trim().min(1).max(500),
+  })
+  .strict();
+
+export type OrderRejectMessage = z.infer<typeof orderRejectMessageSchema>;
+
+export const orderRejectResponseSchema = z.union([
+  z.object({ ok: z.literal(true), order: orderSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_rejectable']),
+    })
+    .strict(),
+]);
+
+export type OrderRejectResponse = z.infer<typeof orderRejectResponseSchema>;
+
+export function parseOrderCreateMessage(value: unknown): OrderCreateMessage {
+  return orderCreateMessageSchema.parse(value);
+}
+
+export function parseOrderGetMessage(value: unknown): OrderGetMessage {
+  return orderGetMessageSchema.parse(value);
+}
+
+export function parseOrdersListMessage(value: unknown): OrdersListMessage {
+  return ordersListMessageSchema.parse(value);
+}
+
+export function parseOrderConfirmMessage(value: unknown): OrderConfirmMessage {
+  return orderConfirmMessageSchema.parse(value);
+}
+
+export function parseOrderCancelMessage(value: unknown): OrderCancelMessage {
+  return orderCancelMessageSchema.parse(value);
+}
+
+export function parseOrderRejectMessage(value: unknown): OrderRejectMessage {
+  return orderRejectMessageSchema.parse(value);
 }

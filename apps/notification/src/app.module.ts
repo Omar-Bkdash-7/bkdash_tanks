@@ -18,7 +18,7 @@ import {
   LoggingModule,
   type AppConfig,
 } from '@bkdash/common';
-import { setupTopology } from '@bkdash/messaging';
+import { RpcClient, setupTopology } from '@bkdash/messaging';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
@@ -33,6 +33,7 @@ import {
   OtpSendCommandConsumer,
 } from './otp-command/otp-command.consumer.js';
 import { SalesEventsConsumer } from './events/sales-events.consumer.js';
+import { AuthStaffRecipients } from './events/staff-recipients.js';
 
 /** DI token carrying the validated notification environment. */
 export const NOTIFICATION_CONFIG = Symbol('bkdash.notification.config');
@@ -102,8 +103,10 @@ export class OtpCommandRunner
 
 /**
  * Consumes the sales events of the catalog (M4.3: `sales.customer.approved` →
- * the approval email). Like the OTP runner, a missing broker token makes it a
- * no-op, so brokerless boots stay legitimate.
+ * the approval email; M4.4: `sales.order.requested` → the staff alert, whose
+ * recipients come from `auth.users.by-permission` over the same channel).
+ * Like the OTP runner, a missing broker token makes it a no-op, so
+ * brokerless boots stay legitimate.
  */
 @Injectable()
 export class SalesEventsRunner
@@ -113,6 +116,7 @@ export class SalesEventsRunner
   private channel?: Channel;
   private consumer?: SalesEventsConsumer;
   private consumerTag?: string;
+  private rpcClient?: RpcClient;
 
   constructor(
     @Optional() @Inject(OTP_COMMAND_RABBIT_URL)
@@ -135,8 +139,8 @@ export class SalesEventsRunner
       );
     });
     this.channel = await this.connection.createChannel();
-    // The queue, its delay queues and the `sales.customer.approved.v1`
-    // binding are asserted here, before the consumer starts.
+    // The queue, its delay queues and the sales event bindings are asserted
+    // here, before the consumer starts.
     await setupTopology(this.channel, {
       bindings: [
         {
@@ -146,7 +150,14 @@ export class SalesEventsRunner
         },
       ],
     });
-    this.consumer = new SalesEventsConsumer(this.channel, this.notifications);
+    const rpcClient = new RpcClient(this.channel);
+    await rpcClient.start();
+    this.rpcClient = rpcClient;
+    this.consumer = new SalesEventsConsumer(
+      this.channel,
+      this.notifications,
+      new AuthStaffRecipients({ client: rpcClient }),
+    );
     this.consumerTag = await this.consumer.start();
   }
 
@@ -154,6 +165,8 @@ export class SalesEventsRunner
     if (this.consumerTag) {
       await this.consumer?.stop(this.consumerTag).catch(() => undefined);
     }
+    await this.rpcClient?.stop().catch(() => undefined);
+    this.rpcClient = undefined;
     await this.channel?.close().catch(() => undefined);
     await this.connection?.close().catch(() => undefined);
   }
