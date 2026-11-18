@@ -1,0 +1,229 @@
+import {
+  INVENTORY_MOVEMENTS_APPLIED_EVENT,
+  INVENTORY_MOVEMENTS_REJECTED_EVENT,
+  PRODUCTION_RUN_COMPLETED_EVENT,
+  makeEventEnvelope,
+  productionRunCompletedDataSchema,
+  type EventEnvelope,
+} from '@bkdash/contracts';
+import {
+  IdempotentConsumer,
+  type OutboxService,
+  type RawSqlClient,
+} from '@bkdash/outbox';
+import { Decimal } from 'decimal.js';
+import type { Prisma } from '../generated/prisma/client.js';
+import type { PrismaService } from '../prisma/prisma.service.js';
+import {
+  StockEngine,
+  type AppliedMovement,
+  type StockMovementRequest,
+} from '../stock/stock-engine.js';
+import { InsufficientStockError } from '../stock/stock-errors.js';
+import { distributeCost } from './production-costing.js';
+
+/** The queue pair of the production side (12-events `<consumer>.<producer>`). */
+export const INVENTORY_PRODUCTION_QUEUE = 'inventory.production';
+export const INVENTORY_PRODUCTION_DLQ = 'inventory.production.dlq';
+
+const SAVEPOINT = 'production_run_movements';
+
+/**
+ * The production-run consumer of docs/tasks/m3.md M3.4 and flow 3 of
+ * 13-flows.md.
+ *
+ * `production.run.completed.v1` carries the numbers production already fixed —
+ * each material's `actualQty`, each output's `goodQty`, `rejectQty` and
+ * `allocationWeight` — and this handler turns them into stock:
+ *
+ * 1. every material is consumed at the CURRENT average (`PRODUCTION_CONSUME`,
+ *    negative quantity);
+ * 2. the cost of those movements plus `extraCostBase` is split by
+ *    `allocationWeight` and divided by each output's good quantity;
+ * 3. every output enters stock at that cost (`PRODUCTION_OUTPUT`);
+ * 4. `inventory.movements-applied.v1` reports the movements and their costs.
+ *
+ * All of it is one transaction (the idempotent consumer's), and the two engine
+ * calls sit inside an SQL SAVEPOINT: the output cost can only be computed
+ * AFTER the consumptions have moved the averages, but a refusal of either
+ * half must leave NOTHING behind. Without the savepoint a refused output
+ * would commit the consumptions that came before it — "no partial effect"
+ * would be a comment instead of a property. On a refusal the savepoint is
+ * rolled back and only `inventory.movements-rejected.v1` is written.
+ *
+ * A redelivery of the same message id stops at `processed_messages`; a NEW
+ * event id for the same run stops at the engine's idempotency keys, which is
+ * why `seq` numbers the run's whole movement list (materials, then outputs)
+ * rather than giving every line `seq: 1`.
+ */
+export class ProductionRunConsumer extends IdempotentConsumer {
+  private readonly engine: StockEngine;
+  private readonly outbox: OutboxService;
+
+  constructor(
+    channel: import('amqplib').Channel,
+    options: {
+      client: PrismaService;
+      engine: StockEngine;
+      outbox: OutboxService;
+    },
+  ) {
+    super(channel, INVENTORY_PRODUCTION_QUEUE, INVENTORY_PRODUCTION_DLQ, {
+      consumerName: 'inventory-production-run',
+      client: options.client,
+    });
+    this.engine = options.engine;
+    this.outbox = options.outbox;
+  }
+
+  protected async apply(
+    tx: RawSqlClient,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const client = tx as unknown as Prisma.TransactionClient;
+    const data = productionRunCompletedDataSchema.parse(envelope.data);
+
+    const applied = await this.applyMovements(tx, client, data, envelope);
+    if (applied === null || applied.length === 0) {
+      // Refused (the rejection is already written), or every key already
+      // existed: either way there is nothing to report.
+      return;
+    }
+
+    await this.publishApplied(client, data.runId, applied, envelope);
+  }
+
+  /**
+   * Runs both halves inside one savepoint and returns the movements actually
+   * written, or `null` when the run was refused with no effect.
+   */
+  private async applyMovements(
+    raw: RawSqlClient,
+    tx: Prisma.TransactionClient,
+    data: ReturnType<typeof productionRunCompletedDataSchema.parse>,
+    envelope: EventEnvelope,
+  ): Promise<AppliedMovement[] | null> {
+    const consumptions: StockMovementRequest[] = data.materials.map(
+      (material, index) => ({
+        itemId: material.materialItemId,
+        type: 'PRODUCTION_CONSUME',
+        quantity: new Decimal(material.actualQty).negated().toString(),
+        sourceType: 'PRODUCTION_RUN',
+        sourceId: data.runId,
+        sourceLineId: material.materialItemId,
+        seq: index + 1,
+        businessDate: data.businessDate,
+      }),
+    );
+
+    await raw.$executeRawUnsafe(`SAVEPOINT ${SAVEPOINT}`);
+    try {
+      const consumed = await this.engine.apply(tx, consumptions);
+      const materialCost = consumed.applied
+        .reduce((sum, movement) => sum.plus(movement.valueBase), new Decimal(0))
+        .abs();
+      const costed = distributeCost(
+        materialCost.plus(data.extraCostBase).toString(),
+        data.outputs,
+      );
+
+      const outputs: StockMovementRequest[] = costed.map((output, index) => ({
+        itemId: output.itemId,
+        type: 'PRODUCTION_OUTPUT',
+        quantity: output.goodQty,
+        unitCostBase: output.unitCostBase,
+        sourceType: 'PRODUCTION_RUN',
+        sourceId: data.runId,
+        sourceLineId: output.itemId,
+        seq: data.materials.length + index + 1,
+        businessDate: data.businessDate,
+      }));
+
+      const produced =
+        outputs.length === 0 ? { applied: [] as AppliedMovement[] } : await this.engine.apply(tx, outputs);
+
+      await raw.$executeRawUnsafe(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+      return [...consumed.applied, ...produced.applied];
+    } catch (error) {
+      // Undo both halves: a refused output must not leave the consumption
+      // behind, and a refused material must not leave the earlier materials.
+      await raw.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`);
+      if (error instanceof InsufficientStockError) {
+        await this.publishRejected(tx, data.runId, error, envelope);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  private async publishApplied(
+    tx: Prisma.TransactionClient,
+    runId: string,
+    applied: readonly AppliedMovement[],
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const lines = applied.map((movement) => ({
+      // The two halves both use the item as their line id, which is exactly
+      // what inventory's movement rows carry as `sourceLineId`.
+      lineId: movement.itemId,
+      itemId: movement.itemId,
+      quantity: movement.quantity,
+      unitCostBase: movement.unitCostBase,
+      valueBase: movement.valueBase,
+    }));
+    // The value ADDED to stock: what the outputs are worth (the consumption
+    // lines carry the negative side of the same cost).
+    const total = applied
+      .filter((movement) => movement.type === 'PRODUCTION_OUTPUT')
+      .reduce((sum, movement) => sum.plus(movement.valueBase), new Decimal(0));
+
+    await this.outbox.add(
+      tx,
+      makeEventEnvelope({
+        type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
+        version: 1,
+        producer: 'inventory',
+        occurredAt: new Date().toISOString(),
+        correlationId: envelope.correlationId,
+        causationId: envelope.id,
+        actor: {},
+        data: {
+          sourceType: 'PRODUCTION_RUN',
+          sourceId: runId,
+          lines,
+          totalValueBase: total.toString(),
+        },
+      }),
+      { aggregateType: 'StockMovement', aggregateId: runId },
+    );
+  }
+
+  private async publishRejected(
+    tx: Prisma.TransactionClient,
+    runId: string,
+    error: InsufficientStockError,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    await this.outbox.add(
+      tx,
+      makeEventEnvelope({
+        type: INVENTORY_MOVEMENTS_REJECTED_EVENT,
+        version: 1,
+        producer: 'inventory',
+        occurredAt: new Date().toISOString(),
+        correlationId: envelope.correlationId,
+        causationId: envelope.id,
+        actor: {},
+        data: {
+          sourceType: 'PRODUCTION_RUN',
+          sourceId: runId,
+          reasons: error.reasons,
+        },
+      }),
+      { aggregateType: 'StockMovement', aggregateId: runId },
+    );
+  }
+
+  /** The patterns this queue is bound to (the runner sets the topology). */
+  static readonly patterns = [PRODUCTION_RUN_COMPLETED_EVENT] as const;
+}
