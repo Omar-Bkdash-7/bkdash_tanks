@@ -780,3 +780,67 @@ export function parseRunGetMessage(value: unknown): RunGetMessage {
 export function parseRunsListMessage(value: unknown): RunsListMessage {
   return runsListMessageSchema.parse(value);
 }
+
+/* ─── run replies, re-send and reversal (M3.5) ──────────────────────────────
+ *
+ * Rule 3: a rejected run stays COMPLETED with `inventoryStatus = FAILED`
+ * until the cause is fixed and the event is re-sent. The re-send publishes the
+ * SAME run under a new event id; inventory's movement keys
+ * (`PRODUCTION_RUN:{runId}:{itemId}:{seq}`) make the movements it already
+ * applied no-ops, so only the missing part is applied.
+ *
+ * Rule 4: a completed run becomes REVERSED, which publishes
+ * `production.run.reversed.v1`; inventory answers with reversing movements
+ * carrying `reversalOfId`.
+ */
+
+export const PRODUCTION_RUNS_RESEND_RPC = 'production.runs.resend';
+export const PRODUCTION_RUNS_REVERSE_RPC = 'production.runs.reverse';
+
+export const runResendMessageSchema = z
+  .object({ actor: actorField, runId: z.uuid() })
+  .strict();
+
+export type RunResendMessage = z.infer<typeof runResendMessageSchema>;
+
+export const runResendResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_resendable']),
+    })
+    .strict(),
+]);
+
+export type RunResendResponse = z.infer<typeof runResendResponseSchema>;
+
+export const runReverseMessageSchema = z
+  .object({
+    actor: actorField,
+    runId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+  })
+  .strict();
+
+export type RunReverseMessage = z.infer<typeof runReverseMessageSchema>;
+
+export const runReverseResponseSchema = z.union([
+  z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_reversible']),
+    })
+    .strict(),
+]);
+
+export type RunReverseResponse = z.infer<typeof runReverseResponseSchema>;
+
+export function parseRunResendMessage(value: unknown): RunResendMessage {
+  return runResendMessageSchema.parse(value);
+}
+
+export function parseRunReverseMessage(value: unknown): RunReverseMessage {
+  return runReverseMessageSchema.parse(value);
+}

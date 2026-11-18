@@ -339,3 +339,21 @@ export const productionRunCompletedDataSchema = z
 export type ProductionRunCompletedData = z.infer<
   typeof productionRunCompletedDataSchema
 >;
+
+/**
+ * A completed run was reversed (M3.5) — consumer: inventory, finance.
+ *
+ * Inventory reverses every movement the run raised (`reversalOfId`), which is
+ * how a wrong completion is undone: a second set of rows, never an edit of
+ * the first (05-inventory.md). The run keeps its costs; only its status says
+ * the stock went back.
+ */
+export const PRODUCTION_RUN_REVERSED_EVENT = 'production.run.reversed.v1';
+
+export const productionRunReversedDataSchema = z
+  .object({ runId: z.uuid() })
+  .strict();
+
+export type ProductionRunReversedData = z.infer<
+  typeof productionRunReversedDataSchema
+>;

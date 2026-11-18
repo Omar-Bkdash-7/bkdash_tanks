@@ -15,6 +15,8 @@ import {
   PRODUCTION_RUNS_CREATE_RPC,
   PRODUCTION_RUNS_GET_RPC,
   PRODUCTION_RUNS_LIST_RPC,
+  PRODUCTION_RUNS_RESEND_RPC,
+  PRODUCTION_RUNS_REVERSE_RPC,
   PRODUCTION_RUNS_START_RPC,
   PRODUCTION_RUNS_UPDATE_RPC,
 } from '@bkdash/contracts';
@@ -34,6 +36,7 @@ import { EquipmentService } from '../equipment/equipment.service.js';
 import { BomService } from '../boms/bom.service.js';
 import { InventoryItemsResolver } from '../boms/items-resolver.js';
 import { RunService } from '../runs/run.service.js';
+import { InventoryRepliesConsumer } from '../consumers/inventory-replies.consumer.js';
 import { EquipmentRpcHandlers } from './equipment-rpc.handlers.js';
 import { BomRpcHandlers } from './bom-rpc.handlers.js';
 import { RunRpcHandlers } from './run-rpc.handlers.js';
@@ -48,7 +51,8 @@ export const PRODUCTION_RPC_RABBIT_URL = Symbol(
  *
  * - equipment (M3.1): create, update, get, list;
  * - recipes (M3.2): create, update, activate, get, list;
- * - runs (M3.3): create, update, start, complete, cancel, get, list.
+ * - runs (M3.3): create, update, start, complete, cancel, get, list;
+ * - run replies (M3.5): re-send a rejected run, reverse a completed one.
  *
  * Recipe entry and run planning call `inventory.items.resolve` over the same
  * channel through an `RpcClient` with Direct Reply-To, so the snapshots and
@@ -131,6 +135,8 @@ export class ProductionRpcRunner {
       [PRODUCTION_RUNS_CANCEL_RPC, (raw) => runs.handleCancel(raw)],
       [PRODUCTION_RUNS_GET_RPC, (raw) => runs.handleGet(raw)],
       [PRODUCTION_RUNS_LIST_RPC, (raw) => runs.handleList(raw)],
+      [PRODUCTION_RUNS_RESEND_RPC, (raw) => runs.handleResend(raw)],
+      [PRODUCTION_RUNS_REVERSE_RPC, (raw) => runs.handleReverse(raw)],
     ];
     for (const [name, handler] of queues) {
       this.consumerTags.push(await server.serve(name, handler));
@@ -146,7 +152,21 @@ export class ProductionRpcRunner {
         'production.outbox.channel_error',
       );
     });
-    await setupTopology(this.eventsChannel, { bindings: [] });
+    // The inventory replies (M3.5) land on `production.inventory`; the
+    // consumer writes the run's sync status and the costs the ledger used.
+    await setupTopology(this.eventsChannel, {
+      bindings: [
+        {
+          consumer: 'production',
+          producer: 'inventory',
+          patterns: [...InventoryRepliesConsumer.patterns],
+        },
+      ],
+    });
+    const repliesConsumer = new InventoryRepliesConsumer(this.channel, {
+      client: this.prisma,
+    });
+    this.consumerTags.push(await repliesConsumer.start());
     const publisher = new EventPublisher({ channel: this.eventsChannel });
     this.outboxWorker = new OutboxWorker({
       client: this.prisma,

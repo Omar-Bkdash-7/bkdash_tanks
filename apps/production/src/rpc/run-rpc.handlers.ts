@@ -3,6 +3,8 @@ import {
   parseRunCompleteMessage,
   parseRunCreateMessage,
   parseRunGetMessage,
+  parseRunResendMessage,
+  parseRunReverseMessage,
   parseRunStartMessage,
   parseRunUpdateMessage,
   parseRunsListMessage,
@@ -10,6 +12,8 @@ import {
   type RunCompleteResponse,
   type RunCreateResponse,
   type RunGetResponse,
+  type RunResendResponse,
+  type RunReverseResponse,
   type RunStartResponse,
   type RunsListResponse,
   type RunUpdateResponse,
@@ -53,5 +57,13 @@ export class RunRpcHandlers {
 
   async handleList(raw: unknown): Promise<RunsListResponse> {
     return this.runs.list(parseRunsListMessage(raw));
+  }
+
+  async handleResend(raw: unknown): Promise<RunResendResponse> {
+    return this.runs.resend(parseRunResendMessage(raw));
+  }
+
+  async handleReverse(raw: unknown): Promise<RunReverseResponse> {
+    return this.runs.reverse(parseRunReverseMessage(raw));
   }
 }
