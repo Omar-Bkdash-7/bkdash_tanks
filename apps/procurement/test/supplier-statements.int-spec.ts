@@ -155,7 +155,7 @@ describe('supplier statements (integration)', () => {
     });
     expect(inUsd.ok).toBe(true);
 
-    const inIqd = await payments.create({
+    const inSyp = await payments.create({
       actor: ACTOR,
       supplierId,
       paymentDate: '2026-02-01',
@@ -164,7 +164,7 @@ describe('supplier statements (integration)', () => {
       settleCurrency: 'SYP',
       method: 'CASH',
     });
-    expect(inIqd.ok).toBe(true);
+    expect(inSyp.ok).toBe(true);
 
     // USD: an INVOICE of 1,000 and a PAYMENT of 400 -> 600.
     const usd = await reports.statement({
@@ -181,19 +181,19 @@ describe('supplier statements (integration)', () => {
     expect(usd.closingBalance).toBe('600');
 
     // SYP: an OPENING_BALANCE of 500,000 and a PAYMENT of 200,000 -> 300,000.
-    const iqd = await reports.statement({ supplierId, currency: 'SYP' });
-    expect(iqd.ok).toBe(true);
-    if (!iqd.ok) return;
-    expect(iqd.entries.map((entry) => [entry.entryType, entry.amount])).toEqual([
+    const syp = await reports.statement({ supplierId, currency: 'SYP' });
+    expect(syp.ok).toBe(true);
+    if (!syp.ok) return;
+    expect(syp.entries.map((entry) => [entry.entryType, entry.amount])).toEqual([
       ['OPENING_BALANCE', '500000'],
       ['PAYMENT', '-200000'],
     ]);
-    expect(iqd.closingBalance).toBe('300000');
+    expect(syp.closingBalance).toBe('300000');
 
     // The manual calculation: the sum of `amount` per currency.
     for (const [currency, closing] of [
       ['USD', usd.closingBalance],
-      ['SYP', iqd.closingBalance],
+      ['SYP', syp.closingBalance],
     ] as const) {
       const sum = await prisma.supplierLedgerEntry.aggregate({
         where: { supplierId, currency },
