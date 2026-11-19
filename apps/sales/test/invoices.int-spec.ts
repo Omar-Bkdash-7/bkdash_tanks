@@ -524,16 +524,6 @@ describe('sales invoices (integration)', () => {
     expect(stillDraft.status).toBe('DRAFT');
     expect(await invoiceEvents(invoice.invoiceId)).toHaveLength(0);
 
-    const allowed = await invoices.confirm({
-      actor: ACTOR,
-      invoiceId: invoice.invoiceId,
-      idempotencyKey: 'credit-override-01',
-      overrideCredit: true,
-    });
-    expect(allowed.ok).toBe(true);
-    if (!allowed.ok) return;
-    expect(allowed.invoice.status).toBe('CONFIRMING');
-
     // The boundary is inclusive: 1,800,000 + 200,000 = the 2,000,000 limit.
     const boundary = await invoices.create({
       ...baseMessage(),
@@ -551,6 +541,71 @@ describe('sales invoices (integration)', () => {
       idempotencyKey: 'credit-boundary-01',
     });
     expect(atLimit.ok).toBe(true);
+
+    // That boundary invoice is CONFIRMING: its ledger row arrives with the
+    // saga's reply, but the debt already exists, so it counts. Without it the
+    // 21.00 USD invoice would still fit and the limit could be spent twice.
+    const pendingCounted = await invoices.confirm({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+      idempotencyKey: 'credit-refused-0002',
+    });
+    expect(pendingCounted).toEqual({
+      ok: false,
+      reason: 'credit_limit_exceeded',
+      exposureBase: '2000000.00',
+      creditLimitBase: '2000000.00',
+      invoiceBase: '315000.00',
+    });
+
+    const allowed = await invoices.confirm({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+      idempotencyKey: 'credit-override-01',
+      overrideCredit: true,
+    });
+    expect(allowed.ok).toBe(true);
+    if (!allowed.ok) return;
+    expect(allowed.invoice.status).toBe('CONFIRMING');
+  });
+
+  it('starts a delivery invoice as PENDING and a pickup one as NOT_REQUIRED', async () => {
+    const draft = await orders.create({
+      actor: ACTOR,
+      source: 'STAFF',
+      customerId: otherCustomerId,
+      currency: 'SYP',
+      orderDate: TODAY,
+      deliveryMethod: 'DELIVERY',
+      deliveryAddress: 'Mezzeh, Damascus',
+      lines: [{ itemId: itemBId, quantity: '1' }],
+    });
+    expect(draft.ok).toBe(true);
+    if (!draft.ok) return;
+    await orders.confirm({ actor: ACTOR, orderId: draft.order.orderId });
+
+    const created = await invoices.create({
+      ...baseMessage(),
+      orderId: draft.order.orderId,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.invoice).toMatchObject({
+      deliveryMethod: 'DELIVERY',
+      deliveryAddress: 'Mezzeh, Damascus',
+      deliveryStatus: 'PENDING',
+      deliveredAt: null,
+    });
+
+    const pickup = await invoices.create({
+      ...baseMessage(),
+      customerId: otherCustomerId,
+      currency: 'SYP',
+      lines: [{ itemId: itemBId, quantity: '1' }],
+    });
+    expect(pickup.ok).toBe(true);
+    if (!pickup.ok) return;
+    expect(pickup.invoice.deliveryStatus).toBe('NOT_REQUIRED');
   });
 
   it('replays a confirmation with the same key without a second event', async () => {
