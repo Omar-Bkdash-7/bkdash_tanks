@@ -9,6 +9,10 @@ import {
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
+  SALES_INVOICES_CONFIRM_RPC,
+  SALES_INVOICES_CREATE_RPC,
+  SALES_INVOICES_GET_RPC,
+  SALES_INVOICES_LIST_RPC,
   SALES_ORDERS_CANCEL_RPC,
   SALES_ORDERS_CONFIRM_RPC,
   SALES_ORDERS_CREATE_RPC,
@@ -39,7 +43,9 @@ import { PriceListService } from '../pricing/price-lists.service.js';
 import { InventoryPriceItemsResolver } from '../pricing/items-resolver.js';
 import { InventoryOrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { OrderService } from '../orders/order.service.js';
+import { InvoiceService } from '../invoices/invoice.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
+import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
 import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
@@ -59,7 +65,9 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  *   existing one;
  * - price lists (M4.2): create, update, get, list, item upsert and item
  *   removal;
- * - orders (M4.4): create, get, list, confirm, cancel and reject.
+ * - orders (M4.4): create, get, list, confirm, cancel and reject;
+ * - invoices (M4.6): create direct or from an order, get, list and confirm
+ *   (the confirm is idempotent and starts the inventory saga).
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
@@ -133,6 +141,14 @@ export class SalesRpcRunner {
         timeZone,
       }),
     );
+    const invoices = new InvoiceRpcHandlers(
+      new InvoiceService({
+        prisma: this.prisma,
+        outbox,
+        items: orderItems,
+        timeZone,
+      }),
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -150,6 +166,10 @@ export class SalesRpcRunner {
       [SALES_ORDERS_CONFIRM_RPC, (raw) => orders.handleConfirm(raw)],
       [SALES_ORDERS_CANCEL_RPC, (raw) => orders.handleCancel(raw)],
       [SALES_ORDERS_REJECT_RPC, (raw) => orders.handleReject(raw)],
+      [SALES_INVOICES_CREATE_RPC, (raw) => invoices.handleCreate(raw)],
+      [SALES_INVOICES_GET_RPC, (raw) => invoices.handleGet(raw)],
+      [SALES_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
+      [SALES_INVOICES_CONFIRM_RPC, (raw) => invoices.handleConfirm(raw)],
       [SALES_PRICE_LISTS_CREATE_RPC, (raw) => priceLists.handleCreate(raw)],
       [SALES_PRICE_LISTS_UPDATE_RPC, (raw) => priceLists.handleUpdate(raw)],
       [SALES_PRICE_LISTS_GET_RPC, (raw) => priceLists.handleGet(raw)],

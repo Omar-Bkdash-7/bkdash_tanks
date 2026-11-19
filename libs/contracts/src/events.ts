@@ -420,6 +420,49 @@ export type SalesCustomerApprovedData = z.infer<
 >;
 
 /**
+ * An invoice was confirmed and submitted to inventory (M4.6, flow 1 of
+ * 13-flows.md) — consumer: inventory, which issues the stock in M4.7.1.
+ *
+ * The event only carries what inventory needs to do its half: the lines and
+ * their quantities, the order those lines belong to (so an existing
+ * reservation can be consumed instead of reserved twice), and the
+ * `idempotencyKey` inventory uses to ignore a republished duplicate. Costs
+ * come back on `inventory.movements-applied.v1`.
+ */
+export const SALES_INVOICE_SUBMITTED_EVENT = 'sales.invoice.submitted.v1';
+
+export const salesInvoiceSubmittedDataSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string().min(1).max(30),
+    orderId: z.uuid().nullable(),
+    customerId: z.uuid(),
+    currency: z.string().length(3),
+    /** The invoice date: the day the movements belong to. */
+    businessDate: z.iso.date(),
+    /** Deterministic per invoice, so a republish keeps the same key. */
+    idempotencyKey: z.string().min(1).max(100),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            /** The order line whose reservation this invoice consumes. */
+            orderLineId: z.uuid().nullable(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type SalesInvoiceSubmittedData = z.infer<
+  typeof salesInvoiceSubmittedDataSchema
+>;
+
+/**
  * A customer-app order was placed (M4.4) — consumer: notification, which
  * alerts the staff who may confirm it (`sales:write`). Staff orders start as
  * DRAFTs and never raise this event.
