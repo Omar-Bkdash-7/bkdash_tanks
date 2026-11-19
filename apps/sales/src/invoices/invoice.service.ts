@@ -66,10 +66,13 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
  * - the customer snapshot is the stored record, except for a `WALK_IN`
  *   customer, whose name and phone are typed per sale (08-sales.md);
  * - confirmation measures the customer's exposure in both currencies with the
- *   invoice's own `fxRate`, adds this invoice's `totalBase`, and refuses
- *   `credit_limit_exceeded` unless the gateway admitted `sales:override-credit`
- *   (`overrideCredit`); a `WALK_IN` sale is cash at the counter, never credit,
- *   so its zero limit does not block it;
+ *   invoice's own `fxRate`, adds the invoices still in `CONFIRMING` (a debt
+ *   whose ledger row arrives with M4.7.2) and this invoice's `totalBase`, and
+ *   refuses `credit_limit_exceeded` unless the gateway admitted
+ *   `sales:override-credit` (`overrideCredit`); a `WALK_IN` sale is cash at the
+ *   counter, never credit, so its zero limit does not block it;
+ * - a `DELIVERY` invoice starts `deliveryStatus = PENDING` (it becomes
+ *   `DELIVERED` when the goods arrive); a pickup invoice is `NOT_REQUIRED`;
  * - confirmation is `DRAFT → CONFIRMING` with an `Idempotency-Key`: the local
  *   change, the `status_history` row and `sales.invoice.submitted.v1` commit
  *   together, and the same key replayed returns the stored answer instead of a
@@ -342,6 +345,10 @@ export class InvoiceService {
           invoiceDate,
           ...(dueDate === null ? {} : { dueDate }),
           deliveryMethod,
+          // A delivered sale is a promise still to keep; a pickup one has no
+          // delivery to track at all.
+          deliveryStatus:
+            deliveryMethod === 'DELIVERY' ? 'PENDING' : 'NOT_REQUIRED',
           ...(deliveryAddress === null ? {} : { deliveryAddress }),
           deliveryFee,
           subtotal,
@@ -565,6 +572,7 @@ export class InvoiceService {
             tx,
             customer.id,
             invoice.fxRate.toString(),
+            invoice.id,
           );
           const creditLimit = decimalOf(customer.creditLimitBase.toString());
           const after = decimalOf(exposure).plus(
@@ -729,13 +737,18 @@ export class InvoiceService {
 
   /**
    * The customer's exposure in base currency: every ledger balance, with the
-   * secondary currency converted at **this invoice's** rate (rule 1). The
-   * ledger stays authoritative — `paidAmount` is only a cache (rule 8).
+   * secondary currency converted at **this invoice's** rate (rule 1), plus the
+   * invoices still in `CONFIRMING`. Those are already debts — confirmation
+   * moved them there — but their ledger row only arrives with the saga's reply
+   * (M4.7.2), so leaving them out would let two simultaneous confirmations
+   * each pass on the same headroom and spend it twice. The ledger stays
+   * authoritative — `paidAmount` is only a cache (rule 8).
    */
   private async exposureBase(
     tx: Prisma.TransactionClient,
     customerId: string,
     fxRate: string,
+    invoiceId: string,
   ): Promise<string> {
     const currencies = configuredCurrencies();
     if (currencies === null) {
@@ -749,7 +762,15 @@ export class InvoiceService {
        GROUP BY currency`,
       customerId,
     );
-    let exposure = decimalOf(0);
+    const pending = await tx.$queryRawUnsafe<Array<{ total: string }>>(
+      `SELECT COALESCE(SUM(total_base), 0)::text AS total
+       FROM invoices
+       WHERE customer_id = $1::uuid AND status = 'CONFIRMING'
+         AND id <> $2::uuid`,
+      customerId,
+      invoiceId,
+    );
+    let exposure = decimalOf(pending[0]?.total ?? '0');
     for (const row of rows) {
       const amount = decimalOf(row.total);
       if (row.currency === currencies.base) {
