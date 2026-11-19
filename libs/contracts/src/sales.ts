@@ -36,6 +36,16 @@ export const SALES_INVOICES_GET_RPC = 'sales.invoices.get';
 export const SALES_INVOICES_LIST_RPC = 'sales.invoices.list';
 export const SALES_INVOICES_CONFIRM_RPC = 'sales.invoices.confirm';
 
+/**
+ * The stuck-invoice monitor (M4.7.2, flow 1 step 5). A CronJob calls it with
+ * no body; it finds invoices left in `CONFIRMING` longer than
+ * `olderThanMinutes` and republishes `sales.invoice.submitted.v1` for each — a
+ * fresh event id with the same deterministic `idempotencyKey`, so inventory
+ * re-answers without moving stock twice. Each attempt is recorded in
+ * `status_history`, which also throttles the next run.
+ */
+export const SALES_INVOICES_MONITOR_RPC = 'sales.invoices.monitor';
+
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
 
@@ -1147,4 +1157,42 @@ export function parseInvoiceConfirmMessage(
   value: unknown,
 ): InvoiceConfirmMessage {
   return invoiceConfirmMessageSchema.parse(value);
+}
+
+export const invoiceMonitorMessageSchema = z
+  .object({
+    /** How long an invoice may sit in CONFIRMING before it is republished. */
+    olderThanMinutes: z.int().min(1).max(1_440).default(15),
+    limit: z.int().min(1).max(200).default(50),
+  })
+  .strict();
+
+export type InvoiceMonitorMessage = z.infer<typeof invoiceMonitorMessageSchema>;
+
+export const invoiceMonitorResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    /** Invoices that were stuck and due for a republish. */
+    examined: z.int().min(0),
+    republished: z
+      .array(
+        z
+          .object({
+            invoiceId: z.uuid(),
+            invoiceNo: z.string().min(1).max(30),
+          })
+          .strict(),
+      )
+      .max(200),
+  })
+  .strict();
+
+export type InvoiceMonitorResponse = z.infer<
+  typeof invoiceMonitorResponseSchema
+>;
+
+export function parseInvoiceMonitorMessage(
+  value: unknown,
+): InvoiceMonitorMessage {
+  return invoiceMonitorMessageSchema.parse(value);
 }

@@ -13,6 +13,7 @@ import {
   SALES_INVOICES_CREATE_RPC,
   SALES_INVOICES_GET_RPC,
   SALES_INVOICES_LIST_RPC,
+  SALES_INVOICES_MONITOR_RPC,
   SALES_ORDERS_CANCEL_RPC,
   SALES_ORDERS_CONFIRM_RPC,
   SALES_ORDERS_CREATE_RPC,
@@ -44,6 +45,7 @@ import { InventoryPriceItemsResolver } from '../pricing/items-resolver.js';
 import { InventoryOrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { OrderService } from '../orders/order.service.js';
 import { InvoiceService } from '../invoices/invoice.service.js';
+import { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
 import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
 import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
@@ -67,14 +69,18 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  *   removal;
  * - orders (M4.4): create, get, list, confirm, cancel and reject;
  * - invoices (M4.6): create direct or from an order, get, list and confirm
- *   (the confirm is idempotent and starts the inventory saga).
+ *   (the confirm is idempotent and starts the inventory saga), plus the
+ *   stuck-invoice monitor (M4.7.2) that republishes a submission nobody
+ *   answered.
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
  * inventory's, not the caller's. On the events side the service consumes
  * `inventory.item.changed` (the snapshot refresh), inventory's
  * `reservation-applied` / `reservation-rejected` answers (the order's
- * `reservationStatus`, M4.5) and auth's `user.registered` /
+ * `reservationStatus`, M4.5), inventory's `movements-applied` / `-rejected`
+ * for an invoice (the saga's end: costs, CONFIRMED/REJECTED and the ledger
+ * entry, M4.7.2) and auth's `user.registered` /
  * `user.status-changed` (the account link, M4.3), and
  * publishes `sales.customer.approved` through the transactional outbox — its
  * first event, so the outbox worker joins the runner here — and, since M4.4,
@@ -141,6 +147,7 @@ export class SalesRpcRunner {
         timeZone,
       }),
     );
+    const saga = new InvoiceSagaService({ prisma: this.prisma, outbox });
     const invoices = new InvoiceRpcHandlers(
       new InvoiceService({
         prisma: this.prisma,
@@ -148,6 +155,7 @@ export class SalesRpcRunner {
         items: orderItems,
         timeZone,
       }),
+      saga,
     );
 
     const server = new RpcServer(this.channel);
@@ -170,6 +178,7 @@ export class SalesRpcRunner {
       [SALES_INVOICES_GET_RPC, (raw) => invoices.handleGet(raw)],
       [SALES_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
       [SALES_INVOICES_CONFIRM_RPC, (raw) => invoices.handleConfirm(raw)],
+      [SALES_INVOICES_MONITOR_RPC, (raw) => invoices.handleMonitor(raw)],
       [SALES_PRICE_LISTS_CREATE_RPC, (raw) => priceLists.handleCreate(raw)],
       [SALES_PRICE_LISTS_UPDATE_RPC, (raw) => priceLists.handleUpdate(raw)],
       [SALES_PRICE_LISTS_GET_RPC, (raw) => priceLists.handleGet(raw)],
@@ -210,6 +219,8 @@ export class SalesRpcRunner {
     });
     const inventoryEvents = new InventoryEventsConsumer(this.channel, {
       client: this.prisma,
+      outbox,
+      saga,
     });
     const authEvents = new AuthEventsConsumer(this.channel, {
       client: this.prisma,

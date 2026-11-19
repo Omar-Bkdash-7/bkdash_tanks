@@ -569,6 +569,38 @@ export type InventoryReservationRejectedData = z.infer<
   typeof inventoryReservationRejectedDataSchema
 >;
 
+/**
+ * Sales finished the invoice saga (M4.7.2, flow 1 step 3) — consumers: finance
+ * (revenue and cost of goods sold) and reporting.
+ *
+ * Written in the same transaction that stores the costs inventory used, moves
+ * the invoice to CONFIRMED and appends the customer's `INVOICE` ledger entry,
+ * so the event never describes a debt that does not exist. `businessDate` is
+ * the invoice date and `cogsBase` is the positive cost of the goods sold (the
+ * reply's negative values without their sign). The data is 12-events.md's row
+ * for this event, plus the invoice number and order (additive fields).
+ */
+export const SALES_INVOICE_CONFIRMED_EVENT = 'sales.invoice.confirmed.v1';
+
+export const salesInvoiceConfirmedDataSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string().min(1).max(30),
+    orderId: z.uuid().nullable(),
+    customerId: z.uuid(),
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    businessDate: z.iso.date(),
+    total: z.string(),
+    totalBase: z.string(),
+    cogsBase: z.string(),
+  })
+  .strict();
+
+export type SalesInvoiceConfirmedData = z.infer<
+  typeof salesInvoiceConfirmedDataSchema
+>;
+
 /** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
 export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
 

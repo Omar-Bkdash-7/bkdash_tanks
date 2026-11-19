@@ -1,16 +1,22 @@
 import {
   INVENTORY_ITEM_CHANGED_EVENT,
+  INVENTORY_MOVEMENTS_APPLIED_EVENT,
+  INVENTORY_MOVEMENTS_REJECTED_EVENT,
   INVENTORY_RESERVATION_APPLIED_EVENT,
   INVENTORY_RESERVATION_REJECTED_EVENT,
   inventoryItemChangedDataSchema,
+  inventoryMovementsAppliedDataSchema,
+  inventoryMovementsRejectedDataSchema,
   inventoryReservationAppliedDataSchema,
   inventoryReservationRejectedDataSchema,
   type EventEnvelope,
 } from '@bkdash/contracts';
 import { IdempotentConsumer } from '@bkdash/outbox';
-import type { RawSqlClient } from '@bkdash/outbox';
+import type { OutboxService, RawSqlClient } from '@bkdash/outbox';
 import type { Channel } from 'amqplib';
+import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
+import { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
 
 /** The queue pair sales reads inventory's events from (M4.2, M4.5). */
 export const SALES_INVENTORY_QUEUE = 'sales.inventory';
@@ -29,16 +35,36 @@ export const SALES_INVENTORY_DLQ = 'sales.inventory.dlq';
  *   `reservationStatus` from PENDING to APPLIED or FAILED. Only a CONFIRMED
  *   order is updated: an answer that arrives after the order was cancelled
  *   must not rewrite a document that no longer holds stock.
+ * - `inventory.movements-applied` / `-rejected` for a `SALES_INVOICE` (M4.7.2)
+ *   are the invoice saga's answer: the `InvoiceSagaService` stores the costs,
+ *   confirms (with the ledger entry and `sales.invoice.confirmed`) or rejects
+ *   with inventory's reasons. Only a `CONFIRMING` invoice is touched, so a
+ *   duplicate reply changes nothing.
  *
  * `processed_messages` deduplicates a redelivery, and every UPDATE is
  * idempotent on its own, so a repeated event changes nothing.
  */
 export class InventoryEventsConsumer extends IdempotentConsumer {
-  constructor(channel: Channel, options: { client: PrismaService }) {
+  private readonly saga: InvoiceSagaService;
+
+  constructor(
+    channel: Channel,
+    options: {
+      client: PrismaService;
+      outbox?: OutboxService;
+      saga?: InvoiceSagaService;
+    },
+  ) {
     super(channel, SALES_INVENTORY_QUEUE, SALES_INVENTORY_DLQ, {
       consumerName: 'sales-inventory-events',
       client: options.client,
     });
+    this.saga =
+      options.saga ??
+      new InvoiceSagaService({
+        prisma: options.client,
+        ...(options.outbox === undefined ? {} : { outbox: options.outbox }),
+      });
   }
 
   protected async apply(
@@ -69,6 +95,30 @@ export class InventoryEventsConsumer extends IdempotentConsumer {
       await this.setReservationStatus(tx, data.orderId, 'FAILED');
       return;
     }
+
+    if (envelope.type === INVENTORY_MOVEMENTS_APPLIED_EVENT) {
+      const data = inventoryMovementsAppliedDataSchema.parse(envelope.data);
+      if (data.sourceType !== 'SALES_INVOICE') {
+        return; // A purchase invoice's or a run's costs are not ours.
+      }
+      await this.saga.applyApplied(
+        tx as unknown as Prisma.TransactionClient,
+        data,
+        { correlationId: envelope.correlationId, causationId: envelope.id },
+      );
+      return;
+    }
+
+    if (envelope.type === INVENTORY_MOVEMENTS_REJECTED_EVENT) {
+      const data = inventoryMovementsRejectedDataSchema.parse(envelope.data);
+      if (data.sourceType !== 'SALES_INVOICE') {
+        return;
+      }
+      await this.saga.applyRejected(
+        tx as unknown as Prisma.TransactionClient,
+        data,
+      );
+    }
   }
 
   /**
@@ -96,5 +146,7 @@ export class InventoryEventsConsumer extends IdempotentConsumer {
     INVENTORY_ITEM_CHANGED_EVENT,
     INVENTORY_RESERVATION_APPLIED_EVENT,
     INVENTORY_RESERVATION_REJECTED_EVENT,
+    INVENTORY_MOVEMENTS_APPLIED_EVENT,
+    INVENTORY_MOVEMENTS_REJECTED_EVENT,
   ] as const;
 }
