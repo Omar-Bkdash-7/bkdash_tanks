@@ -575,9 +575,9 @@ export const runCreateMessageSchema = z
     actor: actorField,
     equipmentId: z.uuid().optional(),
     shift: z.string().trim().min(1).max(20).optional(),
-    plannedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    plannedDate: z.iso.date().optional(),
     /** Defaults to today: a run is usually entered the day it is made. */
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    businessDate: z.iso.date().optional(),
     salesOrderId: z.uuid().optional(),
     note: z.string().trim().max(4_000).optional(),
     outputs: z.array(runOutputInputSchema).min(1).max(50),
@@ -612,8 +612,8 @@ export const runUpdateMessageSchema = z
     runId: z.uuid(),
     equipmentId: z.uuid().nullable().optional(),
     shift: z.string().trim().min(1).max(20).nullable().optional(),
-    plannedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    plannedDate: z.iso.date().nullable().optional(),
+    businessDate: z.iso.date().optional(),
     note: z.string().trim().max(4_000).nullable().optional(),
     /** Replaces the run's outputs wholesale (and re-plans the materials). */
     outputs: z.array(runOutputInputSchema).min(1).max(50).optional(),
@@ -668,7 +668,7 @@ export const runCompleteMessageSchema = z
     actor: actorField,
     runId: z.uuid(),
     /** The day the run was made; defaults to the run's businessDate. */
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    businessDate: z.iso.date().optional(),
     expectedVersion: z.number().int().min(1).optional(),
   })
   .strict();
@@ -732,8 +732,8 @@ export const runsListMessageSchema = z
     inventoryStatus: runSyncStatusSchema.optional(),
     equipmentId: z.uuid().optional(),
     /** Inclusive `businessDate` bounds. */
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
     limit: z.number().int().min(1).max(100).default(20),
     offset: z.number().int().min(0).default(0),
   })
@@ -900,7 +900,7 @@ export const fuelCreateMessageSchema = z
         /^\d{1,15}(\.\d{1,3})?$/,
         'must be a non-negative decimal with at most 3 fraction digits',
       ),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    businessDate: z.iso.date(),
     /** Optional link to the run the fuel was burnt for. */
     runId: z.uuid().optional(),
     hoursRun: z
@@ -968,8 +968,8 @@ export const fuelLogsListMessageSchema = z
     runId: z.uuid().optional(),
     status: fuelLogStatusSchema.optional(),
     inventoryStatus: runSyncStatusSchema.optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
     limit: z.number().int().min(1).max(100).default(20),
     offset: z.number().int().min(0).default(0),
   })
@@ -1023,8 +1023,8 @@ export const PRODUCTION_REPORTS_FUEL_RPC = 'production.reports.fuel';
 
 export const productionReportPeriodSchema = z
   .object({
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    from: z.iso.date(),
+    to: z.iso.date(),
     equipmentId: z.uuid().optional(),
   })
   .strict();

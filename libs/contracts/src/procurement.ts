@@ -296,11 +296,8 @@ export const purchaseInvoiceCreateMessageSchema = z
     supplierId: z.uuid(),
     /** The supplier's own invoice number. */
     supplierInvoiceNo: z.string().trim().min(1).max(60).optional(),
-    invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    dueDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
-      .optional(),
+    invoiceDate: z.iso.date(),
+    dueDate: z.iso.date().optional(),
     currency: currencySchema,
     fxRate: fxRateSchema,
     /** Informational in v1; not part of cost. */
@@ -394,15 +391,8 @@ export const purchaseInvoiceUpdateMessageSchema = z
     actor: actorField,
     invoiceId: z.uuid(),
     supplierInvoiceNo: z.string().trim().min(1).max(60).nullable().optional(),
-    invoiceDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
-      .optional(),
-    dueDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
-      .nullable()
-      .optional(),
+    invoiceDate: z.iso.date().optional(),
+    dueDate: z.iso.date().nullable().optional(),
     currency: currencySchema.optional(),
     fxRate: fxRateSchema.optional(),
     taxAmount: amount2Schema.optional(),
@@ -523,8 +513,8 @@ export const purchaseInvoicesListMessageSchema = z
     inventoryStatus: syncStatusSchema.optional(),
     paymentStatus: paymentStatusSchema.optional(),
     /** Inclusive `invoiceDate` bounds. */
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
     limit: z.number().int().min(1).max(100).default(20),
     offset: z.number().int().min(0).default(0),
   })
@@ -677,7 +667,7 @@ export const supplierPaymentSnapshotSchema = z
     docNo: z.string().min(1).max(30),
     supplierId: z.uuid(),
     status: paymentDocStatusSchema,
-    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    paymentDate: z.iso.date(),
     tenderCurrency: z.string().length(3),
     tenderAmount: z.string(),
     fxRate: z.string(),
@@ -705,7 +695,7 @@ export const supplierPaymentCreateMessageSchema = z
   .object({
     actor: actorField,
     supplierId: z.uuid(),
-    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    paymentDate: z.iso.date(),
     tenderCurrency: currencySchema,
     tenderAmount: amount2Schema.refine(
       (value) => Number(value) > 0,
@@ -813,8 +803,8 @@ export const supplierPaymentsListMessageSchema = z
   .object({
     supplierId: z.uuid().optional(),
     status: paymentDocStatusSchema.optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
     limit: z.number().int().min(1).max(100).default(20),
     offset: z.number().int().min(0).default(0),
   })
@@ -897,7 +887,8 @@ const signedAmount2Schema = z
     'must be a signed decimal with at most 2 fraction digits',
   );
 
-const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** Business dates are calendar days: `z.iso.date()` refuses impossible ones. */
+const isoDateSchema = z.iso.date();
 
 export const supplierStatementEntrySchema = z
   .object({
