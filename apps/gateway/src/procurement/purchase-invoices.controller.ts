@@ -26,6 +26,7 @@ import {
   PROCUREMENT_INVOICES_LIST_RPC,
   PROCUREMENT_INVOICES_RETRY_RPC,
   PROCUREMENT_INVOICES_UPDATE_RPC,
+  businessDateSchema,
   syncStatusSchema,
   paymentStatusSchema,
   purchaseInvoiceCancelMessageSchema,
@@ -82,25 +83,25 @@ import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 
 const invoiceId = z.uuid();
 
-const listQuerySchema = z
+export const listQuerySchema = z
   .object({
     supplierId: z.uuid().optional(),
     status: purchaseStatusSchema.optional(),
     inventoryStatus: syncStatusSchema.optional(),
     paymentStatus: paymentStatusSchema.optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     offset: z.coerce.number().int().min(0).default(0),
   })
   .strict();
 
-const createBodySchema = z
+export const createBodySchema = z
   .object({
     supplierId: z.uuid(),
     supplierInvoiceNo: z.string().trim().min(1).max(60).optional(),
-    invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    invoiceDate: businessDateSchema,
+    dueDate: businessDateSchema.optional(),
     currency: z.string().trim().regex(/^[A-Z]{3}$/),
     fxRate: z.string().regex(/^\d{1,10}(\.\d{1,6})?$/),
     taxAmount: z.string().regex(/^\d{1,15}(\.\d{1,2})?$/).optional(),
@@ -109,12 +110,12 @@ const createBodySchema = z
   })
   .strict();
 
-const updateBodySchema = z
+export const updateBodySchema = z
   .object({
     expectedVersion: z.number().int().min(1).optional(),
     supplierInvoiceNo: z.string().trim().min(1).max(60).nullable().optional(),
-    invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    invoiceDate: businessDateSchema.optional(),
+    dueDate: businessDateSchema.nullable().optional(),
     currency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
     fxRate: z.string().regex(/^\d{1,10}(\.\d{1,6})?$/).optional(),
     taxAmount: z.string().regex(/^\d{1,15}(\.\d{1,2})?$/).optional(),

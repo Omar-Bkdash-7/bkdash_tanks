@@ -41,6 +41,7 @@ import {
   PRODUCTION_RUNS_UPDATE_RPC,
   bomCreateMessageSchema,
   bomSnapshotSchema,
+  businessDateSchema,
   bomUpdateMessageSchema,
   bomActivateMessageSchema,
   bomGetMessageSchema,
@@ -123,7 +124,7 @@ const bomListQuery = z
   })
   .strict();
 
-const runsListQuery = z
+export const runsListQuery = z
   .object({
     status: z
       .enum(['PLANNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'REVERSED'])
@@ -132,13 +133,13 @@ const runsListQuery = z
       .enum(['NOT_REQUIRED', 'PENDING', 'APPLIED', 'FAILED'])
       .optional(),
     equipmentId: z.uuid().optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
     ...listQuery,
   })
   .strict();
 
-const fuelListQuery = z
+export const fuelListQuery = z
   .object({
     equipmentId: z.uuid().optional(),
     runId: z.uuid().optional(),
@@ -146,8 +147,8 @@ const fuelListQuery = z
     inventoryStatus: z
       .enum(['NOT_REQUIRED', 'PENDING', 'APPLIED', 'FAILED'])
       .optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
     ...listQuery,
   })
   .strict();
