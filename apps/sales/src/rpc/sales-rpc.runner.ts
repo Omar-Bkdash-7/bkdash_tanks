@@ -3,6 +3,7 @@ import { LOGGER } from '@bkdash/common';
 import {
   AUTH_USER_REGISTERED_EVENT,
   AUTH_USER_STATUS_CHANGED_EVENT,
+  SALES_CASH_SALES_CREATE_RPC,
   SALES_CUSTOMERS_APPROVE_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
   SALES_CUSTOMERS_GET_RPC,
@@ -20,6 +21,10 @@ import {
   SALES_ORDERS_GET_RPC,
   SALES_ORDERS_LIST_RPC,
   SALES_ORDERS_REJECT_RPC,
+  SALES_PAYMENTS_CREATE_RPC,
+  SALES_PAYMENTS_GET_RPC,
+  SALES_PAYMENTS_LIST_RPC,
+  SALES_PAYMENTS_VOID_RPC,
   SALES_PRICE_LISTS_CREATE_RPC,
   SALES_PRICE_LISTS_GET_RPC,
   SALES_PRICE_LISTS_LIST_RPC,
@@ -46,8 +51,11 @@ import { InventoryOrderItemsResolver } from '../pricing/order-items-resolver.js'
 import { OrderService } from '../orders/order.service.js';
 import { InvoiceService } from '../invoices/invoice.service.js';
 import { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
+import { CustomerPaymentsService } from '../payments/customer-payments.service.js';
+import { CashSaleService } from '../payments/cash-sale.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
 import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
+import { PaymentRpcHandlers } from './payment-rpc.handlers.js';
 import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
@@ -71,7 +79,10 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  * - invoices (M4.6): create direct or from an order, get, list and confirm
  *   (the confirm is idempotent and starts the inventory saga), plus the
  *   stuck-invoice monitor (M4.7.2) that republishes a submission nobody
- *   answered.
+ *   answered;
+ * - payments (M4.8): record a receipt with automatic or manual allocation,
+ *   void it with a reversing entry, read and list them, and the counter sale
+ *   that writes the invoice and its full payment under one key.
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
@@ -148,14 +159,25 @@ export class SalesRpcRunner {
       }),
     );
     const saga = new InvoiceSagaService({ prisma: this.prisma, outbox });
-    const invoices = new InvoiceRpcHandlers(
-      new InvoiceService({
+    const invoiceService = new InvoiceService({
+      prisma: this.prisma,
+      outbox,
+      items: orderItems,
+      timeZone,
+    });
+    const invoices = new InvoiceRpcHandlers(invoiceService, saga);
+    const payments = new CustomerPaymentsService({
+      prisma: this.prisma,
+      outbox,
+      timeZone,
+    });
+    const paymentHandlers = new PaymentRpcHandlers(
+      payments,
+      new CashSaleService({
         prisma: this.prisma,
-        outbox,
-        items: orderItems,
-        timeZone,
+        invoices: invoiceService,
+        payments,
       }),
-      saga,
     );
 
     const server = new RpcServer(this.channel);
@@ -179,6 +201,14 @@ export class SalesRpcRunner {
       [SALES_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
       [SALES_INVOICES_CONFIRM_RPC, (raw) => invoices.handleConfirm(raw)],
       [SALES_INVOICES_MONITOR_RPC, (raw) => invoices.handleMonitor(raw)],
+      [SALES_PAYMENTS_CREATE_RPC, (raw) => paymentHandlers.handleCreate(raw)],
+      [SALES_PAYMENTS_VOID_RPC, (raw) => paymentHandlers.handleVoid(raw)],
+      [SALES_PAYMENTS_GET_RPC, (raw) => paymentHandlers.handleGet(raw)],
+      [SALES_PAYMENTS_LIST_RPC, (raw) => paymentHandlers.handleList(raw)],
+      [
+        SALES_CASH_SALES_CREATE_RPC,
+        (raw) => paymentHandlers.handleCashSale(raw),
+      ],
       [SALES_PRICE_LISTS_CREATE_RPC, (raw) => priceLists.handleCreate(raw)],
       [SALES_PRICE_LISTS_UPDATE_RPC, (raw) => priceLists.handleUpdate(raw)],
       [SALES_PRICE_LISTS_GET_RPC, (raw) => priceLists.handleGet(raw)],

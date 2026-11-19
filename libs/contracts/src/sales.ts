@@ -1,5 +1,9 @@
 import { z } from 'zod';
 
+// The method and the document status of a receipt are the same enums a
+// supplier payment uses (06-procurement.md); one definition serves both.
+import { paymentDocStatusSchema, paymentMethodSchema } from './procurement.js';
+
 /**
  * The sales master-data RPCs of docs/tasks/m4.md M4.2 (`sales.customers.*`,
  * `sales.price-lists.*`) over docs/design/08-sales.md. Same conventions as the
@@ -35,6 +39,11 @@ export const SALES_INVOICES_CREATE_RPC = 'sales.invoices.create';
 export const SALES_INVOICES_GET_RPC = 'sales.invoices.get';
 export const SALES_INVOICES_LIST_RPC = 'sales.invoices.list';
 export const SALES_INVOICES_CONFIRM_RPC = 'sales.invoices.confirm';
+export const SALES_PAYMENTS_CREATE_RPC = 'sales.payments.create';
+export const SALES_PAYMENTS_VOID_RPC = 'sales.payments.void';
+export const SALES_PAYMENTS_GET_RPC = 'sales.payments.get';
+export const SALES_PAYMENTS_LIST_RPC = 'sales.payments.list';
+export const SALES_CASH_SALES_CREATE_RPC = 'sales.cash-sales.create';
 
 /**
  * The stuck-invoice monitor (M4.7.2, flow 1 step 5). A CronJob calls it with
@@ -908,7 +917,7 @@ export const invoiceStatusSchema = z.enum([
 ]);
 export type ContractInvoiceStatus = z.infer<typeof invoiceStatusSchema>;
 
-/** `paymentStatus` of an invoice — UNPAID until M4.8 allocates a payment. */
+/** The cached `paymentStatus` of an invoice (M4.8 keeps it in step). */
 export const invoicePaymentStatusSchema = z.enum(['UNPAID', 'PARTIAL', 'PAID']);
 export type ContractInvoicePaymentStatus = z.infer<
   typeof invoicePaymentStatusSchema
@@ -1195,4 +1204,332 @@ export function parseInvoiceMonitorMessage(
   value: unknown,
 ): InvoiceMonitorMessage {
   return invoiceMonitorMessageSchema.parse(value);
+}
+
+/** ---------------------------------------------------------------------
+ * Payments and allocation (M4.8, docs/design/08-sales.md `payments`,
+ * `payment_allocations`, rules 2 and 3).
+ * ------------------------------------------------------------------- */
+
+
+/** A manual allocation: one invoice, one amount in the settle currency. */
+export const paymentAllocationInputSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    amount: amountSchema.refine(
+      (value) => Number(value) > 0,
+      'an allocation must be greater than zero',
+    ),
+  })
+  .strict();
+
+export type PaymentAllocationInput = z.infer<
+  typeof paymentAllocationInputSchema
+>;
+
+export const paymentAllocationSnapshotSchema = z
+  .object({
+    allocationId: z.uuid(),
+    invoiceId: z.uuid(),
+    invoiceNo: z.string().min(1).max(30),
+    amount: z.string(),
+  })
+  .strict();
+
+export type PaymentAllocationSnapshot = z.infer<
+  typeof paymentAllocationSnapshotSchema
+>;
+
+export const salesPaymentSnapshotSchema = z
+  .object({
+    paymentId: z.uuid(),
+    receiptNo: z.string().min(1).max(30),
+    customerId: z.uuid(),
+    status: paymentDocStatusSchema,
+    paymentDate: businessDateSchema,
+    tenderCurrency: z.string().length(3),
+    tenderAmount: z.string(),
+    /** BASE units per tender unit. */
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    settleCurrency: z.string().length(3),
+    settleAmount: z.string(),
+    method: paymentMethodSchema,
+    accountId: z.uuid().nullable(),
+    reference: z.string().nullable(),
+    note: z.string().nullable(),
+    receivedBy: z.uuid(),
+    /** The part of `settleAmount` that settled no invoice: a customer credit. */
+    unallocated: z.string(),
+    voidedAt: z.string().nullable(),
+    voidedBy: z.uuid().nullable(),
+    voidReason: z.string().nullable(),
+    allocations: z.array(paymentAllocationSnapshotSchema),
+  })
+  .strict();
+
+export type SalesPaymentSnapshot = z.infer<typeof salesPaymentSnapshotSchema>;
+
+/**
+ * A receipt with two sides (02-conventions.md §3): the tender — what was
+ * handed over, in its own currency and with its own rate to BASE — and the
+ * settle side, the debt it settles. Allocations only ever touch invoices in
+ * the settle currency; what no invoice absorbs stays a customer credit
+ * (08-sales.md rule 3).
+ */
+export const salesPaymentCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    /** Defaults to the factory calendar day (FACTORY_TIMEZONE). */
+    paymentDate: businessDateSchema.optional(),
+    tenderCurrency: salesCurrencySchema,
+    tenderAmount: amountSchema.refine(
+      (value) => Number(value) > 0,
+      'the tender must be greater than zero',
+    ),
+    /** BASE units per tender unit; 1 (and only 1) when the tender is BASE. */
+    fxRate: fxRateSchema.optional(),
+    settleCurrency: salesCurrencySchema,
+    /** Defaults to the tender amount when both currencies are equal. */
+    settleAmount: amountSchema
+      .refine((value) => Number(value) > 0, 'the settle amount must be positive')
+      .optional(),
+    method: paymentMethodSchema,
+    accountId: z.uuid().optional(),
+    reference: z.string().trim().max(80).optional(),
+    note: z.string().trim().max(4_000).optional(),
+    /** Manual allocation; omitted = oldest due first (08-sales.md rule 3). */
+    allocations: z.array(paymentAllocationInputSchema).min(1).max(200).optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
+
+export type SalesPaymentCreateMessage = z.infer<
+  typeof salesPaymentCreateMessageSchema
+>;
+
+export const salesPaymentCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: salesPaymentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'customer_not_found',
+        'customer_inactive',
+        'invalid_currency',
+        'invalid_amount',
+        'invalid_fx_rate',
+        'invalid_allocation',
+        'allocation_exceeds_outstanding',
+        'allocation_exceeds_payment',
+        'key_conflict',
+        'request_in_progress',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SalesPaymentCreateResponse = z.infer<
+  typeof salesPaymentCreateResponseSchema
+>;
+
+export const salesPaymentVoidMessageSchema = z
+  .object({
+    actor: actorField,
+    paymentId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000).optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
+  .strict();
+
+export type SalesPaymentVoidMessage = z.infer<
+  typeof salesPaymentVoidMessageSchema
+>;
+
+export const salesPaymentVoidResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: salesPaymentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_voided']),
+    })
+    .strict(),
+]);
+
+export type SalesPaymentVoidResponse = z.infer<
+  typeof salesPaymentVoidResponseSchema
+>;
+
+export const salesPaymentGetMessageSchema = z
+  .object({ paymentId: z.uuid(), customerId: z.uuid().optional() })
+  .strict();
+
+export type SalesPaymentGetMessage = z.infer<
+  typeof salesPaymentGetMessageSchema
+>;
+
+export const salesPaymentGetResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), payment: salesPaymentSnapshotSchema })
+    .strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type SalesPaymentGetResponse = z.infer<
+  typeof salesPaymentGetResponseSchema
+>;
+
+export const salesPaymentsListMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    status: paymentDocStatusSchema.optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
+    limit: z.int().min(1).max(100).default(20),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type SalesPaymentsListMessage = z.infer<
+  typeof salesPaymentsListMessageSchema
+>;
+
+export const salesPaymentsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    payments: z.array(salesPaymentSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1).max(100),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type SalesPaymentsListResponse = z.infer<
+  typeof salesPaymentsListResponseSchema
+>;
+
+export function parseSalesPaymentCreateMessage(
+  value: unknown,
+): SalesPaymentCreateMessage {
+  return salesPaymentCreateMessageSchema.parse(value);
+}
+
+export function parseSalesPaymentVoidMessage(
+  value: unknown,
+): SalesPaymentVoidMessage {
+  return salesPaymentVoidMessageSchema.parse(value);
+}
+
+export function parseSalesPaymentGetMessage(
+  value: unknown,
+): SalesPaymentGetMessage {
+  return salesPaymentGetMessageSchema.parse(value);
+}
+
+export function parseSalesPaymentsListMessage(
+  value: unknown,
+): SalesPaymentsListMessage {
+  return salesPaymentsListMessageSchema.parse(value);
+}
+
+/**
+ * The counter sale of 08-sales.md rule 2: one request with one
+ * Idempotency-Key writes the invoice (priced like any direct invoice), submits
+ * it to inventory and records a payment that settles it in full. The invoice
+ * is `CONFIRMING` when the payment is allocated — confirmation already moved
+ * its `invoicedQty` and counts it as exposure (ADR-045), so the debt exists;
+ * a rejection releases the allocation back to customer credit (ADR-048).
+ */
+export const cashSaleCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    customerName: z.string().trim().min(1).max(160).optional(),
+    customerPhone: z.string().trim().min(6).max(20).optional(),
+    currency: salesCurrencySchema,
+    fxRate: fxRateSchema.optional(),
+    /** Defaults to the factory calendar day (FACTORY_TIMEZONE). */
+    invoiceDate: businessDateSchema.optional(),
+    dueDate: businessDateSchema.optional(),
+    note: z.string().trim().max(4_000).optional(),
+    lines: z.array(orderLineInputSchema).min(1).max(100),
+    tenderCurrency: salesCurrencySchema,
+    tenderAmount: amountSchema.refine(
+      (value) => Number(value) > 0,
+      'the tender must be greater than zero',
+    ),
+    /** BASE units per tender unit, when the tender is not the base currency. */
+    tenderFxRate: fxRateSchema.optional(),
+    method: paymentMethodSchema.default('CASH'),
+    accountId: z.uuid().optional(),
+    reference: z.string().trim().max(80).optional(),
+    paymentNote: z.string().trim().max(4_000).optional(),
+    idempotencyKey: idempotencyKeySchema,
+  })
+  .strict();
+
+export type CashSaleCreateMessage = z.infer<typeof cashSaleCreateMessageSchema>;
+
+export const cashSaleCreateResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      invoice: invoiceSnapshotSchema,
+      payment: salesPaymentSnapshotSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'unknown_customer',
+        'customer_not_found',
+        'customer_inactive',
+        'unknown_order',
+        'order_not_invoiceable',
+        'customer_mismatch',
+        'currency_mismatch',
+        'lines_not_allowed',
+        'nothing_to_invoice',
+        'unsupported_currency',
+        'missing_fx_rate',
+        'unknown_item',
+        'archived_item',
+        'no_price',
+        'invalid_line',
+        'empty_invoice',
+        'credit_limit_exceeded',
+        'not_found',
+        'not_draft',
+        'order_not_confirmed',
+        'over_invoiced',
+        'version_conflict',
+        'invalid_currency',
+        'invalid_amount',
+        'invalid_fx_rate',
+        'invalid_allocation',
+        'allocation_exceeds_outstanding',
+        'allocation_exceeds_payment',
+        'key_conflict',
+        'request_in_progress',
+      ]),
+      /** Set when the invoice was written before the failure: it is a draft. */
+      invoiceId: z.uuid().optional(),
+    })
+    .strict(),
+]);
+
+export type CashSaleCreateResponse = z.infer<
+  typeof cashSaleCreateResponseSchema
+>;
+
+export function parseCashSaleCreateMessage(
+  value: unknown,
+): CashSaleCreateMessage {
+  return cashSaleCreateMessageSchema.parse(value);
 }
