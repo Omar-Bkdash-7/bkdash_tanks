@@ -3,7 +3,6 @@ import { LOGGER } from '@bkdash/common';
 import {
   AUTH_USER_REGISTERED_EVENT,
   AUTH_USER_STATUS_CHANGED_EVENT,
-  INVENTORY_ITEM_CHANGED_EVENT,
   SALES_CUSTOMERS_APPROVE_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
   SALES_CUSTOMERS_GET_RPC,
@@ -41,7 +40,7 @@ import { InventoryPriceItemsResolver } from '../pricing/items-resolver.js';
 import { InventoryOrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { OrderService } from '../orders/order.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
-import { ItemChangedConsumer } from '../consumers/item-changed.consumer.js';
+import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
 import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
@@ -65,8 +64,10 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
  * inventory's, not the caller's. On the events side the service consumes
- * `inventory.item.changed` (the snapshot refresh) and auth's
- * `user.registered` / `user.status-changed` (the account link, M4.3), and
+ * `inventory.item.changed` (the snapshot refresh), inventory's
+ * `reservation-applied` / `reservation-rejected` answers (the order's
+ * `reservationStatus`, M4.5) and auth's `user.registered` /
+ * `user.status-changed` (the account link, M4.3), and
  * publishes `sales.customer.approved` through the transactional outbox — its
  * first event, so the outbox worker joins the runner here — and, since M4.4,
  * `sales.order.requested`, `confirmed` and `cancelled` from the same worker.
@@ -178,7 +179,7 @@ export class SalesRpcRunner {
         {
           consumer: 'sales',
           producer: 'inventory',
-          patterns: [INVENTORY_ITEM_CHANGED_EVENT],
+          patterns: [...InventoryEventsConsumer.patterns],
         },
         {
           consumer: 'sales',
@@ -187,13 +188,13 @@ export class SalesRpcRunner {
         },
       ],
     });
-    const itemChanged = new ItemChangedConsumer(this.channel, {
+    const inventoryEvents = new InventoryEventsConsumer(this.channel, {
       client: this.prisma,
     });
     const authEvents = new AuthEventsConsumer(this.channel, {
       client: this.prisma,
     });
-    this.consumerTags.push(await itemChanged.start());
+    this.consumerTags.push(await inventoryEvents.start());
     this.consumerTags.push(await authEvents.start());
 
     const publisher = new EventPublisher({ channel: this.eventsChannel });

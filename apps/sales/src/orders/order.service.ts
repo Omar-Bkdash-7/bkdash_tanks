@@ -382,6 +382,8 @@ export class OrderService {
         where: { id: order.id },
         data: {
           status: 'CONFIRMED',
+          // The hold is inventory's answer (M4.5): PENDING until it arrives.
+          reservationStatus: 'PENDING',
           confirmedAt: new Date(),
           confirmedBy: message.actor.userId,
           updatedBy: message.actor.userId,

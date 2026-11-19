@@ -781,6 +781,14 @@ export {
   type PriceListUpdateResponse,
 } from './sales.js';
 export {
+  INVENTORY_RESERVATION_APPLIED_EVENT,
+  INVENTORY_RESERVATION_REJECTED_EVENT,
+  inventoryReservationAppliedDataSchema,
+  inventoryReservationRejectedDataSchema,
+  type InventoryReservationAppliedData,
+  type InventoryReservationRejectedData,
+} from './events.js';
+export {
   SALES_CUSTOMER_APPROVED_EVENT,
   salesCustomerApprovedDataSchema,
   type SalesCustomerApprovedData,
