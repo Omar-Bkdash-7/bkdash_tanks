@@ -4,11 +4,13 @@ import {
   parseInvoiceGetMessage,
   parseInvoiceMonitorMessage,
   parseInvoicesListMessage,
+  parseSalesInvoiceCancelMessage,
   type InvoiceConfirmResponse,
   type InvoiceCreateResponse,
   type InvoiceGetResponse,
   type InvoiceMonitorResponse,
   type InvoicesListResponse,
+  type SalesInvoiceCancelResponse,
 } from '@bkdash/contracts';
 import type { InvoiceService } from '../invoices/invoice.service.js';
 import type { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
@@ -44,5 +46,10 @@ export class InvoiceRpcHandlers {
   /** The stuck-invoice monitor (flow 1 step 5), called by a CronJob. */
   async handleMonitor(raw: unknown): Promise<InvoiceMonitorResponse> {
     return this.saga.monitor(parseInvoiceMonitorMessage(raw));
+  }
+
+  /** Cancels a confirmed invoice (M4.9, 08-sales.md rule 4). */
+  async handleCancel(raw: unknown): Promise<SalesInvoiceCancelResponse> {
+    return this.invoices.cancel(parseSalesInvoiceCancelMessage(raw));
   }
 }

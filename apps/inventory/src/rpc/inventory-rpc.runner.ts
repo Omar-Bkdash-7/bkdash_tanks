@@ -177,6 +177,7 @@ export class InventoryRpcRunner {
     const salesConsumer = new SalesConsumer(this.channel, {
       client: this.prisma,
       outbox,
+      engine,
     });
     this.consumerTags.push(await salesConsumer.start());
     const publisher = new EventPublisher({ channel: this.eventsChannel });

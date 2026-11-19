@@ -639,6 +639,81 @@ export type SalesPaymentVoidedData = z.infer<
   typeof salesPaymentVoidedDataSchema
 >;
 
+/**
+ * A confirmed invoice was cancelled (M4.9, 08-sales.md rule 4) — consumers:
+ * inventory (restocks the goods at the original cost, M4.9) and finance.
+ *
+ * The lines are the invoice's own, with the cost inventory reported at
+ * confirmation: the reversal has to give back exactly what it took, at exactly
+ * what it cost that day. `reason` is the staff's note, when there is one.
+ */
+export const SALES_INVOICE_CANCELLED_EVENT = 'sales.invoice.cancelled.v1';
+
+export const salesInvoiceCancelledDataSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string().min(1).max(30),
+    reason: z.string().nullable(),
+    businessDate: z.iso.date(),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+            unitCostBase: z.string().nullable(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type SalesInvoiceCancelledData = z.infer<
+  typeof salesInvoiceCancelledDataSchema
+>;
+
+/**
+ * A return was confirmed (M4.9, 08-sales.md rule 5) — consumers: inventory
+ * (restocks the `RESTOCK` lines only) and finance (the credit).
+ *
+ * `unitCostBase` is the invoice line's cost, so a restock goes back in at the
+ * value it left at; `condition` is per line, because one return may bring some
+ * goods back to stock and scrap the rest.
+ */
+export const SALES_RETURN_CONFIRMED_EVENT = 'sales.return.confirmed.v1';
+
+export const salesReturnConfirmedDataSchema = z
+  .object({
+    returnId: z.uuid(),
+    returnNo: z.string().min(1).max(30),
+    invoiceId: z.uuid(),
+    customerId: z.uuid(),
+    currency: z.string().length(3),
+    businessDate: z.iso.date(),
+    totalBase: z.string(),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            invoiceLineId: z.uuid(),
+            itemId: z.uuid(),
+            quantity: z.string(),
+            condition: z.enum(['RESTOCK', 'SCRAP']),
+            unitCostBase: z.string().nullable(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type SalesReturnConfirmedData = z.infer<
+  typeof salesReturnConfirmedDataSchema
+>;
+
 /** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
 export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
 

@@ -3,13 +3,17 @@ import {
   INVENTORY_MOVEMENTS_REJECTED_EVENT,
   INVENTORY_RESERVATION_APPLIED_EVENT,
   INVENTORY_RESERVATION_REJECTED_EVENT,
+  SALES_INVOICE_CANCELLED_EVENT,
   SALES_INVOICE_SUBMITTED_EVENT,
   SALES_ORDER_CANCELLED_EVENT,
   SALES_ORDER_CONFIRMED_EVENT,
+  SALES_RETURN_CONFIRMED_EVENT,
   makeEventEnvelope,
+  salesInvoiceCancelledDataSchema,
   salesInvoiceSubmittedDataSchema,
   salesOrderCancelledDataSchema,
   salesOrderConfirmedDataSchema,
+  salesReturnConfirmedDataSchema,
   type EventEnvelope,
 } from '@bkdash/contracts';
 import { decimalOf } from '@bkdash/money';
@@ -23,6 +27,11 @@ import {
   SALE_SOURCE_TYPE,
 } from '../stock/invoice-issue.service.js';
 import { ReservationsService } from '../stock/reservations.service.js';
+import {
+  StockEngine,
+  idempotencyKeyOf,
+  type StockMovementRequest,
+} from '../stock/stock-engine.js';
 
 /**
  * The queue pair of the sales side (12-events `<consumer>.<producer>`).
@@ -46,7 +55,13 @@ export const INVENTORY_SALES_DLQ = 'inventory.sales.dlq';
  * - `sales.invoice.submitted.v1` → the sale is issued (M4.7.1): the order's
  *   hold is consumed, `SALE` movements are written at the current average,
  *   then `inventory.movements-applied.v1` with the costs, or
- *   `inventory.movements-rejected.v1` with the short items.
+ *   `inventory.movements-rejected.v1` with the short items;
+ * - `sales.invoice.cancelled.v1` → every `SALE` the invoice wrote is reversed
+ *   through `reversalOfId`, which puts the goods back at the exact cost they
+ *   left at (M4.9);
+ * - `sales.return.confirmed.v1` → the `RESTOCK` lines of a return go back in
+ *   as `SALE_RETURN` movements at the invoice line's cost (M4.9). A `SCRAP`
+ *   line moved nothing, so it raises nothing.
  *
  * A shortage is a BUSINESS answer, not a failure: the message is acked with
  * the rejection event written, because retrying the same event would find the
@@ -59,6 +74,7 @@ export class SalesConsumer extends IdempotentConsumer {
   private readonly reservations: ReservationsService;
   private readonly invoices: InvoiceIssueService;
   private readonly outbox: OutboxService;
+  private readonly engine: StockEngine;
 
   constructor(
     channel: import('amqplib').Channel,
@@ -67,6 +83,7 @@ export class SalesConsumer extends IdempotentConsumer {
       outbox: OutboxService;
       reservations?: ReservationsService;
       invoices?: InvoiceIssueService;
+      engine?: StockEngine;
     },
   ) {
     super(channel, INVENTORY_SALES_QUEUE, INVENTORY_SALES_DLQ, {
@@ -75,6 +92,7 @@ export class SalesConsumer extends IdempotentConsumer {
     });
     this.reservations = options.reservations ?? new ReservationsService();
     this.invoices = options.invoices ?? new InvoiceIssueService();
+    this.engine = options.engine ?? new StockEngine();
     this.outbox = options.outbox;
   }
 
@@ -97,6 +115,130 @@ export class SalesConsumer extends IdempotentConsumer {
       await this.applyInvoice(client, envelope);
       return;
     }
+    if (envelope.type === SALES_INVOICE_CANCELLED_EVENT) {
+      await this.applyInvoiceCancelled(client, envelope);
+      return;
+    }
+    if (envelope.type === SALES_RETURN_CONFIRMED_EVENT) {
+      await this.applyReturn(client, envelope);
+      return;
+    }
+  }
+
+  /**
+   * M4.9: cancelling an invoice gives the goods back. The reversal is derived
+   * from the ledger — only `reversalOfId` is passed, so the type, the sign and
+   * the cost are the original `SALE`'s own (05-inventory.md: a reversal has
+   * the same type with the opposite sign), never a caller's arithmetic.
+   * Nothing is answered: sales already committed the cancellation, and there is
+   * no saga waiting for a reply.
+   */
+  private async applyInvoiceCancelled(
+    tx: Prisma.TransactionClient,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const data = salesInvoiceCancelledDataSchema.parse(envelope.data);
+    const originals = await tx.$queryRawUnsafe<
+      Array<{ id: string; item_id: string; source_line_id: string | null }>
+    >(
+      `SELECT id, item_id, source_line_id
+         FROM stock_movements
+        WHERE source_type = '${SALE_SOURCE_TYPE}'
+          AND source_id = $1::uuid
+          AND reversal_of_id IS NULL
+        ORDER BY id`,
+      data.invoiceId,
+    );
+    if (originals.length === 0) {
+      return; // The invoice never moved stock; there is nothing to give back.
+    }
+
+    const requests: StockMovementRequest[] = originals.map((original) => ({
+      itemId: original.item_id,
+      // Ignored by the engine on a reversal; the original's type wins.
+      type: 'SALE',
+      sourceType: SALE_SOURCE_TYPE,
+      sourceId: data.invoiceId,
+      sourceLineId: original.source_line_id,
+      seq: 1,
+      businessDate: data.businessDate,
+      createdBy: envelope.actor.userId ?? null,
+      reversalOfId: original.id,
+    }));
+    await this.engine.apply(tx, requests);
+  }
+
+  /**
+   * M4.9: a confirmed return restocks its `RESTOCK` lines only, at the cost the
+   * invoice line carried. `SCRAP` lines are in the event because finance needs
+   * them for the credit; they move no stock and raise no movement.
+   */
+  private async applyReturn(
+    tx: Prisma.TransactionClient,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const data = salesReturnConfirmedDataSchema.parse(envelope.data);
+    const restock = data.lines.filter(
+      (line) => line.condition === 'RESTOCK' && line.unitCostBase !== null,
+    );
+    if (restock.length === 0) {
+      return;
+    }
+
+    const lineOfKey = new Map<string, string>();
+    const requests: StockMovementRequest[] = restock.map((line) => {
+      const movement: StockMovementRequest = {
+        itemId: line.itemId,
+        type: 'SALE_RETURN',
+        quantity: line.quantity,
+        unitCostBase: line.unitCostBase ?? '0',
+        sourceType: 'SALES_RETURN',
+        sourceId: data.returnId,
+        sourceLineId: line.lineId,
+        seq: 1,
+        businessDate: data.businessDate,
+        createdBy: envelope.actor.userId ?? null,
+      };
+      lineOfKey.set(idempotencyKeyOf(movement), line.lineId);
+      return movement;
+    });
+    const result = await this.engine.apply(tx, requests);
+
+    if (result.applied.length === 0) {
+      // Every movement already existed under the same key (a redelivery under a
+      // new event id): nothing changed, so there is nothing to report.
+      return;
+    }
+
+    const total = result.applied.reduce(
+      (sum, line) => sum.plus(decimalOf(line.valueBase)),
+      new Decimal(0),
+    );
+    await this.outbox.add(
+      tx,
+      makeEventEnvelope({
+        type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
+        version: 1,
+        producer: 'inventory',
+        occurredAt: new Date().toISOString(),
+        correlationId: envelope.correlationId,
+        causationId: envelope.id,
+        actor: {},
+        data: {
+          sourceType: 'SALES_RETURN',
+          sourceId: data.returnId,
+          lines: result.applied.map((movement) => ({
+            lineId: lineOfKey.get(movement.idempotencyKey) ?? data.returnId,
+            itemId: movement.itemId,
+            quantity: movement.quantity,
+            unitCostBase: movement.unitCostBase,
+            valueBase: movement.valueBase,
+          })),
+          totalValueBase: total.toString(),
+        },
+      }),
+      { aggregateType: 'StockMovement', aggregateId: data.returnId },
+    );
   }
 
   private async applyConfirmed(
@@ -223,5 +365,7 @@ export class SalesConsumer extends IdempotentConsumer {
     SALES_ORDER_CONFIRMED_EVENT,
     SALES_ORDER_CANCELLED_EVENT,
     SALES_INVOICE_SUBMITTED_EVENT,
+    SALES_INVOICE_CANCELLED_EVENT,
+    SALES_RETURN_CONFIRMED_EVENT,
   ] as const;
 }
