@@ -55,6 +55,12 @@ export const SALES_CASH_SALES_CREATE_RPC = 'sales.cash-sales.create';
  */
 export const SALES_INVOICES_MONITOR_RPC = 'sales.invoices.monitor';
 
+/** Cancels a confirmed invoice (M4.9, 08-sales.md rule 4). */
+export const SALES_INVOICES_CANCEL_RPC = 'sales.invoices.cancel';
+
+/** Confirms a return against an invoice (M4.9, 08-sales.md rule 5). */
+export const SALES_RETURNS_CREATE_RPC = 'sales.returns.create';
+
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
 
@@ -1540,4 +1546,180 @@ export function parseCashSaleCreateMessage(
   value: unknown,
 ): CashSaleCreateMessage {
   return cashSaleCreateMessageSchema.parse(value);
+}
+
+/** ---------------------------------------------------------------------
+ * Cancellation and returns (M4.9, docs/design/08-sales.md rules 4 and 5).
+ * ------------------------------------------------------------------- */
+
+/** `sales_returns.status` — the shared document lifecycle (02-conventions). */
+export const salesReturnStatusSchema = z.enum([
+  'DRAFT',
+  'CONFIRMED',
+  'CANCELLED',
+]);
+export type SalesReturnStatus = z.infer<typeof salesReturnStatusSchema>;
+
+/** How far inventory has applied a return's `SALE_RETURN` movements. */
+export const salesReturnInventoryStatusSchema = z.enum([
+  'NOT_REQUIRED',
+  'PENDING',
+  'APPLIED',
+  'FAILED',
+]);
+export type SalesReturnInventoryStatus = z.infer<
+  typeof salesReturnInventoryStatusSchema
+>;
+
+/** `sales_return_lines.condition`; only RESTOCK goes back to stock. */
+export const returnConditionSchema = z.enum(['RESTOCK', 'SCRAP']);
+export type ReturnCondition = z.infer<typeof returnConditionSchema>;
+
+/**
+ * Cancelling a confirmed invoice (08-sales.md rule 4): refused while an active
+ * allocation or any return exists, because both already hold a claim on the
+ * document. The reversal and the event that restocks at the original cost
+ * commit together with the status change.
+ */
+export const salesInvoiceCancelMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    reason: z.string().trim().max(4_000).optional(),
+    expectedVersion: z.int().min(1).optional(),
+    idempotencyKey: idempotencyKeySchema,
+  })
+  .strict();
+
+export type SalesInvoiceCancelMessage = z.infer<
+  typeof salesInvoiceCancelMessageSchema
+>;
+
+export const salesInvoiceCancelResponseSchema = z.union([
+  z.object({ ok: z.literal(true), invoice: invoiceSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_confirmed',
+        'payments_allocated',
+        'returns_exist',
+        'version_conflict',
+        'key_conflict',
+        'request_in_progress',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SalesInvoiceCancelResponse = z.infer<
+  typeof salesInvoiceCancelResponseSchema
+>;
+
+export function parseSalesInvoiceCancelMessage(
+  value: unknown,
+): SalesInvoiceCancelMessage {
+  return salesInvoiceCancelMessageSchema.parse(value);
+}
+
+/** One line of a return: the invoice line it gives back, how much, and what
+ * happens to the goods (`RESTOCK` returns them to stock, `SCRAP` does not). */
+export const salesReturnLineInputSchema = z
+  .object({
+    invoiceLineId: z.uuid(),
+    quantity: amountSchema.refine(
+      (value) => Number(value) > 0,
+      'a returned quantity must be greater than zero',
+    ),
+    condition: returnConditionSchema,
+  })
+  .strict();
+
+export type SalesReturnLineInput = z.infer<typeof salesReturnLineInputSchema>;
+
+export const salesReturnLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    invoiceLineId: z.uuid(),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    quantity: z.string(),
+    unitPrice: z.string(),
+    lineTotal: z.string(),
+    condition: returnConditionSchema,
+  })
+  .strict();
+
+export type SalesReturnLineSnapshot = z.infer<
+  typeof salesReturnLineSnapshotSchema
+>;
+
+export const salesReturnSnapshotSchema = z
+  .object({
+    returnId: z.uuid(),
+    /** RET-YYYY-NNNNNN. */
+    returnNo: z.string().min(1).max(30),
+    invoiceId: z.uuid(),
+    customerId: z.uuid(),
+    status: salesReturnStatusSchema,
+    inventoryStatus: salesReturnInventoryStatusSchema,
+    reason: z.string(),
+    returnDate: z.string(),
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    total: z.string(),
+    totalBase: z.string(),
+    version: z.int().min(1),
+    lines: z.array(salesReturnLineSnapshotSchema),
+  })
+  .strict();
+
+export type SalesReturnSnapshot = z.infer<typeof salesReturnSnapshotSchema>;
+
+export const salesReturnCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    reason: z.string().trim().min(1).max(4_000),
+    /** Defaults to the factory calendar day (FACTORY_TIMEZONE). */
+    returnDate: businessDateSchema.optional(),
+    lines: z.array(salesReturnLineInputSchema).min(1).max(100),
+    idempotencyKey: idempotencyKeySchema,
+  })
+  .strict();
+
+export type SalesReturnCreateMessage = z.infer<
+  typeof salesReturnCreateMessageSchema
+>;
+
+export const salesReturnCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), salesReturn: salesReturnSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'invoice_not_confirmed',
+        'empty_return',
+        'unknown_line',
+        'duplicate_line',
+        'exceeds_sold_quantity',
+        'missing_cost',
+        'key_conflict',
+        'request_in_progress',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SalesReturnCreateResponse = z.infer<
+  typeof salesReturnCreateResponseSchema
+>;
+
+export function parseSalesReturnCreateMessage(
+  value: unknown,
+): SalesReturnCreateMessage {
+  return salesReturnCreateMessageSchema.parse(value);
 }

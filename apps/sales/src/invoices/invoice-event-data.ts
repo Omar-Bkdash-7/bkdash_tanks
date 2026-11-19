@@ -1,4 +1,7 @@
-import type { SalesInvoiceSubmittedData } from '@bkdash/contracts';
+import type {
+  SalesInvoiceCancelledData,
+  SalesInvoiceSubmittedData,
+} from '@bkdash/contracts';
 
 /**
  * The invoice as the event needs it. `quantity` is a Prisma Decimal in the
@@ -42,6 +45,40 @@ export function invoiceSubmittedData(
       orderLineId: line.orderLineId,
       itemId: line.itemId,
       quantity: line.quantity.toString(),
+    })),
+  };
+}
+
+/**
+ * The body of `sales.invoice.cancelled.v1` (M4.9): the invoice's lines with the
+ * cost inventory reported, so the restock gives back exactly what left and at
+ * exactly what it cost. The quantity is the sold one; a return is a separate
+ * document with its own event.
+ */
+export function invoiceCancelledData(
+  invoice: {
+    id: string;
+    invoiceNo: string;
+    invoiceDate: Date;
+    lines: Array<{
+      id: string;
+      itemId: string;
+      quantity: { toString(): string };
+      unitCostBase: { toString(): string } | null;
+    }>;
+  },
+  reason: string | null,
+): SalesInvoiceCancelledData {
+  return {
+    invoiceId: invoice.id,
+    invoiceNo: invoice.invoiceNo,
+    reason,
+    businessDate: invoice.invoiceDate.toISOString().slice(0, 10),
+    lines: invoice.lines.map((line) => ({
+      lineId: line.id,
+      itemId: line.itemId,
+      quantity: line.quantity.toString(),
+      unitCostBase: line.unitCostBase?.toString() ?? null,
     })),
   };
 }

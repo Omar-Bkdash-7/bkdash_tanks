@@ -10,6 +10,7 @@ import {
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
+  SALES_INVOICES_CANCEL_RPC,
   SALES_INVOICES_CONFIRM_RPC,
   SALES_INVOICES_CREATE_RPC,
   SALES_INVOICES_GET_RPC,
@@ -31,6 +32,7 @@ import {
   SALES_PRICE_LISTS_REMOVE_ITEM_RPC,
   SALES_PRICE_LISTS_UPDATE_RPC,
   SALES_PRICE_LISTS_UPSERT_ITEM_RPC,
+  SALES_RETURNS_CREATE_RPC,
 } from '@bkdash/contracts';
 import {
   EventPublisher,
@@ -53,13 +55,15 @@ import { InvoiceService } from '../invoices/invoice.service.js';
 import { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
 import { CustomerPaymentsService } from '../payments/customer-payments.service.js';
 import { CashSaleService } from '../payments/cash-sale.service.js';
+import { ReturnService } from '../returns/return.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
 import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
 import { PaymentRpcHandlers } from './payment-rpc.handlers.js';
-import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
 import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
+import { ReturnRpcHandlers } from './return-rpc.handlers.js';
+import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 
 /** The RabbitMQ URL serving the `sales.*` queues (optional → brokerless). */
 export const SALES_RPC_RABBIT_URL = Symbol('bkdash.sales.rpc.rabbitUrl');
@@ -179,6 +183,9 @@ export class SalesRpcRunner {
         payments,
       }),
     );
+    const returns = new ReturnRpcHandlers(
+      new ReturnService({ prisma: this.prisma, outbox, timeZone }),
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -201,6 +208,8 @@ export class SalesRpcRunner {
       [SALES_INVOICES_LIST_RPC, (raw) => invoices.handleList(raw)],
       [SALES_INVOICES_CONFIRM_RPC, (raw) => invoices.handleConfirm(raw)],
       [SALES_INVOICES_MONITOR_RPC, (raw) => invoices.handleMonitor(raw)],
+      [SALES_INVOICES_CANCEL_RPC, (raw) => invoices.handleCancel(raw)],
+      [SALES_RETURNS_CREATE_RPC, (raw) => returns.handleCreate(raw)],
       [SALES_PAYMENTS_CREATE_RPC, (raw) => paymentHandlers.handleCreate(raw)],
       [SALES_PAYMENTS_VOID_RPC, (raw) => paymentHandlers.handleVoid(raw)],
       [SALES_PAYMENTS_GET_RPC, (raw) => paymentHandlers.handleGet(raw)],

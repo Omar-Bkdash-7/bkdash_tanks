@@ -98,6 +98,10 @@ export class InventoryEventsConsumer extends IdempotentConsumer {
 
     if (envelope.type === INVENTORY_MOVEMENTS_APPLIED_EVENT) {
       const data = inventoryMovementsAppliedDataSchema.parse(envelope.data);
+      if (data.sourceType === 'SALES_RETURN') {
+        await this.setReturnInventoryStatus(tx, data.sourceId, 'APPLIED');
+        return;
+      }
       if (data.sourceType !== 'SALES_INVOICE') {
         return; // A purchase invoice's or a run's costs are not ours.
       }
@@ -111,6 +115,10 @@ export class InventoryEventsConsumer extends IdempotentConsumer {
 
     if (envelope.type === INVENTORY_MOVEMENTS_REJECTED_EVENT) {
       const data = inventoryMovementsRejectedDataSchema.parse(envelope.data);
+      if (data.sourceType === 'SALES_RETURN') {
+        await this.setReturnInventoryStatus(tx, data.sourceId, 'FAILED');
+        return;
+      }
       if (data.sourceType !== 'SALES_INVOICE') {
         return;
       }
@@ -138,6 +146,27 @@ export class InventoryEventsConsumer extends IdempotentConsumer {
         WHERE id = $1::uuid
           AND status = 'CONFIRMED'`,
       orderId,
+      status,
+    );
+  }
+
+  /**
+   * A return's `SALE_RETURN` answer (M4.9). The return itself is already
+   * `CONFIRMED` — the credit exists whether or not inventory could move the
+   * goods — so this only records how far inventory got: `APPLIED` or the retry
+   * screen's `FAILED`.
+   */
+  private async setReturnInventoryStatus(
+    tx: RawSqlClient,
+    returnId: string,
+    status: 'APPLIED' | 'FAILED',
+  ): Promise<void> {
+    await tx.$executeRawUnsafe(
+      `UPDATE sales_returns
+          SET inventory_status = $2::"SyncStatus", updated_at = now()
+        WHERE id = $1::uuid
+          AND status = 'CONFIRMED'`,
+      returnId,
       status,
     );
   }

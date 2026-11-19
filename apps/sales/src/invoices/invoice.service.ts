@@ -1,7 +1,9 @@
 import {
+  SALES_INVOICE_CANCELLED_EVENT,
   SALES_INVOICE_SUBMITTED_EVENT,
   invoiceConfirmResponseSchema,
   makeEventEnvelope,
+  salesInvoiceCancelResponseSchema,
   newEventId,
   type InvoiceConfirmMessage,
   type InvoiceConfirmResponse,
@@ -13,6 +15,8 @@ import {
   type InvoiceSnapshot,
   type InvoicesListMessage,
   type InvoicesListResponse,
+  type SalesInvoiceCancelMessage,
+  type SalesInvoiceCancelResponse,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
 import {
@@ -34,7 +38,10 @@ import {
 } from '../pricing/document-pricing.js';
 import type { OrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { recordStatus } from '../audit/status-history.js';
-import { invoiceSubmittedData } from './invoice-event-data.js';
+import {
+  invoiceCancelledData,
+  invoiceSubmittedData,
+} from './invoice-event-data.js';
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ include: { lines: true } }>;
 
@@ -54,6 +61,9 @@ class Refusal extends Error {
 
 /** `sales.invoice.confirm` — one key per confirmation attempt. */
 const CONFIRM_SCOPE = 'sales.invoices.confirm';
+
+/** `sales.invoices.cancel` — one key per cancellation attempt (M4.9). */
+const CANCEL_SCOPE = 'sales.invoices.cancel';
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
 
 /**
@@ -512,6 +522,172 @@ export class InvoiceService {
       await discard(this.prisma, CONFIRM_SCOPE, key);
     }
     return response;
+  }
+
+  /**
+   * Cancels a confirmed invoice (M4.9, 08-sales.md rule 4). The refusal
+   * conditions come first: an active allocation or any return already holds a
+   * claim on the document, and unwinding one underneath the other would leave
+   * a payment allocated to a debt that no longer exists. The reversing entry,
+   * the status and `sales.invoice.cancelled.v1` commit together, so inventory
+   * only ever restocks an invoice sales has already cancelled.
+   */
+  async cancel(
+    message: SalesInvoiceCancelMessage,
+  ): Promise<SalesInvoiceCancelResponse> {
+    const key = message.idempotencyKey;
+    const hash = requestHash('POST', CANCEL_SCOPE, {
+      invoiceId: message.invoiceId,
+      reason: message.reason ?? null,
+      expectedVersion: message.expectedVersion ?? null,
+    });
+    const owned = await claim(this.prisma, {
+      scope: CANCEL_SCOPE,
+      key,
+      requestHash: hash,
+      expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
+    });
+    if (!owned) {
+      const record = await readLive(this.prisma, CANCEL_SCOPE, key);
+      // The key's own states stay distinguishable (ADR-048's discipline): a
+      // conflict is not a cancellation and an unfinished request is not either.
+      if (record === null || record.status !== 'COMPLETED') {
+        return { ok: false, reason: 'request_in_progress' };
+      }
+      if (record.requestHash !== hash) {
+        return { ok: false, reason: 'key_conflict' };
+      }
+      return salesInvoiceCancelResponseSchema.parse(record.responseBody);
+    }
+
+    let response: SalesInvoiceCancelResponse;
+    try {
+      response = await this.cancelInvoice(message);
+    } catch (error) {
+      await discard(this.prisma, CANCEL_SCOPE, key);
+      throw error;
+    }
+    if (response.ok) {
+      await complete(this.prisma, {
+        scope: CANCEL_SCOPE,
+        key,
+        requestHash: hash,
+        responseCode: 200,
+        responseBody: response,
+      });
+    } else {
+      await discard(this.prisma, CANCEL_SCOPE, key);
+    }
+    return response;
+  }
+
+  private async cancelInvoice(
+    message: SalesInvoiceCancelMessage,
+  ): Promise<SalesInvoiceCancelResponse> {
+    return this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRawUnsafe<
+        Array<{ status: ContractInvoiceStatus; version: number }>
+      >(
+        'SELECT status, version FROM invoices WHERE id = $1::uuid FOR UPDATE',
+        message.invoiceId,
+      );
+      const current = locked[0];
+      if (current === undefined) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      if (current.status !== 'CONFIRMED') {
+        return { ok: false as const, reason: 'not_confirmed' as const };
+      }
+      if (
+        message.expectedVersion !== undefined &&
+        Number(current.version) !== message.expectedVersion
+      ) {
+        return { ok: false as const, reason: 'version_conflict' as const };
+      }
+
+      const allocations = await tx.paymentAllocation.count({
+        where: { invoiceId: message.invoiceId, voidedAt: null },
+      });
+      if (allocations > 0) {
+        return { ok: false as const, reason: 'payments_allocated' as const };
+      }
+      const returns = await tx.salesReturn.count({
+        where: { invoiceId: message.invoiceId, status: { not: 'CANCELLED' } },
+      });
+      if (returns > 0) {
+        return { ok: false as const, reason: 'returns_exist' as const };
+      }
+
+      const invoice = await tx.invoice.findUniqueOrThrow({
+        where: { id: message.invoiceId },
+        include: { lines: { orderBy: { lineNo: 'asc' } } },
+      });
+      const original = await tx.customerLedgerEntry.findUnique({
+        where: { idempotencyKey: `SALES_INVOICE:${invoice.id}:INVOICE` },
+        select: { id: true },
+      });
+
+      const cancelledAt = new Date();
+      await tx.customerLedgerEntry.create({
+        data: {
+          customerId: invoice.customerId,
+          currency: invoice.currency,
+          amount: invoice.total.negated().toString(),
+          fxRate: invoice.fxRate.toString(),
+          baseAmount: invoice.totalBase.negated().toString(),
+          entryType: 'INVOICE_CANCEL',
+          sourceType: 'SALES_INVOICE',
+          sourceId: invoice.id,
+          reversalOfId: original?.id ?? null,
+          // The debt and its reversal belong to one period: a cancellation
+          // reaches back to the invoice's own business date.
+          businessDate: invoice.invoiceDate,
+          occurredAt: cancelledAt,
+          createdBy: message.actor.userId,
+          idempotencyKey: `SALES_INVOICE:${invoice.id}:CANCEL`,
+        },
+      });
+
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt,
+          cancelledBy: message.actor.userId,
+          cancelReason: message.reason ?? null,
+          updatedBy: message.actor.userId,
+          version: { increment: 1 },
+        },
+      });
+      await recordStatus(tx, {
+        entityType: 'Invoice',
+        entityId: invoice.id,
+        fromStatus: 'CONFIRMED',
+        toStatus: 'CANCELLED',
+        actorId: message.actor.userId,
+        ...(message.reason === undefined ? {} : { reason: message.reason }),
+      });
+
+      await this.outbox.add(
+        tx,
+        makeEventEnvelope({
+          type: SALES_INVOICE_CANCELLED_EVENT,
+          version: 1,
+          producer: 'sales',
+          occurredAt: cancelledAt.toISOString(),
+          correlationId: newEventId(),
+          actor: { userId: message.actor.userId },
+          data: invoiceCancelledData(invoice, message.reason ?? null),
+        }),
+        { aggregateType: 'Invoice', aggregateId: invoice.id },
+      );
+
+      const updated = await tx.invoice.findUniqueOrThrow({
+        where: { id: invoice.id },
+        include: { lines: { orderBy: { lineNo: 'asc' } } },
+      });
+      return { ok: true as const, invoice: toSnapshot(updated) };
+    });
   }
 
   private async confirmInvoice(
