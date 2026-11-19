@@ -2,7 +2,11 @@ import { z } from 'zod';
 
 // The method and the document status of a receipt are the same enums a
 // supplier payment uses (06-procurement.md); one definition serves both.
-import { paymentDocStatusSchema, paymentMethodSchema } from './procurement.js';
+import {
+  agingBucketSchema,
+  paymentDocStatusSchema,
+  paymentMethodSchema,
+} from './procurement.js';
 
 /**
  * The sales master-data RPCs of docs/tasks/m4.md M4.2 (`sales.customers.*`,
@@ -1786,4 +1790,335 @@ export function parseSalesReturnsListMessage(
   value: unknown,
 ): SalesReturnsListMessage {
   return salesReturnsListMessageSchema.parse(value);
+}
+
+/** ---------------------------------------------------------------------
+ * Statements, aging, exposure, opening balances and reconciliation (M4.10,
+ * docs/design/08-sales.md `customer_ledger_entries`, flow 5 of 13-flows.md).
+ * ------------------------------------------------------------------- */
+
+export const SALES_CUSTOMERS_STATEMENT_RPC = 'sales.customers.statement';
+export const SALES_CUSTOMERS_AGING_RPC = 'sales.customers.aging';
+export const SALES_CUSTOMERS_EXPOSURE_RPC = 'sales.customers.exposure';
+export const SALES_CUSTOMERS_OPENING_BALANCE_RPC =
+  'sales.customers.opening-balance';
+export const SALES_INVOICES_RECONCILE_RPC = 'sales.invoices.reconcile';
+
+/** `customer_ledger_entries.entryType` (08-sales.md). */
+export const salesPartyEntryTypeSchema = z.enum([
+  'OPENING_BALANCE',
+  'INVOICE',
+  'INVOICE_CANCEL',
+  'PAYMENT',
+  'PAYMENT_VOID',
+  'RETURN_CREDIT',
+  'ADJUSTMENT',
+  'WRITE_OFF',
+]);
+export type SalesPartyEntryType = z.infer<typeof salesPartyEntryTypeSchema>;
+
+/** A signed dec(18,2): a credit sits on the negative side. */
+const signedAmountSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^-?\d{1,15}(\.\d{1,2})?$/,
+    'must be a signed decimal with at most 2 fraction digits',
+  );
+
+export const salesStatementEntrySchema = z
+  .object({
+    entryId: z.uuid(),
+    entryType: salesPartyEntryTypeSchema,
+    amount: z.string(),
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    sourceType: z.string(),
+    sourceId: z.uuid().nullable(),
+    reversalOfId: z.uuid().nullable(),
+    businessDate: businessDateSchema,
+    occurredAt: z.string(),
+    note: z.string().nullable(),
+  })
+  .strict();
+
+export type SalesStatementEntry = z.infer<typeof salesStatementEntrySchema>;
+
+/**
+ * A statement is per currency — never a merged number — and it is the sum of
+ * the ledger's `amount` (08-sales.md rule 7): the balance before `from`, the
+ * entries inside the window and the balance after it, so
+ * `opening + sum(entries) = closing` always holds. `CSV` returns the same
+ * document rendered for a spreadsheet (`csv`), with a running balance column.
+ */
+export const salesStatementFormatSchema = z.enum(['JSON', 'CSV']);
+export type SalesStatementFormat = z.infer<typeof salesStatementFormatSchema>;
+
+export const salesStatementMessageSchema = z
+  .object({
+    customerId: z.uuid(),
+    currency: salesCurrencySchema,
+    /** Inclusive window on `businessDate`; omitted = the whole history. */
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
+    format: salesStatementFormatSchema.default('JSON'),
+  })
+  .strict();
+
+export type SalesStatementMessage = z.infer<typeof salesStatementMessageSchema>;
+
+export const salesStatementResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      customerId: z.uuid(),
+      customerName: z.string(),
+      currency: z.string().length(3),
+      /** Sum of `amount` before `from`. */
+      openingBalance: z.string(),
+      entries: z.array(salesStatementEntrySchema),
+      /** openingBalance + the window's entries = sum of `amount` up to `to`. */
+      closingBalance: z.string(),
+      format: salesStatementFormatSchema,
+      /** The document as CSV when `format` is CSV; null otherwise. */
+      csv: z.string().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['customer_not_found', 'invalid_currency']),
+    })
+    .strict(),
+]);
+
+export type SalesStatementResponse = z.infer<
+  typeof salesStatementResponseSchema
+>;
+
+/** One invoice that still owes something, with how late it is. */
+export const salesOpenInvoiceRowSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string(),
+    customerId: z.uuid(),
+    currency: z.string().length(3),
+    invoiceDate: businessDateSchema,
+    dueDate: businessDateSchema.nullable(),
+    total: z.string(),
+    paidAmount: z.string(),
+    outstanding: z.string(),
+    /** Days past the due date (the invoice date when undated); <= 0 = not due. */
+    daysOverdue: z.number().int(),
+    bucket: agingBucketSchema,
+  })
+  .strict();
+
+export type SalesOpenInvoiceRow = z.infer<typeof salesOpenInvoiceRowSchema>;
+
+export const salesAgingMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    currency: salesCurrencySchema.optional(),
+    /** The day the aging is computed on; defaults to today. */
+    asOf: businessDateSchema.optional(),
+  })
+  .strict();
+
+export type SalesAgingMessage = z.infer<typeof salesAgingMessageSchema>;
+
+export const salesAgingResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    asOf: businessDateSchema,
+    rows: z.array(salesOpenInvoiceRowSchema),
+    totals: z.array(
+      z
+        .object({ currency: z.string().length(3), outstanding: z.string() })
+        .strict(),
+    ),
+    buckets: z.array(
+      z.object({ bucket: agingBucketSchema, outstanding: z.string() }).strict(),
+    ),
+  })
+  .strict();
+
+export type SalesAgingResponse = z.infer<typeof salesAgingResponseSchema>;
+
+/**
+ * The current credit exposure of 08-sales.md rule 1, read from the ledger: a
+ * customer's balances are per currency and converted to base with the rate the
+ * caller passes (`fxRate`, BASE per secondary unit), so the report uses one
+ * rate for every customer rather than each invoice's historical rate.
+ */
+export const salesExposureMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    /** Required when a secondary-currency balance exists. */
+    fxRate: fxRateSchema.optional(),
+  })
+  .strict();
+
+export type SalesExposureMessage = z.infer<typeof salesExposureMessageSchema>;
+
+export const salesExposureCustomerSchema = z
+  .object({
+    customerId: z.uuid(),
+    code: z.string(),
+    name: z.string(),
+    balances: z.array(
+      z.object({ currency: z.string().length(3), amount: z.string() }).strict(),
+    ),
+    /** The balances in base: base currency + secondary x `fxRate`. */
+    exposureBase: z.string(),
+    /** null = no limit; 0 = cash only. */
+    creditLimitBase: z.string().nullable(),
+    /** `creditLimitBase - exposureBase`; null when there is no limit. */
+    headroomBase: z.string().nullable(),
+    overLimit: z.boolean(),
+  })
+  .strict();
+
+export type SalesExposureCustomer = z.infer<
+  typeof salesExposureCustomerSchema
+>;
+
+export const salesExposureResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      /** The rate used for the secondary currency; null when none was needed. */
+      fxRate: z.string().nullable(),
+      customers: z.array(salesExposureCustomerSchema),
+      totalExposureBase: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'customer_not_found',
+        'missing_fx_rate',
+        'invalid_fx_rate',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SalesExposureResponse = z.infer<
+  typeof salesExposureResponseSchema
+>;
+
+/**
+ * The go-live opening balance (flow 5 of 13-flows.md): one `OPENING_BALANCE`
+ * entry per (customer, currency), never a fake invoice. Entering it after the
+ * ledger moved needs `allowNonEmpty` explicitly.
+ */
+export const salesOpeningBalanceMessageSchema = z
+  .object({
+    actor: actorField,
+    customerId: z.uuid(),
+    currency: salesCurrencySchema,
+    /** Signed: positive = the customer owes us. */
+    amount: signedAmountSchema.refine(
+      (value) => Number(value) !== 0,
+      'an opening balance cannot be zero',
+    ),
+    businessDate: businessDateSchema,
+    /** BASE per unit of `currency`; pinned to 1 for the base currency. */
+    fxRate: fxRateSchema.optional(),
+    note: z.string().trim().max(4_000).optional(),
+    /** Allow it even though the customer already has entries. */
+    allowNonEmpty: z.boolean().optional(),
+  })
+  .strict();
+
+export type SalesOpeningBalanceMessage = z.infer<
+  typeof salesOpeningBalanceMessageSchema
+>;
+
+export const salesOpeningBalanceResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), entry: salesStatementEntrySchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'customer_not_found',
+        'invalid_currency',
+        'invalid_fx_rate',
+        'entries_exist',
+        'already_opened',
+      ]),
+    })
+    .strict(),
+]);
+
+export type SalesOpeningBalanceResponse = z.infer<
+  typeof salesOpeningBalanceResponseSchema
+>;
+
+/** Repairs `paidAmount`/`paymentStatus` from the active allocations (rule 8). */
+export const salesReconcileMessageSchema = z
+  .object({ customerId: z.uuid().optional() })
+  .strict();
+
+export type SalesReconcileMessage = z.infer<
+  typeof salesReconcileMessageSchema
+>;
+
+export const salesReconcileRepairSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string(),
+    storedPaidAmount: z.string(),
+    actualPaidAmount: z.string(),
+    storedPaymentStatus: invoicePaymentStatusSchema,
+    actualPaymentStatus: invoicePaymentStatusSchema,
+  })
+  .strict();
+
+export type SalesReconcileRepair = z.infer<
+  typeof salesReconcileRepairSchema
+>;
+
+export const salesReconcileResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    checked: z.int().min(0),
+    repairs: z.array(salesReconcileRepairSchema),
+  })
+  .strict();
+
+export type SalesReconcileResponse = z.infer<
+  typeof salesReconcileResponseSchema
+>;
+
+export function parseSalesStatementMessage(
+  value: unknown,
+): SalesStatementMessage {
+  return salesStatementMessageSchema.parse(value);
+}
+
+export function parseSalesAgingMessage(value: unknown): SalesAgingMessage {
+  return salesAgingMessageSchema.parse(value);
+}
+
+export function parseSalesExposureMessage(
+  value: unknown,
+): SalesExposureMessage {
+  return salesExposureMessageSchema.parse(value);
+}
+
+export function parseSalesOpeningBalanceMessage(
+  value: unknown,
+): SalesOpeningBalanceMessage {
+  return salesOpeningBalanceMessageSchema.parse(value);
+}
+
+export function parseSalesReconcileMessage(
+  value: unknown,
+): SalesReconcileMessage {
+  return salesReconcileMessageSchema.parse(value);
 }
