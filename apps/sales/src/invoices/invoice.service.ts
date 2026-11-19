@@ -34,6 +34,7 @@ import {
 } from '../pricing/document-pricing.js';
 import type { OrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { recordStatus } from '../audit/status-history.js';
+import { invoiceSubmittedData } from './invoice-event-data.js';
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ include: { lines: true } }>;
 
@@ -699,23 +700,9 @@ export class InvoiceService {
             occurredAt: confirmedAt.toISOString(),
             correlationId: newEventId(),
             actor: { userId: message.actor.userId },
-            data: {
-              invoiceId: invoice.id,
-              invoiceNo: invoice.invoiceNo,
-              orderId: invoice.orderId,
-              customerId: invoice.customerId,
-              currency: invoice.currency,
-              businessDate: invoice.invoiceDate.toISOString().slice(0, 10),
-              // Deterministic, so a monitor republish (M4.7.2) reuses it and
-              // inventory applies the movements once.
-              idempotencyKey: `INVOICE:${invoice.id}`,
-              lines: invoice.lines.map((line) => ({
-                lineId: line.id,
-                orderLineId: line.orderLineId,
-                itemId: line.itemId,
-                quantity: line.quantity.toString(),
-              })),
-            },
+            // Deterministic, so the M4.7.2 monitor's republish is identical
+            // and inventory applies the movements once.
+            data: invoiceSubmittedData(invoice),
           }),
           { aggregateType: 'Invoice', aggregateId: invoice.id },
         );
