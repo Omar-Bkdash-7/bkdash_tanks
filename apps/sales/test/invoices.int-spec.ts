@@ -596,6 +596,14 @@ describe('sales invoices (integration)', () => {
       deliveryStatus: 'PENDING',
       deliveredAt: null,
     });
+    // Read the row back: the column default must not overwrite what creation
+    // decided for an invoice written from a delivery order.
+    const stored = await prisma.invoice.findUniqueOrThrow({
+      where: { id: created.invoice.invoiceId },
+    });
+    expect(stored.deliveryMethod).toBe('DELIVERY');
+    expect(stored.deliveryStatus).toBe('PENDING');
+    expect(stored.deliveredAt).toBeNull();
 
     const pickup = await invoices.create({
       ...baseMessage(),
@@ -606,6 +614,13 @@ describe('sales invoices (integration)', () => {
     expect(pickup.ok).toBe(true);
     if (!pickup.ok) return;
     expect(pickup.invoice.deliveryStatus).toBe('NOT_REQUIRED');
+    expect(
+      (
+        await prisma.invoice.findUniqueOrThrow({
+          where: { id: pickup.invoice.invoiceId },
+        })
+      ).deliveryStatus,
+    ).toBe('NOT_REQUIRED');
   });
 
   it('replays a confirmation with the same key without a second event', async () => {
