@@ -31,7 +31,7 @@ import type {
 import { InventoryEventsConsumer } from '../src/consumers/inventory-events.consumer.js';
 import { PrismaModule as InventoryPrismaModule } from '../../inventory/src/prisma/prisma.module.js';
 import { PrismaService as InventoryPrisma } from '../../inventory/src/prisma/prisma.service.js';
-import { SalesOrderConsumer } from '../../inventory/src/consumers/sales-order.consumer.js';
+import { SalesConsumer } from '../../inventory/src/consumers/sales.consumer.js';
 
 const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 const ACTOR = { userId: '0190f0aa-0000-7000-8000-0000000000ee' };
@@ -66,7 +66,7 @@ describe('sales order to stock reservation (cross-service integration)', () => {
   let salesApp: INestApplication;
   let inventoryApp: INestApplication;
   let consumerTags: string[] = [];
-  let orderConsumer: SalesOrderConsumer;
+  let orderConsumer: SalesConsumer;
   let inventoryEvents: InventoryEventsConsumer;
   let orders: OrderService;
   let customerId: string;
@@ -236,7 +236,7 @@ describe('sales order to stock reservation (cross-service integration)', () => {
         {
           consumer: 'inventory',
           producer: 'sales',
-          patterns: [...SalesOrderConsumer.patterns],
+          patterns: [...SalesConsumer.patterns],
         },
         {
           consumer: 'sales',
@@ -260,7 +260,7 @@ describe('sales order to stock reservation (cross-service integration)', () => {
     }
 
     const outbox = new OutboxService();
-    orderConsumer = new SalesOrderConsumer(channel, {
+    orderConsumer = new SalesConsumer(channel, {
       client: inventoryPrisma,
       outbox,
     });

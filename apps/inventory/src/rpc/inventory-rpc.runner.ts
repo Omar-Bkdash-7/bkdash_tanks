@@ -28,7 +28,7 @@ import {
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import { PurchaseInvoiceConsumer } from '../consumers/purchase-invoice.consumer.js';
 import { ProductionRunConsumer } from '../consumers/production-run.consumer.js';
-import { SalesOrderConsumer } from '../consumers/sales-order.consumer.js';
+import { SalesConsumer } from '../consumers/sales.consumer.js';
 import { StockEngine } from '../stock/stock-engine.js';
 import * as amqp from 'amqplib';
 import type { Channel, ChannelModel } from 'amqplib';
@@ -138,10 +138,10 @@ export class InventoryRpcRunner {
       this.logger?.error({ err: err.message }, 'inventory.outbox.channel_error');
     });
     // The purchase side (M2.8), the production side (M3.4) and the sales side
-    // (M4.5): procurement's confirmation/cancellation land on
+    // (M4.5 and M4.7.1): procurement's confirmation/cancellation land on
     // `inventory.procurement`, a completed run on `inventory.production`, a
-    // confirmed/cancelled order on `inventory.sales`, and every consumer
-    // answers on the same exchange through the outbox.
+    // confirmed/cancelled order and a submitted invoice on `inventory.sales`,
+    // and every consumer answers on the same exchange through the outbox.
     await setupTopology(this.eventsChannel, {
       bindings: [
         {
@@ -157,7 +157,7 @@ export class InventoryRpcRunner {
         {
           consumer: 'inventory',
           producer: 'sales',
-          patterns: [...SalesOrderConsumer.patterns],
+          patterns: [...SalesConsumer.patterns],
         },
       ],
     });
@@ -174,7 +174,7 @@ export class InventoryRpcRunner {
       outbox,
     });
     this.consumerTags.push(await productionConsumer.start());
-    const salesConsumer = new SalesOrderConsumer(this.channel, {
+    const salesConsumer = new SalesConsumer(this.channel, {
       client: this.prisma,
       outbox,
     });
