@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { claim, requestHash } from '@bkdash/idempotency';
 import { configureMoney } from '@bkdash/money';
 import { OutboxService } from '@bkdash/outbox';
 import { startPostgres, type StartedPostgres } from '@bkdash/testing';
@@ -525,6 +526,38 @@ describe('sales payments (integration)', () => {
     expect(
       await payments.void({ actor: ACTOR, paymentId: created.payment.paymentId }),
     ).toEqual({ ok: false, reason: 'already_voided' });
+
+    // The key's states are reported as themselves: another body under the same
+    // key is a conflict…
+    expect(
+      await payments.void({
+        actor: ACTOR,
+        paymentId: created.payment.paymentId,
+        reason: 'a different body',
+        idempotencyKey: 'void-scenario-void',
+      }),
+    ).toEqual({ ok: false, reason: 'key_conflict' });
+
+    // …and a key claimed by a request still in flight is not an answer.
+    const inFlight = {
+      actor: ACTOR,
+      paymentId: created.payment.paymentId,
+      reason: 'held in flight',
+      idempotencyKey: 'void-in-flight-key',
+    };
+    await claim(prisma, {
+      scope: 'sales.payments.void',
+      key: inFlight.idempotencyKey,
+      requestHash: requestHash('POST', 'sales.payments.void', {
+        ...inFlight,
+        idempotencyKey: undefined,
+      }),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    expect(await payments.void(inFlight)).toEqual({
+      ok: false,
+      reason: 'request_in_progress',
+    });
   });
 
   it('sells at the counter with one key: an invoice and its full payment', async () => {
