@@ -142,7 +142,7 @@ export const procurementPurchaseInvoiceConfirmedDataSchema = z
     fxRate: z.string(),
     total: z.string(),
     totalBase: z.string(),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    businessDate: z.iso.date(),
     lines: z
       .array(
         z
@@ -198,7 +198,7 @@ export const procurementSupplierPaymentRecordedDataSchema = z
     baseAmount: z.string(),
     method: z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']),
     accountId: z.uuid().nullable(),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    businessDate: z.iso.date(),
   })
   .strict();
 
@@ -308,7 +308,7 @@ export const PRODUCTION_RUN_COMPLETED_EVENT =
 export const productionRunCompletedDataSchema = z
   .object({
     runId: z.uuid(),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    businessDate: z.iso.date(),
     materials: z
       .array(
         z
@@ -374,7 +374,7 @@ export const productionFuelUsageRecordedDataSchema = z
     fuelItemId: z.uuid(),
     quantity: z.string(),
     equipmentId: z.uuid(),
-    businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    businessDate: z.iso.date(),
   })
   .strict();
 

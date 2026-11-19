@@ -413,10 +413,12 @@ export const adjustmentStatusSchema = z.enum([
 ]);
 export type ContractAdjustmentStatus = z.infer<typeof adjustmentStatusSchema>;
 
-/** Business dates travel as `YYYY-MM-DD` (02-conventions.md). */
-export const businessDateSchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'must be a YYYY-MM-DD date');
+/**
+ * A business date (02-conventions.md): `YYYY-MM-DD`, and the day has to
+ * exist — `z.iso.date()` refuses `2026-02-31` instead of letting the service
+ * roll it forward to 3 March.
+ */
+export const businessDateSchema = z.iso.date();
 
 /** Signed dec(18,3) on the wire: a line difference. Zero is a valid outcome
  * (the count matched the system) and simply generates no movement. */
