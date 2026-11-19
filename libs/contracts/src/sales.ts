@@ -60,6 +60,8 @@ export const SALES_INVOICES_CANCEL_RPC = 'sales.invoices.cancel';
 
 /** Confirms a return against an invoice (M4.9, 08-sales.md rule 5). */
 export const SALES_RETURNS_CREATE_RPC = 'sales.returns.create';
+export const SALES_RETURNS_GET_RPC = 'sales.returns.get';
+export const SALES_RETURNS_LIST_RPC = 'sales.returns.list';
 
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
@@ -1722,4 +1724,66 @@ export function parseSalesReturnCreateMessage(
   value: unknown,
 ): SalesReturnCreateMessage {
   return salesReturnCreateMessageSchema.parse(value);
+}
+
+/** `customerId` is the same hard scope as on an invoice (M4.4): a return of
+ * another customer is `not_found`, never a forbidden one. */
+export const salesReturnGetMessageSchema = z
+  .object({ returnId: z.uuid(), customerId: z.uuid().optional() })
+  .strict();
+
+export type SalesReturnGetMessage = z.infer<
+  typeof salesReturnGetMessageSchema
+>;
+
+export const salesReturnGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), salesReturn: salesReturnSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type SalesReturnGetResponse = z.infer<
+  typeof salesReturnGetResponseSchema
+>;
+
+export const salesReturnsListMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    invoiceId: z.uuid().optional(),
+    status: salesReturnStatusSchema.optional(),
+    inventoryStatus: salesReturnInventoryStatusSchema.optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
+    limit: z.int().min(1).max(100).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type SalesReturnsListMessage = z.infer<
+  typeof salesReturnsListMessageSchema
+>;
+
+export const salesReturnsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    returns: z.array(salesReturnSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1).max(100),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type SalesReturnsListResponse = z.infer<
+  typeof salesReturnsListResponseSchema
+>;
+
+export function parseSalesReturnGetMessage(
+  value: unknown,
+): SalesReturnGetMessage {
+  return salesReturnGetMessageSchema.parse(value);
+}
+
+export function parseSalesReturnsListMessage(
+  value: unknown,
+): SalesReturnsListMessage {
+  return salesReturnsListMessageSchema.parse(value);
 }

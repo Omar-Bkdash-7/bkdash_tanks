@@ -535,6 +535,74 @@ describe('sales returns and invoice cancellation (integration)', () => {
     expect((await invoiceRow(invoice.invoiceId)).status).toBe('CONFIRMED');
   });
 
+  it('reads a return back by id and lists it with its filters', async () => {
+    const customer = await newCustomer('C-0008', 'Qamishli Market');
+    const other = await newCustomer('C-0009', 'Raqqa Market');
+    const invoice = await confirmedInvoice(customer, [
+      { itemId: itemAId, quantity: '2' },
+    ]);
+    const line = invoice.lines[0]!;
+
+    const created = await returns.create({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+      reason: 'one back',
+      returnDate: '2026-03-07',
+      lines: [
+        { invoiceLineId: line.lineId, quantity: '1', condition: 'RESTOCK' },
+      ],
+      idempotencyKey: 'return-read-back',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    // The screen that just created it reads the same document back.
+    expect(
+      await returns.get({ returnId: created.salesReturn.returnId }),
+    ).toEqual(created);
+    expect(
+      await returns.get({
+        returnId: created.salesReturn.returnId,
+        customerId: other,
+      }),
+    ).toEqual({ ok: false, reason: 'not_found' });
+    expect(
+      await returns.get({ returnId: '0190f0aa-0000-7000-8000-000000000000' }),
+    ).toEqual({ ok: false, reason: 'not_found' });
+
+    const byInvoice = await returns.list({
+      invoiceId: invoice.invoiceId,
+      limit: 50,
+      offset: 0,
+    });
+    expect(byInvoice.total).toBe(1);
+    expect(byInvoice.returns).toEqual([created.salesReturn]);
+
+    // Filters narrow; a status that matches nothing is empty, not an error.
+    expect(
+      (await returns.list({ status: 'CANCELLED', limit: 50, offset: 0 })).total,
+    ).toBe(0);
+    const dated = await returns.list({
+      customerId: customer,
+      from: '2026-03-01',
+      to: '2026-03-07',
+      limit: 1,
+      offset: 0,
+    });
+    expect(dated).toMatchObject({ total: 1, limit: 1, offset: 0 });
+    expect(dated.returns).toHaveLength(1);
+    expect(
+      (
+        await returns.list({
+          customerId: customer,
+          from: '2026-03-08',
+          limit: 50,
+          offset: 0,
+        })
+      ).total,
+    ).toBe(0);
+  });
+
   it('replays a return under its key instead of returning the goods twice', async () => {
     const customer = await newCustomer('C-0007', 'Sweida Market');
     const invoice = await confirmedInvoice(customer, [

@@ -5,6 +5,10 @@ import {
   newEventId,
   type SalesReturnCreateMessage,
   type SalesReturnCreateResponse,
+  type SalesReturnGetMessage,
+  type SalesReturnGetResponse,
+  type SalesReturnsListMessage,
+  type SalesReturnsListResponse,
   type SalesReturnSnapshot,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
@@ -115,6 +119,76 @@ export class ReturnService {
       await discard(this.prisma, CREATE_SCOPE, key);
     }
     return response;
+  }
+
+  /**
+   * A return by id (M4.11's screen reads back what it just created). With a
+   * `customerId` the lookup is scoped, exactly like an invoice's: a foreign
+   * return is `not_found` rather than a forbidden one, so the answer never
+   * confirms that a document exists.
+   */
+  async get(message: SalesReturnGetMessage): Promise<SalesReturnGetResponse> {
+    const row = await this.prisma.salesReturn.findFirst({
+      where: {
+        id: message.returnId,
+        ...(message.customerId === undefined
+          ? {}
+          : { customerId: message.customerId }),
+      },
+      include: { lines: { orderBy: { id: 'asc' } } },
+    });
+    if (row === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    return { ok: true, salesReturn: toReturnSnapshot(row) };
+  }
+
+  /** Newest first, the same order an invoice list takes (`returnDate`, then
+   * the number, which is chronological inside a year). */
+  async list(
+    message: SalesReturnsListMessage,
+  ): Promise<SalesReturnsListResponse> {
+    const where: Prisma.SalesReturnWhereInput = {
+      ...(message.customerId === undefined
+        ? {}
+        : { customerId: message.customerId }),
+      ...(message.invoiceId === undefined
+        ? {}
+        : { invoiceId: message.invoiceId }),
+      ...(message.status === undefined ? {} : { status: message.status }),
+      ...(message.inventoryStatus === undefined
+        ? {}
+        : { inventoryStatus: message.inventoryStatus }),
+      ...(message.from === undefined && message.to === undefined
+        ? {}
+        : {
+            returnDate: {
+              ...(message.from === undefined
+                ? {}
+                : { gte: businessDateOf(message.from) }),
+              ...(message.to === undefined
+                ? {}
+                : { lte: businessDateOf(message.to) }),
+            },
+          }),
+    };
+    const [rows, total] = await Promise.all([
+      this.prisma.salesReturn.findMany({
+        where,
+        include: { lines: { orderBy: { id: 'asc' } } },
+        orderBy: [{ returnDate: 'desc' }, { returnNo: 'desc' }],
+        take: message.limit,
+        skip: message.offset,
+      }),
+      this.prisma.salesReturn.count({ where }),
+    ]);
+    return {
+      ok: true,
+      returns: rows.map(toReturnSnapshot),
+      total,
+      limit: message.limit,
+      offset: message.offset,
+    };
   }
 
   private async confirmReturn(

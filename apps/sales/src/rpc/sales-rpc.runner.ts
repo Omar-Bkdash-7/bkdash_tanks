@@ -33,6 +33,8 @@ import {
   SALES_PRICE_LISTS_UPDATE_RPC,
   SALES_PRICE_LISTS_UPSERT_ITEM_RPC,
   SALES_RETURNS_CREATE_RPC,
+  SALES_RETURNS_GET_RPC,
+  SALES_RETURNS_LIST_RPC,
 } from '@bkdash/contracts';
 import {
   EventPublisher,
@@ -210,6 +212,8 @@ export class SalesRpcRunner {
       [SALES_INVOICES_MONITOR_RPC, (raw) => invoices.handleMonitor(raw)],
       [SALES_INVOICES_CANCEL_RPC, (raw) => invoices.handleCancel(raw)],
       [SALES_RETURNS_CREATE_RPC, (raw) => returns.handleCreate(raw)],
+      [SALES_RETURNS_GET_RPC, (raw) => returns.handleGet(raw)],
+      [SALES_RETURNS_LIST_RPC, (raw) => returns.handleList(raw)],
       [SALES_PAYMENTS_CREATE_RPC, (raw) => paymentHandlers.handleCreate(raw)],
       [SALES_PAYMENTS_VOID_RPC, (raw) => paymentHandlers.handleVoid(raw)],
       [SALES_PAYMENTS_GET_RPC, (raw) => paymentHandlers.handleGet(raw)],
