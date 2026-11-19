@@ -1356,7 +1356,15 @@ export const salesPaymentVoidResponseSchema = z.union([
   z
     .object({
       ok: z.literal(false),
-      reason: z.enum(['not_found', 'already_voided']),
+      // `already_voided` is the payment's state; `key_conflict` and
+      // `request_in_progress` are the Idempotency-Key's own states and are
+      // reported as such rather than folded into the payment's.
+      reason: z.enum([
+        'not_found',
+        'already_voided',
+        'key_conflict',
+        'request_in_progress',
+      ]),
     })
     .strict(),
 ]);

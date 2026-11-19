@@ -560,16 +560,17 @@ export class CustomerPaymentsService {
       });
       if (!owned) {
         const record = await readLive(this.prisma, VOID_SCOPE, key);
-        if (record === null) {
-          return { ok: false, reason: 'already_voided' };
+        // The key's own states are answers of their own: a vanished or
+        // unfinished record is not proof that the payment is voided, and a
+        // different body under the same key is a conflict. Reporting either as
+        // `already_voided` would tell the caller the opposite of the truth.
+        if (record === null || record.status !== 'COMPLETED') {
+          return { ok: false, reason: 'request_in_progress' };
         }
         if (record.requestHash !== hash) {
-          return { ok: false, reason: 'already_voided' };
+          return { ok: false, reason: 'key_conflict' };
         }
-        if (record.status === 'COMPLETED') {
-          return salesPaymentVoidResponseSchema.parse(record.responseBody);
-        }
-        return { ok: false, reason: 'already_voided' };
+        return salesPaymentVoidResponseSchema.parse(record.responseBody);
       }
     }
 
