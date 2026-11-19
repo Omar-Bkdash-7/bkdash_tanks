@@ -469,6 +469,63 @@ export type SalesOrderConfirmedData = z.infer<
   typeof salesOrderConfirmedDataSchema
 >;
 
+/**
+ * Inventory answered the hold an order asked for (M4.5) — consumer: sales,
+ * which flips `reservationStatus` to APPLIED. `lines` are the order's lines
+ * that were actually reserved.
+ */
+export const INVENTORY_RESERVATION_APPLIED_EVENT =
+  'inventory.reservation-applied.v1';
+
+export const inventoryReservationAppliedDataSchema = z
+  .object({
+    orderId: z.uuid(),
+    lines: z
+      .array(
+        z
+          .object({
+            lineId: z.uuid(),
+            quantity: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type InventoryReservationAppliedData = z.infer<
+  typeof inventoryReservationAppliedDataSchema
+>;
+
+/**
+ * Inventory could not cover the whole order (M4.5) — consumer: sales, which
+ * flips `reservationStatus` to FAILED. `reasons` names each short item with
+ * the quantity asked for and the quantity that was available.
+ */
+export const INVENTORY_RESERVATION_REJECTED_EVENT =
+  'inventory.reservation-rejected.v1';
+
+export const inventoryReservationRejectedDataSchema = z
+  .object({
+    orderId: z.uuid(),
+    reasons: z
+      .array(
+        z
+          .object({
+            itemId: z.uuid(),
+            requested: z.string(),
+            available: z.string(),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+
+export type InventoryReservationRejectedData = z.infer<
+  typeof inventoryReservationRejectedDataSchema
+>;
+
 /** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
 export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
 

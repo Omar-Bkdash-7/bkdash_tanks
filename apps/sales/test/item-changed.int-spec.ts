@@ -20,7 +20,7 @@ import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
 
 import { PrismaModule } from '../src/prisma/prisma.module.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
-import { ItemChangedConsumer } from '../src/consumers/item-changed.consumer.js';
+import { InventoryEventsConsumer } from '../src/consumers/inventory-events.consumer.js';
 
 const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 const ITEM = '0190f0aa-0000-7000-8000-0000000000c1';
@@ -39,7 +39,7 @@ describe('sales item-changed consumer (integration)', () => {
   let connection: ChannelModel;
   let channel: Channel;
   let confirmChannel: ConfirmChannel;
-  let consumer: ItemChangedConsumer;
+  let consumer: InventoryEventsConsumer;
   let tag: string;
   let publisher: EventPublisher;
 
@@ -116,14 +116,14 @@ describe('sales item-changed consumer (integration)', () => {
         {
           consumer: 'sales',
           producer: 'inventory',
-          patterns: [...ItemChangedConsumer.patterns],
+          patterns: [...InventoryEventsConsumer.patterns],
         },
       ],
       retryDelaysMs: [100, 200, 300],
     });
 
     publisher = new EventPublisher({ channel: confirmChannel });
-    consumer = new ItemChangedConsumer(channel, { client: prisma });
+    consumer = new InventoryEventsConsumer(channel, { client: prisma });
     tag = await consumer.start();
   }, 180_000);
 
@@ -213,7 +213,7 @@ describe('sales item-changed consumer (integration)', () => {
 
     expect(
       await prisma.processedMessage.count({
-        where: { consumer: 'sales-item-changed', messageId: event.id },
+        where: { consumer: 'sales-inventory-events', messageId: event.id },
       }),
     ).toBe(1);
 
@@ -228,7 +228,7 @@ describe('sales item-changed consumer (integration)', () => {
     // duplicate of B added no row.
     expect(
       await prisma.processedMessage.count({
-        where: { consumer: 'sales-item-changed' },
+        where: { consumer: 'sales-inventory-events' },
       }),
     ).toBe(3);
   });
