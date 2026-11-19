@@ -584,6 +584,16 @@ describe('sales invoices (integration)', () => {
     if (!draft.ok) return;
     await orders.confirm({ actor: ACTOR, orderId: draft.order.orderId });
 
+    // Delivery is an attribute of the order and a state of the invoice:
+    // `sales_orders` has no `delivery_status` column (08-sales.md), so an
+    // order never claims to be delivered — its invoice does.
+    const order = await prisma.salesOrder.findUniqueOrThrow({
+      where: { id: draft.order.orderId },
+    });
+    expect(order.deliveryMethod).toBe('DELIVERY');
+    expect(order.deliveryAddress).toBe('Mezzeh, Damascus');
+    expect('deliveryStatus' in order).toBe(false);
+
     const created = await invoices.create({
       ...baseMessage(),
       orderId: draft.order.orderId,
