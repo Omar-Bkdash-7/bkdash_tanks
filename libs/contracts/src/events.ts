@@ -601,6 +601,44 @@ export type SalesInvoiceConfirmedData = z.infer<
   typeof salesInvoiceConfirmedDataSchema
 >;
 
+/**
+ * A customer payment was received (M4.8), flow 4 of 13-flows.md — consumers:
+ * finance (books the money in) and notification. The two sides travel as
+ * 12-events.md lists them: what was handed over (`tender*`, `fxRate` = BASE
+ * per tender unit, `baseAmount`) and the method it came in by.
+ */
+export const SALES_PAYMENT_RECEIVED_EVENT = 'sales.payment.received.v1';
+
+export const salesPaymentReceivedDataSchema = z
+  .object({
+    paymentId: z.uuid(),
+    customerId: z.uuid(),
+    customerName: z.string(),
+    tenderCurrency: z.string().length(3),
+    tenderAmount: z.string(),
+    fxRate: z.string(),
+    baseAmount: z.string(),
+    method: z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']),
+    accountId: z.uuid().nullable(),
+    businessDate: z.iso.date(),
+  })
+  .strict();
+
+export type SalesPaymentReceivedData = z.infer<
+  typeof salesPaymentReceivedDataSchema
+>;
+
+/** A customer payment was voided (M4.8) — consumer: finance, by id only. */
+export const SALES_PAYMENT_VOIDED_EVENT = 'sales.payment.voided.v1';
+
+export const salesPaymentVoidedDataSchema = z
+  .object({ paymentId: z.uuid() })
+  .strict();
+
+export type SalesPaymentVoidedData = z.infer<
+  typeof salesPaymentVoidedDataSchema
+>;
+
 /** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
 export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
 

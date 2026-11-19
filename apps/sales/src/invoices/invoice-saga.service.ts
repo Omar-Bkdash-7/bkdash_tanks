@@ -15,6 +15,7 @@ import { Decimal } from 'decimal.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { recordStatus } from '../audit/status-history.js';
+import { recomputeInvoicePaid } from '../payments/invoice-balance.js';
 import { invoiceSubmittedData } from './invoice-event-data.js';
 
 interface LockedInvoice {
@@ -164,6 +165,20 @@ export class InvoiceSagaService {
     }
 
     const stockError = stockErrorMessage(data);
+
+    // A receipt may already have been allocated here: the counter sale of
+    // 08-sales.md rule 2 pays an invoice that is still CONFIRMING (ADR-048).
+    // No invoice means no debt, so the allocations are released and the money
+    // stays where the ledger says it is — a credit balance of the customer,
+    // because the PAYMENT entry exists and no INVOICE entry ever will.
+    const released = await tx.paymentAllocation.updateMany({
+      where: { invoiceId: invoice.id, voidedAt: null },
+      data: { voidedAt: new Date() },
+    });
+    if (released.count > 0) {
+      await recomputeInvoicePaid(tx, invoice.id, null);
+    }
+
     await tx.invoice.update({
       where: { id: invoice.id },
       data: {
