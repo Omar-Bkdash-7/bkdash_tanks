@@ -8,7 +8,11 @@ import {
   SALES_CUSTOMERS_CREATE_RPC,
   SALES_CUSTOMERS_GET_RPC,
   SALES_CUSTOMERS_LIST_RPC,
+  SALES_CUSTOMERS_AGING_RPC,
+  SALES_CUSTOMERS_EXPOSURE_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
+  SALES_CUSTOMERS_OPENING_BALANCE_RPC,
+  SALES_CUSTOMERS_STATEMENT_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
   SALES_INVOICES_CANCEL_RPC,
   SALES_INVOICES_CONFIRM_RPC,
@@ -16,6 +20,7 @@ import {
   SALES_INVOICES_GET_RPC,
   SALES_INVOICES_LIST_RPC,
   SALES_INVOICES_MONITOR_RPC,
+  SALES_INVOICES_RECONCILE_RPC,
   SALES_ORDERS_CANCEL_RPC,
   SALES_ORDERS_CONFIRM_RPC,
   SALES_ORDERS_CREATE_RPC,
@@ -58,6 +63,9 @@ import { InvoiceSagaService } from '../invoices/invoice-saga.service.js';
 import { CustomerPaymentsService } from '../payments/customer-payments.service.js';
 import { CashSaleService } from '../payments/cash-sale.service.js';
 import { ReturnService } from '../returns/return.service.js';
+import { CustomerReportsService } from '../reports/customer-reports.service.js';
+import { OpeningBalanceService } from '../reports/opening-balance.service.js';
+import { ReconciliationService } from '../reports/reconciliation.service.js';
 import { OrderRpcHandlers } from './order-rpc.handlers.js';
 import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
 import { PaymentRpcHandlers } from './payment-rpc.handlers.js';
@@ -65,6 +73,7 @@ import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
 import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
 import { ReturnRpcHandlers } from './return-rpc.handlers.js';
+import { ReportRpcHandlers } from './report-rpc.handlers.js';
 import { InventoryEventsConsumer } from '../consumers/inventory-events.consumer.js';
 
 /** The RabbitMQ URL serving the `sales.*` queues (optional → brokerless). */
@@ -188,6 +197,11 @@ export class SalesRpcRunner {
     const returns = new ReturnRpcHandlers(
       new ReturnService({ prisma: this.prisma, outbox, timeZone }),
     );
+    const reports = new ReportRpcHandlers(
+      new CustomerReportsService(this.prisma),
+      new OpeningBalanceService(this.prisma),
+      new ReconciliationService(this.prisma),
+    );
 
     const server = new RpcServer(this.channel);
     const queues: Array<
@@ -214,6 +228,14 @@ export class SalesRpcRunner {
       [SALES_RETURNS_CREATE_RPC, (raw) => returns.handleCreate(raw)],
       [SALES_RETURNS_GET_RPC, (raw) => returns.handleGet(raw)],
       [SALES_RETURNS_LIST_RPC, (raw) => returns.handleList(raw)],
+      [SALES_CUSTOMERS_STATEMENT_RPC, (raw) => reports.handleStatement(raw)],
+      [SALES_CUSTOMERS_AGING_RPC, (raw) => reports.handleAging(raw)],
+      [SALES_CUSTOMERS_EXPOSURE_RPC, (raw) => reports.handleExposure(raw)],
+      [
+        SALES_CUSTOMERS_OPENING_BALANCE_RPC,
+        (raw) => reports.handleOpeningBalance(raw),
+      ],
+      [SALES_INVOICES_RECONCILE_RPC, (raw) => reports.handleReconcile(raw)],
       [SALES_PAYMENTS_CREATE_RPC, (raw) => paymentHandlers.handleCreate(raw)],
       [SALES_PAYMENTS_VOID_RPC, (raw) => paymentHandlers.handleVoid(raw)],
       [SALES_PAYMENTS_GET_RPC, (raw) => paymentHandlers.handleGet(raw)],
