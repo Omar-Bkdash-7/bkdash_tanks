@@ -24,6 +24,7 @@ import {
   PROCUREMENT_PAYMENTS_GET_RPC,
   PROCUREMENT_PAYMENTS_LIST_RPC,
   PROCUREMENT_PAYMENTS_VOID_RPC,
+  businessDateSchema,
   paymentDocStatusSchema,
   paymentMethodSchema,
   supplierPaymentAllocationInputSchema,
@@ -66,21 +67,21 @@ import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 
 const paymentId = z.uuid();
 
-const listQuerySchema = z
+export const listQuerySchema = z
   .object({
     supplierId: z.uuid().optional(),
     status: paymentDocStatusSchema.optional(),
-    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    from: businessDateSchema.optional(),
+    to: businessDateSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     offset: z.coerce.number().int().min(0).default(0),
   })
   .strict();
 
-const createBodySchema = z
+export const createBodySchema = z
   .object({
     supplierId: z.uuid(),
-    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    paymentDate: businessDateSchema,
     tenderCurrency: z.string().trim().regex(/^[A-Z]{3}$/),
     tenderAmount: z.string().regex(/^\d{1,15}(\.\d{1,2})?$/),
     fxRate: z.string().regex(/^\d{1,10}(\.\d{1,6})?$/).optional(),
