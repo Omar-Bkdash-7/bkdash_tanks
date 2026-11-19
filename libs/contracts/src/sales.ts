@@ -31,6 +31,10 @@ export const SALES_ORDERS_LIST_RPC = 'sales.orders.list';
 export const SALES_ORDERS_CONFIRM_RPC = 'sales.orders.confirm';
 export const SALES_ORDERS_CANCEL_RPC = 'sales.orders.cancel';
 export const SALES_ORDERS_REJECT_RPC = 'sales.orders.reject';
+export const SALES_INVOICES_CREATE_RPC = 'sales.invoices.create';
+export const SALES_INVOICES_GET_RPC = 'sales.invoices.get';
+export const SALES_INVOICES_LIST_RPC = 'sales.invoices.list';
+export const SALES_INVOICES_CONFIRM_RPC = 'sales.invoices.confirm';
 
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
@@ -879,4 +883,268 @@ export function parseOrderCancelMessage(value: unknown): OrderCancelMessage {
 
 export function parseOrderRejectMessage(value: unknown): OrderRejectMessage {
   return orderRejectMessageSchema.parse(value);
+}
+
+/** ---------------------------------------------------------------------
+ * Invoices (M4.6, docs/design/08-sales.md `invoices`, rules 1 and 2).
+ * ------------------------------------------------------------------- */
+
+export const invoiceStatusSchema = z.enum([
+  'DRAFT',
+  'CONFIRMING',
+  'CONFIRMED',
+  'REJECTED',
+  'CANCELLED',
+]);
+export type ContractInvoiceStatus = z.infer<typeof invoiceStatusSchema>;
+
+/** `paymentStatus` of an invoice — UNPAID until M4.8 allocates a payment. */
+export const invoicePaymentStatusSchema = z.enum(['UNPAID', 'PARTIAL', 'PAID']);
+export type ContractInvoicePaymentStatus = z.infer<
+  typeof invoicePaymentStatusSchema
+>;
+
+export const invoiceDeliveryStatusSchema = z.enum([
+  'NOT_REQUIRED',
+  'PENDING',
+  'DELIVERED',
+]);
+export type ContractInvoiceDeliveryStatus = z.infer<
+  typeof invoiceDeliveryStatusSchema
+>;
+
+/**
+ * An `Idempotency-Key` (03-common-tables.md): the row is `VARCHAR(100)` and
+ * the confirmation is a state transition, so the key is required rather than
+ * optional — a retried confirm must be able to prove it is the same request.
+ */
+const idempotencyKeySchema = z.string().trim().min(8).max(100);
+
+export const invoiceLineSnapshotSchema = z
+  .object({
+    lineId: z.uuid(),
+    orderLineId: z.uuid().nullable(),
+    lineNo: z.int().min(1),
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    unitCode: z.string().min(1).max(10),
+    quantity: z.string(),
+    unitPrice: z.string(),
+    discountAmount: z.string(),
+    lineTotal: z.string(),
+    unitCostBase: z.string().nullable(),
+    returnedQty: z.string(),
+  })
+  .strict();
+
+export type InvoiceLineSnapshot = z.infer<typeof invoiceLineSnapshotSchema>;
+
+export const invoiceSnapshotSchema = z
+  .object({
+    invoiceId: z.uuid(),
+    invoiceNo: z.string().min(1).max(30),
+    orderId: z.uuid().nullable(),
+    customerId: z.uuid(),
+    customerName: z.string().min(1).max(160),
+    customerPhone: z.string().nullable(),
+    status: invoiceStatusSchema,
+    paymentStatus: invoicePaymentStatusSchema,
+    deliveryStatus: invoiceDeliveryStatusSchema,
+    stockError: z.string().nullable(),
+    currency: z.string().length(3),
+    fxRate: z.string(),
+    invoiceDate: z.string(),
+    dueDate: z.string().nullable(),
+    deliveryMethod: deliveryMethodSchema,
+    deliveryAddress: z.string().nullable(),
+    deliveryFee: z.string(),
+    deliveredAt: z.string().nullable(),
+    subtotal: z.string(),
+    discountAmount: z.string(),
+    taxAmount: z.string(),
+    total: z.string(),
+    totalBase: z.string(),
+    cogsBase: z.string().nullable(),
+    paidAmount: z.string(),
+    note: z.string().nullable(),
+    version: z.int().min(1),
+    lines: z.array(invoiceLineSnapshotSchema),
+  })
+  .strict();
+
+export type InvoiceSnapshot = z.infer<typeof invoiceSnapshotSchema>;
+
+/**
+ * An invoice is either **direct** (`customerId` + `lines`, priced exactly like
+ * an order line) or **from an order** (`orderId`, whose remaining lines are
+ * copied with their prices and snapshots). `customerName`/`customerPhone` are
+ * the per-sale snapshot of a WALK_IN customer; for everyone else the stored
+ * customer record wins.
+ */
+export const invoiceCreateMessageSchema = z
+  .object({
+    actor: actorField,
+    orderId: z.uuid().optional(),
+    customerId: z.uuid().optional(),
+    customerName: z.string().trim().min(1).max(160).optional(),
+    customerPhone: z.string().trim().min(6).max(20).optional(),
+    currency: salesCurrencySchema.optional(),
+    fxRate: fxRateSchema.optional(),
+    /** Defaults to the factory calendar day (FACTORY_TIMEZONE). */
+    invoiceDate: businessDateSchema.optional(),
+    /** Defaults to the customer's payment terms, when it has any. */
+    dueDate: businessDateSchema.optional(),
+    deliveryMethod: deliveryMethodSchema.optional(),
+    deliveryAddress: z.string().trim().max(4_000).optional(),
+    deliveryFee: amountSchema.optional(),
+    discountAmount: amountSchema.optional(),
+    taxAmount: amountSchema.optional(),
+    note: z.string().trim().max(4_000).optional(),
+    lines: z.array(orderLineInputSchema).min(1).max(100).optional(),
+  })
+  .strict();
+
+export type InvoiceCreateMessage = z.infer<typeof invoiceCreateMessageSchema>;
+
+export const invoiceCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), invoice: invoiceSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'unknown_customer',
+        'customer_inactive',
+        'unknown_order',
+        'order_not_invoiceable',
+        'customer_mismatch',
+        'currency_mismatch',
+        'empty_invoice',
+        'lines_not_allowed',
+        'nothing_to_invoice',
+        'unsupported_currency',
+        'missing_fx_rate',
+        'unknown_item',
+        'archived_item',
+        'no_price',
+        'invalid_line',
+      ]),
+    })
+    .strict(),
+]);
+
+export type InvoiceCreateResponse = z.infer<typeof invoiceCreateResponseSchema>;
+
+/** `customerId` is the same hard scope as on an order (M4.4). */
+export const invoiceGetMessageSchema = z
+  .object({ invoiceId: z.uuid(), customerId: z.uuid().optional() })
+  .strict();
+
+export type InvoiceGetMessage = z.infer<typeof invoiceGetMessageSchema>;
+
+export const invoiceGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), invoice: invoiceSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type InvoiceGetResponse = z.infer<typeof invoiceGetResponseSchema>;
+
+export const invoicesListMessageSchema = z
+  .object({
+    customerId: z.uuid().optional(),
+    orderId: z.uuid().optional(),
+    status: invoiceStatusSchema.optional(),
+    paymentStatus: invoicePaymentStatusSchema.optional(),
+    /** Matches the invoice number or the customer-name snapshot. */
+    search: z.string().trim().min(1).max(120).optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type InvoicesListMessage = z.infer<typeof invoicesListMessageSchema>;
+
+export const invoicesListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    invoices: z.array(invoiceSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type InvoicesListResponse = z.infer<typeof invoicesListResponseSchema>;
+
+/**
+ * Confirmation of an invoice (flow 1). `overrideCredit` is the gateway's
+ * `sales:override-credit` decision, carried to the service that measures the
+ * exposure; `expectedVersion` is the optimistic check the UI may send.
+ */
+export const invoiceConfirmMessageSchema = z
+  .object({
+    actor: actorField,
+    invoiceId: z.uuid(),
+    idempotencyKey: idempotencyKeySchema,
+    overrideCredit: z.boolean().optional(),
+    expectedVersion: z.int().min(1).optional(),
+  })
+  .strict();
+
+export type InvoiceConfirmMessage = z.infer<typeof invoiceConfirmMessageSchema>;
+
+export const invoiceConfirmResponseSchema = z.union([
+  z.object({ ok: z.literal(true), invoice: invoiceSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.literal('credit_limit_exceeded'),
+      /** The customer's exposure before this invoice, in base currency. */
+      exposureBase: z.string(),
+      creditLimitBase: z.string(),
+      /** This invoice's `totalBase` — what pushed the exposure over. */
+      invoiceBase: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_draft',
+        'customer_inactive',
+        'empty_invoice',
+        'order_not_confirmed',
+        'over_invoiced',
+        'version_conflict',
+        'key_conflict',
+        'request_in_progress',
+        'unsupported_currency',
+      ]),
+    })
+    .strict(),
+]);
+
+export type InvoiceConfirmResponse = z.infer<
+  typeof invoiceConfirmResponseSchema
+>;
+
+export function parseInvoiceCreateMessage(value: unknown): InvoiceCreateMessage {
+  return invoiceCreateMessageSchema.parse(value);
+}
+
+export function parseInvoiceGetMessage(value: unknown): InvoiceGetMessage {
+  return invoiceGetMessageSchema.parse(value);
+}
+
+export function parseInvoicesListMessage(
+  value: unknown,
+): InvoicesListMessage {
+  return invoicesListMessageSchema.parse(value);
+}
+
+export function parseInvoiceConfirmMessage(
+  value: unknown,
+): InvoiceConfirmMessage {
+  return invoiceConfirmMessageSchema.parse(value);
 }

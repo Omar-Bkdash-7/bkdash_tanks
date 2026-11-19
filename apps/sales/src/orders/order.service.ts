@@ -19,14 +19,14 @@ import {
   type OrdersListResponse,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
-import { Money, getMoneyConfiguration, toBase } from '@bkdash/money';
+import { Money, toBase } from '@bkdash/money';
 import type { OutboxService } from '@bkdash/outbox';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
-import { resolvePrice, type PriceTier } from '../pricing/price-resolution.js';
+import { configuredCurrencies } from '../money/currencies.js';
+import { priceDocumentLines } from '../pricing/document-pricing.js';
 import type { OrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { recordStatus } from '../audit/status-history.js';
-import { computeOrderTotals } from './order-totals.js';
 
 type OrderRow = Prisma.SalesOrderGetPayload<{ include: { lines: true } }>;
 
@@ -101,99 +101,30 @@ export class OrderService {
       return { ok: false, reason: 'missing_fx_rate' };
     }
 
-    // Every item on the order must still exist in inventory; the snapshot on
-    // the line is what the customer-facing document prints from then on.
-    const items = new Map<
-      string,
-      { itemId: string; sku: string; name: string; unitCode: string }
-    >();
-    for (const line of message.lines) {
-      if (items.has(line.itemId)) {
-        continue;
-      }
-      const outcome = await this.items.resolve(line.itemId);
-      if (!outcome.ok) {
-        return {
-          ok: false,
-          reason: outcome.reason === 'archived' ? 'archived_item' : 'unknown_item',
-        };
-      }
-      items.set(line.itemId, outcome.item);
-    }
-
-    const manual = message.lines.filter((line) => line.unitPrice !== undefined);
-    let priceListId = customer.priceListId;
-    if (priceListId === null && manual.length < message.lines.length) {
-      const defaultList = await this.prisma.priceList.findFirst({
-        where: { isDefault: true },
-        select: { id: true },
-      });
-      priceListId = defaultList?.id ?? null;
-    }
-
-    const priced = message.lines.filter((line) => line.unitPrice === undefined);
-    if (priced.length > 0 && priceListId === null) {
-      return { ok: false, reason: 'no_price' };
-    }
-    const tiers: PriceTier[] =
-      priced.length === 0 || priceListId === null
-        ? []
-        : (
-            await this.prisma.priceListItem.findMany({
-              where: {
-                priceListId,
-                currency: message.currency,
-                itemId: { in: [...new Set(priced.map((line) => line.itemId))] },
-              },
-            })
-          ).map((tier) => ({
-            itemId: tier.itemId,
-            currency: tier.currency,
-            minQty: tier.minQty.toString(),
-            unitPrice: tier.unitPrice.toString(),
-          }));
-
-    const unitPrices: string[] = [];
-    for (const line of message.lines) {
-      if (line.unitPrice !== undefined) {
-        unitPrices.push(line.unitPrice);
-        continue;
-      }
-      const resolved = resolvePrice(tiers, {
-        itemId: line.itemId,
+    // Every item on the order must still exist in inventory, and the lines are
+    // priced exactly like an invoice's (pricing/document-pricing.ts).
+    const priced = await priceDocumentLines(
+      { prisma: this.prisma, items: this.items },
+      {
+        customer,
         currency: message.currency,
-        quantity: line.quantity,
-      });
-      if (resolved === null) {
-        return { ok: false, reason: 'no_price' };
-      }
-      unitPrices.push(resolved.unitPrice);
-    }
-
-    const totals = computeOrderTotals({
-      currency: message.currency,
-      lines: message.lines.map((line, index) => ({
-        quantity: line.quantity,
-        unitPrice: unitPrices[index] as string,
-        ...(line.discountAmount === undefined
+        lines: message.lines,
+        ...(message.discountAmount === undefined
           ? {}
-          : { discountAmount: line.discountAmount }),
-      })),
-      ...(message.discountAmount === undefined
-        ? {}
-        : { discountAmount: message.discountAmount }),
-      ...(message.deliveryFee === undefined
-        ? {}
-        : { deliveryFee: message.deliveryFee }),
-      ...(message.taxAmount === undefined
-        ? {}
-        : { taxAmount: message.taxAmount }),
-    });
-    if (totals === null) {
-      return { ok: false, reason: 'invalid_line' };
+          : { discountAmount: message.discountAmount }),
+        ...(message.deliveryFee === undefined
+          ? {}
+          : { deliveryFee: message.deliveryFee }),
+        ...(message.taxAmount === undefined
+          ? {}
+          : { taxAmount: message.taxAmount }),
+      },
+    );
+    if (!priced.ok) {
+      return { ok: false, reason: priced.reason };
     }
     const totalBase = toBase(
-      new Money(totals.total, message.currency),
+      new Money(priced.total, message.currency),
       fxRate,
       currencies.base,
     ).toString();
@@ -232,10 +163,10 @@ export class OrderService {
             ? {}
             : { deliveryContactPhone: message.deliveryContactPhone }),
           deliveryFee: message.deliveryFee ?? '0',
-          subtotal: totals.subtotal,
+          subtotal: priced.subtotal,
           discountAmount: message.discountAmount ?? '0',
           taxAmount: message.taxAmount ?? '0',
-          total: totals.total,
+          total: priced.total,
           totalBase,
           ...(message.customerNote === undefined
             ? {}
@@ -246,20 +177,17 @@ export class OrderService {
           createdBy: message.actor.userId,
           updatedBy: message.actor.userId,
           lines: {
-            create: message.lines.map((line, index) => {
-              const item = items.get(line.itemId);
-              return {
-                lineNo: index + 1,
-                itemId: line.itemId,
-                itemSku: item?.sku ?? '',
-                itemName: item?.name ?? '',
-                unitCode: item?.unitCode ?? '',
-                quantity: line.quantity,
-                unitPrice: unitPrices[index] as string,
-                discountAmount: line.discountAmount ?? '0',
-                lineTotal: totals.lineTotals[index] as string,
-              };
-            }),
+            create: priced.lines.map((line, index) => ({
+              lineNo: index + 1,
+              itemId: line.itemId,
+              itemSku: line.itemSku,
+              itemName: line.itemName,
+              unitCode: line.unitCode,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              discountAmount: line.discountAmount,
+              lineTotal: line.lineTotal,
+            })),
           },
         },
         include: { lines: true },
@@ -524,19 +452,6 @@ export class OrderService {
       where: { id: orderId },
       include: { lines: { orderBy: { lineNo: 'asc' } } },
     });
-  }
-}
-
-/** The deployment's currency pair, or null before money is configured. */
-function configuredCurrencies(): { base: string; secondary: string } | null {
-  try {
-    const configuration = getMoneyConfiguration();
-    return {
-      base: configuration.baseCurrency,
-      secondary: configuration.secondaryCurrency,
-    };
-  } catch {
-    return null;
   }
 }
 
