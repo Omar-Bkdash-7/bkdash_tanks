@@ -6,6 +6,15 @@
 # gateway's own business — the same rule the compose stack applies when it
 # publishes the whole container port.
 #
+# M4.12 brings the whole sales surface (`/v1/customers`, `/v1/price-lists`,
+# `/v1/orders`, `/v1/invoices`, `/v1/payments`, `/v1/returns`) and the customer
+# app (`/v1/me/*`) online WITHOUT changing a rule here, and that is deliberate:
+# a rule per domain would move the routing table into two places and require an
+# edit every milestone, while the gateway already refuses or serves each path
+# itself. What M4.12 did need was a gateway image built from the same source as
+# the routes — proven through this route (401 from `/v1/returns`, the sales paths
+# in `/docs-json`), not around it.
+#
 # With two gateway replicas (overlays/dev/apps), Envoy load-balances across
 # them — which is what the M1.12.2 verify item ("deleting one gateway pod
 # does not interrupt service") exercises.
