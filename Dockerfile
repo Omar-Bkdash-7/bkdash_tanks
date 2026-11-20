@@ -201,6 +201,10 @@ ARG BUILD_INPUTS=""
 LABEL org.bkdash.build-inputs=$BUILD_INPUTS
 COPY --from=deps-prod /deps/node_modules ./node_modules
 COPY --from=build /out/ /app/
+# The operational scripts a one-shot pod runs in THIS image: the monitors'
+# RPC caller (scripts/ops/rpc-call.mjs, M4.9.3) needs amqplib, which only the
+# runtime tree carries. Text only; the migrate image keeps the rest.
+COPY --from=build /build/scripts/ops ./scripts/ops
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 CMD node -e "fetch('http://127.0.0.1:' + String(process.env.PORT ?? 3000) + '/health/live').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 

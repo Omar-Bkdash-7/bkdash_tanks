@@ -1,0 +1,90 @@
+# sales — the stuck-return monitor (M4.9.3), every five minutes.
+#
+# `sales.returns.monitor` republishes `sales.return.confirmed.v1` for a
+# CONFIRMED return left PENDING past the window — the message that never came
+# back, as opposed to the restock inventory refused (that one is the retry
+# screen). It is an RPC on the sales queue, not an HTTP route, so the Job runs
+# the service image's own RPC caller (scripts/ops/rpc-call.mjs) instead of
+# going through the gateway: no token, no browser, and the Job's exit code is
+# the answer (0 ok, 1 the service refused, 2 no answer at all).
+#
+# The window is the service's default 15 minutes with the monitor's own
+# `CONFIRMED → CONFIRMED` history row as the throttle, so a five-minute
+# schedule asks about a document at most once per window. `Forbid` keeps a slow
+# run from stacking, and a missed one is picked up on the next tick because the
+# cutoff is measured, not counted.
+#
+# `SALES_RABBITMQ_URL` on the sales Deployment is what binds this queue; a
+# brokerless sales pod answers nothing and every run would exit 2.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sales-returns-monitor
+  labels:
+    app.kubernetes.io/name: sales-returns-monitor
+    app.kubernetes.io/component: monitor
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sales-returns-monitor
+        app.kubernetes.io/component: monitor
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sales-returns-monitor
+            app.kubernetes.io/component: monitor
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: monitor
+              # The kustomization pins the tag; overlays rewrite the repository.
+              image: bkdash/sales
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/rpc-call.mjs
+                - sales.returns.monitor
+                - '{"olderThanMinutes":15,"limit":50}'
+              env:
+                # --- broker (bkdash-infra), the same wiring the Deployment has ---
+                - name: RABBITMQ_DEFAULT_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_USER
+                - name: RABBITMQ_DEFAULT_PASS
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_PASS
+                - name: RPC_RABBITMQ_URL
+                  value: "amqp://$(RABBITMQ_DEFAULT_USER):$(RABBITMQ_DEFAULT_PASS)@rabbitmq:5672"
+                # The RPC client's ceiling: enough for a backlog of 50 returns,
+                # short enough that a dead broker fails the Job visibly.
+                - name: RPC_TIMEOUT_MS
+                  value: "30000"
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]

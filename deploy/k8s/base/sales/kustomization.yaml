@@ -4,6 +4,9 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
+  # The monitors are CronJobs, not routes: M4.9.3's stuck-return monitor lives
+  # here, beside the service whose queue it calls.
+  - returns-monitor-cronjob.yaml
 images:
   - name: bkdash/sales
     newTag: latest
