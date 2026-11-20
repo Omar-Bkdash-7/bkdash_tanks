@@ -1,0 +1,496 @@
+import { spawnSync } from 'node:child_process';
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { SignJWT } from 'jose';
+import request from 'supertest';
+import type { App } from 'supertest/types.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  ALL_PERMISSIONS,
+  AllExceptionsFilter,
+  createLogger,
+  type AppConfig,
+} from '@bkdash/common';
+import { configureMoney } from '@bkdash/money';
+import {
+  startPostgres,
+  startRabbitMq,
+  startRedis,
+  type StartedPostgres,
+  type StartedRabbitMq,
+  type StartedRedis,
+} from '@bkdash/testing';
+
+// Relative imports on purpose: the e2e exercises the gateway's OWN wiring
+// against the real inventory and sales services (the M2.11 pattern).
+import { AppModule as GatewayModule } from '../src/app.module.js';
+import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
+import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
+import { configureGatewayApp } from '../src/gateway.setup.js';
+import { AppModule as InventoryModule } from '../../inventory/src/app.module.js';
+import { PrismaService as InventoryPrisma } from '../../inventory/src/prisma/prisma.service.js';
+import { AppModule as SalesModule } from '../../sales/src/app.module.js';
+
+const KID = 'e2e-key-1';
+const ISSUER = 'bkdash-auth';
+const ADMIN_SUB = '0190f0aa-0000-7000-8000-0000000000ad';
+const STAFF_SUB = '0190f0aa-0000-7000-8000-0000000000af';
+const READER_SUB = '0190f0aa-0000-7000-8000-0000000000ae';
+const SID = '0190f0aa-0000-7000-8000-0000000000c1';
+
+const config: AppConfig = {
+  port: 0,
+  logLevel: 'silent',
+  baseCurrency: 'SYP',
+  secondaryCurrency: 'USD',
+  factoryTimezone: 'Asia/Damascus',
+};
+
+/**
+ * M4.11's staff surface over real HTTP (docs/tasks/m4.md): a price list prices
+ * an item, a customer gets that list, a staff order is created and confirmed,
+ * and an invoice is written from it and confirmed with an Idempotency-Key.
+ *
+ * The cost rule is the point of the last test: sales nulls `cogsBase` and every
+ * line's `unitCostBase` for a caller without `costs:read`, and the same
+ * documents carry them for one who has it (ADR-025's pattern — the service that
+ * owns the numbers shapes the answer, the gateway only forwards the claims).
+ *
+ * The `/me/*` customer routes are the next slice of M4.11 and are not exercised
+ * here.
+ */
+describe('gateway sales routes (e2e)', () => {
+  let inventoryDb: StartedPostgres;
+  let salesDb: StartedPostgres;
+  let rabbit: StartedRabbitMq;
+  let redis: StartedRedis;
+  let inventoryApp: INestApplication;
+  let salesApp: INestApplication;
+  let gateway: INestApplication<App>;
+  let signingKey: ReturnType<typeof createPrivateKey>;
+  let adminToken: string;
+  let staffToken: string;
+  let readerToken: string;
+  const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
+
+  const state: {
+    itemId: string;
+    priceListId: string;
+    customerId: string;
+    orderId: string;
+    invoiceId: string;
+  } = {
+    itemId: '',
+    priceListId: '',
+    customerId: '',
+    orderId: '',
+    invoiceId: '',
+  };
+
+  const http = () => request(gateway.getHttpServer());
+
+  const mint = async (claims: {
+    sub: string;
+    role: 'ADMIN' | 'STAFF';
+    permissions: string[];
+  }): Promise<string> =>
+    new SignJWT({
+      role: claims.role,
+      permissions: claims.permissions,
+      sid: SID,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: KID, typ: 'JWT' })
+      .setSubject(claims.sub)
+      .setIssuer(ISSUER)
+      .setIssuedAt()
+      .setExpirationTime('15m')
+      .sign(signingKey);
+
+  function migrate(app: 'inventory' | 'sales', url: string): void {
+    const result = spawnSync(
+      process.execPath,
+      ['scripts/prisma-loop.mjs', 'migrate-deploy', app],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, [`${app.toUpperCase()}_DATABASE_URL`]: url },
+        encoding: 'utf8',
+      },
+    );
+    if (result.status !== 0) {
+      throw new Error(
+        `prisma-loop ${app} failed:\n${result.stdout}\n${result.stderr}`,
+      );
+    }
+  }
+
+  async function until<T>(
+    what: string,
+    read: () => Promise<T | null>,
+    timeoutMs = 30_000,
+  ): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await read();
+      if (value !== null) return value;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
+  beforeAll(async () => {
+    configureMoney({
+      base: { code: 'SYP', decimals: 0 },
+      secondary: { code: 'USD', decimals: 2 },
+    });
+    inventoryDb = await startPostgres();
+    salesDb = await startPostgres();
+    rabbit = await startRabbitMq();
+    redis = await startRedis();
+    migrate('inventory', inventoryDb.url);
+    migrate('sales', salesDb.url);
+
+    const logger = createLogger({ level: 'silent' });
+    inventoryApp = (
+      await Test.createTestingModule({
+        imports: [
+          InventoryModule.forRoot({
+            config,
+            logger,
+            prismaUrl: inventoryDb.url,
+            rabbitUrl: rabbit.url,
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    await inventoryApp.init();
+
+    const inventoryPrisma = inventoryApp.get(InventoryPrisma);
+    await inventoryPrisma.unit.create({
+      data: { code: 'CARTON', name: 'Carton', kind: 'COUNT' },
+    });
+    const item = await inventoryPrisma.item.create({
+      data: {
+        sku: 'E2E-SELL',
+        type: 'TRADED_GOOD',
+        name: 'E2E sold item',
+        unitCode: 'CARTON',
+        allowNegative: false,
+      },
+    });
+    state.itemId = item.id;
+    await inventoryPrisma.stockBalance.create({
+      data: {
+        itemId: item.id,
+        onHand: '20',
+        avgCostBase: '8000',
+        valueBase: '160000',
+      },
+    });
+
+    salesApp = (
+      await Test.createTestingModule({
+        imports: [
+          SalesModule.forRoot({
+            config,
+            logger,
+            prismaUrl: salesDb.url,
+            rabbitUrl: rabbit.url,
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    await salesApp.init();
+
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+    });
+    signingKey = createPrivateKey(
+      privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    );
+    const auth = loadGatewayAuthConfig({
+      GATEWAY_JWT_PUBLIC_KEY: publicKey
+        .export({ type: 'spki', format: 'pem' })
+        .toString(),
+      GATEWAY_JWT_KID: KID,
+      GATEWAY_JWT_ISSUER: ISSUER,
+    });
+
+    process.env['GATEWAY_REDIS_URL'] = redis.url;
+    gateway = (
+      await Test.createTestingModule({
+        imports: [
+          GatewayModule.forRoot({
+            config,
+            logger,
+            auth,
+            runtime: loadGatewayRuntimeConfig({
+              GATEWAY_RABBITMQ_URL: rabbit.url,
+              GATEWAY_ACCESS_TOKEN_TTL_SECONDS: '900',
+              GATEWAY_RATE_LIMIT_IP: '1000',
+              GATEWAY_RATE_LIMIT_USER: '1000',
+              GATEWAY_RATE_LIMIT_OTP: '100',
+            }),
+          }),
+        ],
+      }).compile()
+    ).createNestApplication();
+    gateway.useGlobalFilters(new AllExceptionsFilter(logger));
+    configureGatewayApp(gateway, auth.cors);
+    await gateway.init();
+    delete process.env['GATEWAY_REDIS_URL'];
+
+    adminToken = await mint({
+      sub: ADMIN_SUB,
+      role: 'ADMIN',
+      permissions: [...ALL_PERMISSIONS],
+    });
+    staffToken = await mint({
+      sub: STAFF_SUB,
+      role: 'STAFF',
+      permissions: ['sales:read', 'sales:write', 'inventory:read'],
+    });
+    readerToken = await mint({
+      sub: READER_SUB,
+      role: 'STAFF',
+      permissions: ['sales:read'],
+    });
+  }, 300_000);
+
+  afterAll(async () => {
+    await gateway?.close().catch(() => undefined);
+    await salesApp?.close().catch(() => undefined);
+    await inventoryApp?.close().catch(() => undefined);
+    await redis?.stop();
+    await rabbit?.stop();
+    await salesDb?.stop();
+    await inventoryDb?.stop();
+  }, 120_000);
+
+  it('documents every sales route in the OpenAPI schema', async () => {
+    const schema = await http().get('/docs-json').expect(200);
+    const paths = schema.body.paths as Record<string, unknown>;
+    for (const route of [
+      '/v1/customers',
+      '/v1/customers/{customerId}',
+      '/v1/customers/{customerId}/statement',
+      '/v1/price-lists',
+      '/v1/price-lists/{priceListId}/items',
+      '/v1/orders',
+      '/v1/orders/{orderId}/confirm',
+      '/v1/invoices',
+      '/v1/invoices/{invoiceId}/confirm',
+      '/v1/payments',
+      '/v1/returns',
+      '/v1/returns/{returnId}/retry',
+    ]) {
+      expect(paths[route], route).toBeDefined();
+    }
+    // Each group carries its own tag, so /docs groups the surface by domain.
+    const tagOf = (route: string): string[] => {
+      const item = paths[route] as Record<string, { tags?: string[] }>;
+      return Object.values(item).flatMap((operation) => operation.tags ?? []);
+    };
+    for (const [route, tag] of [
+      ['/v1/customers', 'customers'],
+      ['/v1/price-lists', 'price-lists'],
+      ['/v1/orders', 'orders'],
+      ['/v1/invoices', 'invoices'],
+      ['/v1/payments', 'payments'],
+      ['/v1/returns', 'returns'],
+    ] as const) {
+      expect(tagOf(route), route).toContain(tag);
+    }
+  });
+
+  it('refuses a write without sales:write', async () => {
+    const response = await http()
+      .post('/v1/orders')
+      .set('authorization', `Bearer ${readerToken}`)
+      .send({
+        customerId: '018f0000-0000-7cc2-9d3e-0000000000c1',
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1' }],
+      });
+    expect(response.status).toBe(403);
+  });
+
+  it('prices a customer from their list and takes an order through to an invoice', async () => {
+    const list = await http()
+      .post('/v1/price-lists')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        code: 'E2E-WHOLESALE',
+        name: 'E2E wholesale',
+        items: [
+          {
+            itemId: state.itemId,
+            currency: 'SYP',
+            minQty: '1',
+            unitPrice: '12000',
+          },
+        ],
+      })
+      .expect(201);
+    state.priceListId = list.body.priceList.priceListId as string;
+    expect(list.body.priceList.items[0]).toMatchObject({
+      itemId: state.itemId,
+      unitPrice: '12000',
+      currency: 'SYP',
+    });
+
+    const customer = await http()
+      .post('/v1/customers')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        code: 'E2E-C-1',
+        type: 'WHOLESALE',
+        name: 'E2E customer',
+        priceListId: state.priceListId,
+        paymentTermsDays: 30,
+      })
+      .expect(201);
+    state.customerId = customer.body.customer.customerId as string;
+    expect(customer.body.customer).toMatchObject({
+      status: 'ACTIVE',
+      priceListId: state.priceListId,
+    });
+
+    // The order is priced from the customer's list, not from the caller.
+    const order = await http()
+      .post('/v1/orders')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        customerId: state.customerId,
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '6' }],
+      })
+      .expect(201);
+    state.orderId = order.body.order.orderId as string;
+    expect(order.body.order).toMatchObject({
+      status: 'DRAFT',
+      source: 'STAFF',
+      subtotal: '72000',
+      total: '72000',
+    });
+    expect(order.body.order.lines[0]).toMatchObject({
+      itemId: state.itemId,
+      quantity: '6',
+      unitPrice: '12000',
+      lineTotal: '72000',
+    });
+
+    // Staff sees it in the list, filtered by the customer.
+    const listed = await http()
+      .get(`/v1/orders?customerId=${state.customerId}`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(listed.body.total).toBe(1);
+    expect(listed.body.orders[0].orderNo).toBe(order.body.order.orderNo);
+
+    const confirmed = await http()
+      .post(`/v1/orders/${state.orderId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .expect(200);
+    expect(confirmed.body.order.status).toBe('CONFIRMED');
+
+    const invoice = await http()
+      .post('/v1/invoices')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({ orderId: state.orderId })
+      .expect(201);
+    state.invoiceId = invoice.body.invoice.invoiceId as string;
+    expect(invoice.body.invoice).toMatchObject({
+      status: 'DRAFT',
+      subtotal: '72000',
+      total: '72000',
+    });
+
+    // A state transition needs its key: without one the request never leaves.
+    const keyless = await http()
+      .post(`/v1/invoices/${state.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({});
+    expect(keyless.status).toBe(400);
+
+    const submitted = await http()
+      .post(`/v1/invoices/${state.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .set('idempotency-key', 'e2e-invoice-confirm-1')
+      .send({})
+      .expect(200);
+    expect(submitted.body.invoice.status).toBe('CONFIRMING');
+
+    // The same key replays the same answer instead of confirming twice.
+    const replay = await http()
+      .post(`/v1/invoices/${state.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .set('idempotency-key', 'e2e-invoice-confirm-1')
+      .send({})
+      .expect(200);
+    expect(replay.body.invoice.invoiceId).toBe(state.invoiceId);
+
+    // Inventory answers the saga; the invoice ends CONFIRMED with its costs.
+    const applied = await until('the invoice to be confirmed', async () => {
+      const read = await http()
+        .get(`/v1/invoices/${state.invoiceId}`)
+        .set('authorization', `Bearer ${adminToken}`);
+      const invoice = read.body.invoice as { status: string; cogsBase: string | null };
+      return invoice.status === 'CONFIRMED' ? invoice : null;
+    }, 40_000);
+    expect(applied.cogsBase).toBe('48000');
+
+    // The statement is the ledger of that invoice: one debt, 72,000 SYP.
+    const statement = await http()
+      .get(`/v1/customers/${state.customerId}/statement?currency=SYP`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(statement.body).toMatchObject({
+      currency: 'SYP',
+      openingBalance: '0',
+      closingBalance: '72000',
+    });
+    expect(statement.body.entries[0]).toMatchObject({
+      entryType: 'INVOICE',
+      amount: '72000',
+    });
+
+    const csv = await http()
+      .get(
+        `/v1/customers/${state.customerId}/statement?currency=SYP&format=CSV`,
+      )
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(csv.body.csv).toContain('businessDate,entryType');
+    expect(csv.body.csv).toContain('INVOICE');
+  });
+
+  it('hides the cost fields without costs:read', async () => {
+    const hidden = await http()
+      .get(`/v1/invoices/${state.invoiceId}`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(hidden.body.invoice.cogsBase).toBeNull();
+    expect(hidden.body.invoice.lines[0].unitCostBase).toBeNull();
+    // The prices are not costs: the money the customer sees stays.
+    expect(hidden.body.invoice.lines[0].unitPrice).toBe('12000');
+
+    const list = await http()
+      .get(`/v1/invoices?customerId=${state.customerId}`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(list.body.invoices[0].cogsBase).toBeNull();
+    expect(list.body.invoices[0].lines[0].unitCostBase).toBeNull();
+
+    const visible = await http()
+      .get(`/v1/invoices/${state.invoiceId}`)
+      .set('authorization', `Bearer ${adminToken}`)
+      .expect(200);
+    expect(visible.body.invoice.cogsBase).toBe('48000');
+    expect(visible.body.invoice.lines[0].unitCostBase).toBe('8000');
+  });
+});

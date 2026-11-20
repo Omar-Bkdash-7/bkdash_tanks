@@ -74,6 +74,17 @@ export const SALES_RETURNS_MONITOR_RPC = 'sales.returns.monitor';
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
 
+/**
+ * JWT permission claims the gateway forwards when the answer carries costs
+ * (M4.11). Sales shapes the answer — `cogsBase` and every line's
+ * `unitCostBase` become null without `costs:read` — exactly as inventory does
+ * for a balance (ADR-025): one rule, in the service that owns the numbers.
+ */
+const permissionsField = z
+  .array(z.string().min(1).max(120))
+  .max(64)
+  .optional();
+
 /** `customers.code` and `price_lists.code`. */
 const codeSchema = z
   .string()
@@ -1020,6 +1031,7 @@ export type InvoiceSnapshot = z.infer<typeof invoiceSnapshotSchema>;
 export const invoiceCreateMessageSchema = z
   .object({
     actor: actorField,
+    permissions: permissionsField,
     orderId: z.uuid().optional(),
     customerId: z.uuid().optional(),
     customerName: z.string().trim().min(1).max(160).optional(),
@@ -1072,7 +1084,11 @@ export type InvoiceCreateResponse = z.infer<typeof invoiceCreateResponseSchema>;
 
 /** `customerId` is the same hard scope as on an order (M4.4). */
 export const invoiceGetMessageSchema = z
-  .object({ invoiceId: z.uuid(), customerId: z.uuid().optional() })
+  .object({
+    invoiceId: z.uuid(),
+    customerId: z.uuid().optional(),
+    permissions: permissionsField,
+  })
   .strict();
 
 export type InvoiceGetMessage = z.infer<typeof invoiceGetMessageSchema>;
@@ -1086,6 +1102,7 @@ export type InvoiceGetResponse = z.infer<typeof invoiceGetResponseSchema>;
 
 export const invoicesListMessageSchema = z
   .object({
+    permissions: permissionsField,
     customerId: z.uuid().optional(),
     orderId: z.uuid().optional(),
     status: invoiceStatusSchema.optional(),
@@ -1119,6 +1136,7 @@ export type InvoicesListResponse = z.infer<typeof invoicesListResponseSchema>;
 export const invoiceConfirmMessageSchema = z
   .object({
     actor: actorField,
+    permissions: permissionsField,
     invoiceId: z.uuid(),
     idempotencyKey: idempotencyKeySchema,
     overrideCredit: z.boolean().optional(),
@@ -1472,6 +1490,7 @@ export function parseSalesPaymentsListMessage(
 export const cashSaleCreateMessageSchema = z
   .object({
     actor: actorField,
+    permissions: permissionsField,
     customerId: z.uuid(),
     customerName: z.string().trim().min(1).max(160).optional(),
     customerPhone: z.string().trim().min(6).max(20).optional(),
@@ -1594,6 +1613,7 @@ export type ReturnCondition = z.infer<typeof returnConditionSchema>;
 export const salesInvoiceCancelMessageSchema = z
   .object({
     actor: actorField,
+    permissions: permissionsField,
     invoiceId: z.uuid(),
     reason: z.string().trim().max(4_000).optional(),
     expectedVersion: z.int().min(1).optional(),

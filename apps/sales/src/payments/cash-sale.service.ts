@@ -103,6 +103,8 @@ export class CashSaleService {
   ): Promise<{ response: CashSaleCreateResponse; invoiceWritten: boolean }> {
     const invoiceResult = await this.invoices.create({
       actor: message.actor,
+      // The same cost visibility the caller asked for travels to both halves.
+      permissions: message.permissions,
       customerId: message.customerId,
       ...(message.customerName === undefined
         ? {}
@@ -127,6 +129,7 @@ export class CashSaleService {
 
     const confirmed = await this.invoices.confirm({
       actor: message.actor,
+      permissions: message.permissions,
       invoiceId: invoice.invoiceId,
       idempotencyKey: derivedKey('cash', message.idempotencyKey),
     });
