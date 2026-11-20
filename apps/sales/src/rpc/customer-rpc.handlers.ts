@@ -1,4 +1,5 @@
 import {
+  customerMeMessageSchema,
   parseCustomerApproveMessage,
   parseCustomerCreateMessage,
   parseCustomerGetMessage,
@@ -8,6 +9,7 @@ import {
   type CustomerApproveResponse,
   type CustomerCreateResponse,
   type CustomerGetResponse,
+  type CustomerMeResponse,
   type CustomerMergeResponse,
   type CustomersListResponse,
   type CustomerUpdateResponse,
@@ -36,6 +38,10 @@ export class CustomerRpcHandlers {
 
   async handleGet(raw: unknown): Promise<CustomerGetResponse> {
     return this.customers.get(parseCustomerGetMessage(raw));
+  }
+
+  async handleMe(raw: unknown): Promise<CustomerMeResponse> {
+    return this.customers.me(customerMeMessageSchema.parse(raw));
   }
 
   async handleList(raw: unknown): Promise<CustomersListResponse> {

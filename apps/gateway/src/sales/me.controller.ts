@@ -1,0 +1,431 @@
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Param,
+  Post,
+  Query,
+  UnauthorizedException,
+} from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { z } from 'zod';
+import {
+  INVENTORY_AVAILABILITY_CHECK_RPC,
+  SALES_CATALOG_ITEMS_RPC,
+  SALES_CUSTOMERS_ME_RPC,
+  SALES_CUSTOMERS_STATEMENT_RPC,
+  SALES_ORDERS_CREATE_RPC,
+  SALES_ORDERS_GET_RPC,
+  SALES_ORDERS_LIST_RPC,
+  availabilityCheckMessageSchema,
+  availabilityCheckResponseSchema,
+  catalogItemsMessageSchema,
+  catalogItemsResponseSchema,
+  customerMeMessageSchema,
+  customerMeResponseSchema,
+  orderCreateMessageSchema,
+  orderCreateResponseSchema,
+  orderGetMessageSchema,
+  orderGetResponseSchema,
+  orderStatusSchema,
+  ordersListMessageSchema,
+  ordersListResponseSchema,
+  salesStatementFormatSchema,
+  salesStatementMessageSchema,
+  salesStatementResponseSchema,
+  salesCurrencySchema,
+  type AccessTokenClaims,
+  type AvailabilityCheckResponse,
+  type CatalogItem,
+  type CatalogItemsResponse,
+  type CatalogItemsMessage,
+  type CustomerMeMessage,
+  type CustomerMeResponse,
+  type CustomerSnapshot,
+  type OrderCreateMessage,
+  type OrderCreateResponse,
+  type OrderGetMessage,
+  type OrderGetResponse,
+  type OrderSnapshot,
+  type OrdersListMessage,
+  type OrdersListResponse,
+  type SalesStatementMessage,
+  type SalesStatementResponse,
+} from '@bkdash/contracts';
+import { CurrentUser } from '../auth/current-user.decorator.js';
+import { assertClaim } from '../auth/claim-checks.js';
+import { DOMAIN_RPC } from '../tokens.js';
+import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { actorOf } from '../identity/identity.request-context.js';
+import { throwRefusal } from '../http/refusals.js';
+import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { statementQuerySchema } from './customers.controller.js';
+
+/**
+ * The customer app (M4.11): `/v1/me/*`.
+ *
+ * Every route starts by asking sales who the token belongs to
+ * (`sales.customers.me` with the token's `sub`). That is the whole isolation
+ * design: the routes take no customer id, no document id belonging to anybody
+ * else, and no query that could name another account — the scope is resolved
+ * once, from the session, and everything below it uses that one id. A foreign
+ * order asked for by id is `not_found`, never `forbidden` (the service's hard
+ * scope, and the difference leaks nothing about who owns it).
+ *
+ * `/catalog` is the one place the gateway joins two services (ADR-057): prices
+ * come from sales (the customer's price list) and availability from inventory
+ * (the balance). Neither may copy the other's numbers, so the join happens at
+ * the edge, in the answer only.
+ *
+ * No permission is required beyond being signed in: a customer account holds
+ * `sales:*` for nothing, and the scope — not a claim — is what keeps its
+ * documents its own.
+ */
+
+const orderIdSchema = z.uuid();
+
+export const meCatalogQuerySchema = z
+  .object({
+    currency: salesCurrencySchema.optional(),
+    search: z.string().trim().min(1).max(120).optional(),
+    limit: z.coerce.number().int().min(1).max(200).default(100),
+    offset: z.coerce.number().int().min(0).default(0),
+  })
+  .strict();
+
+export const meOrdersQuerySchema = z
+  .object({
+    status: orderStatusSchema.optional(),
+    search: z.string().trim().min(1).max(120).optional(),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+    offset: z.coerce.number().int().min(0).default(0),
+  })
+  .strict();
+
+const createOrderBodySchema = orderCreateMessageSchema.omit({
+  actor: true,
+  source: true,
+  customerId: true,
+});
+
+const ORDER_EXAMPLE = {
+  currency: 'SYP',
+  deliveryMethod: 'PICKUP',
+  lines: [{ itemId: '018f0000-0000-7cc2-9d3e-0000000000a1', quantity: '3' }],
+};
+
+@ApiTags('me')
+@ApiBearerAuth('authAccessToken')
+@Controller('me')
+export class MeController {
+  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+
+  /** The customer behind the token; `not_found` when none is linked (M4.3). */
+  private async account(
+    claims: AccessTokenClaims | undefined,
+  ): Promise<CustomerSnapshot> {
+    if (claims === undefined) {
+      throw new UnauthorizedException('a signed-in customer is required');
+    }
+    const payload: CustomerMeMessage = { userId: claims.sub };
+    const response = await this.rpc.call<CustomerMeResponse>({
+      queue: SALES_CUSTOMERS_ME_RPC,
+      request: customerMeMessageSchema,
+      payload,
+      response: customerMeResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal('not_found', 'no customer account is linked to this user');
+    }
+    return response.customer;
+  }
+
+  /**
+   * Availability for the catalog's items, asked of inventory at ONE unit: the
+   * catalog answers "is there any", not "is there enough" — the quantity is
+   * only known once the customer picks one, and inventory decides then.
+   *
+   * An item inventory no longer knows (archived, or from another database) is
+   * answered as no availability instead of failing the whole catalog: one
+   * stale price row must not hide the rest of the list.
+   */
+  private async availabilityOf(
+    items: CatalogItem[],
+  ): Promise<
+    Map<string, { onHand: string; reserved: string; available: string }>
+  > {
+    if (items.length === 0) {
+      return new Map();
+    }
+    const response = await this.rpc.call<AvailabilityCheckResponse>({
+      queue: INVENTORY_AVAILABILITY_CHECK_RPC,
+      request: availabilityCheckMessageSchema,
+      payload: {
+        lines: items.map((item) => ({ itemId: item.itemId, quantity: '1' })),
+      },
+      response: availabilityCheckResponseSchema,
+    });
+    if (!response.ok) {
+      return new Map();
+    }
+    return new Map(
+      response.lines.map((line) => [
+        line.itemId,
+        {
+          onHand: line.onHand,
+          reserved: line.reserved,
+          available: line.available,
+        },
+      ]),
+    );
+  }
+
+  @Get('catalog')
+  @ApiOperation({
+    summary: "The customer's own catalog: their prices, and what is in stock",
+    description:
+      'Items of the customer’s price list (or the default one), one row per ' +
+      'item with its quantity tiers, joined with inventory’s availability at ' +
+      'one unit. Nothing here can name another customer’s list.',
+  })
+  @ApiQuery({
+    name: 'currency',
+    required: false,
+    example: 'SYP',
+    description: 'Only rows of this currency.',
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Matches the SKU or the name.',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 200, default: 100 },
+  })
+  @ApiQuery({
+    name: 'offset',
+    required: false,
+    schema: { type: 'integer', minimum: 0, default: 0 },
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'The catalog: { customerId, priceListId, priceListCode, items, total, ' +
+      'limit, offset }, each item carrying `availability` (onHand, reserved, ' +
+      'available)',
+  })
+  @ApiResponse({ status: 404, description: 'No customer account for this user' })
+  @ApiResponse({ status: 422, description: 'no_price_list' })
+  @ApiResponse({ status: 502, description: 'A service did not answer' })
+  async catalog(
+    @Query(new ZodValidationPipe(meCatalogQuerySchema))
+    query: z.infer<typeof meCatalogQuerySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{
+    customerId: string;
+    priceListId: string | null;
+    priceListCode: string | null;
+    items: Array<
+      CatalogItem & {
+        availability: {
+          onHand: string;
+          reserved: string;
+          available: string;
+        } | null;
+      }
+    >;
+    total: number;
+    limit: number;
+    offset: number;
+  }> {
+    const customer = await this.account(claims);
+    const payload: CatalogItemsMessage = {
+      ...query,
+      customerId: customer.customerId,
+    };
+    const catalog = await this.rpc.call<CatalogItemsResponse>({
+      queue: SALES_CATALOG_ITEMS_RPC,
+      request: catalogItemsMessageSchema,
+      payload,
+      response: catalogItemsResponseSchema,
+    });
+    if (!catalog.ok) {
+      throwRefusal(catalog.reason);
+    }
+    const availability = await this.availabilityOf(catalog.items);
+    return {
+      customerId: catalog.customerId,
+      priceListId: catalog.priceListId,
+      priceListCode: catalog.priceListCode,
+      items: catalog.items.map((item) => ({
+        ...item,
+        availability: availability.get(item.itemId) ?? null,
+      })),
+      total: catalog.total,
+      limit: catalog.limit,
+      offset: catalog.offset,
+    };
+  }
+
+  @Get('orders')
+  @ApiOperation({
+    summary: "This customer's orders",
+    description: 'Always scoped to the session’s customer, never to a query.',
+  })
+  @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+  })
+  @ApiQuery({
+    name: 'offset',
+    required: false,
+    schema: { type: 'integer', minimum: 0, default: 0 },
+  })
+  @ApiResponse({ status: 200, description: 'The page of this customer’s orders' })
+  @ApiResponse({ status: 404, description: 'No customer account for this user' })
+  async orders(
+    @Query(new ZodValidationPipe(meOrdersQuerySchema))
+    query: z.infer<typeof meOrdersQuerySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<Omit<OrdersListResponse, 'ok'>> {
+    const customer = await this.account(claims);
+    const payload: OrdersListMessage = {
+      ...query,
+      customerId: customer.customerId,
+    };
+    return this.rpc.call<OrdersListResponse>({
+      queue: SALES_ORDERS_LIST_RPC,
+      request: ordersListMessageSchema,
+      payload,
+      response: ordersListResponseSchema,
+    });
+  }
+
+  @Post('orders')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Place an order: it starts REQUESTED and staff are alerted',
+    description:
+      'The source is the gateway’s (CUSTOMER_APP) and the customer is the ' +
+      'session’s. A manual unitPrice is refused: the catalog prices the line.',
+  })
+  @ApiBody({
+    schema: { type: 'object' },
+    examples: { pickup: { summary: 'Three cartons', value: ORDER_EXAMPLE } },
+  })
+  @ApiResponse({ status: 201, description: 'The REQUESTED order' })
+  @ApiResponse({ status: 403, description: 'A manual price without its claim' })
+  @ApiResponse({ status: 422, description: 'Unknown item, no price or bad money' })
+  async createOrder(
+    @Body(new ZodValidationPipe(createOrderBodySchema))
+    body: z.infer<typeof createOrderBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ order: OrderSnapshot }> {
+    const customer = await this.account(claims);
+    if (body.lines.some((line) => line.unitPrice !== undefined)) {
+      assertClaim(claims, 'sales:override-price', 'a manual line price');
+    }
+    const payload: OrderCreateMessage = {
+      ...body,
+      source: 'CUSTOMER_APP',
+      customerId: customer.customerId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<OrderCreateResponse>({
+      queue: SALES_ORDERS_CREATE_RPC,
+      request: orderCreateMessageSchema,
+      payload,
+      response: orderCreateResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { order: response.order };
+  }
+
+  @Get('orders/:orderId')
+  @ApiParam({ name: 'orderId', format: 'uuid' })
+  @ApiOperation({
+    summary: "One of this customer's orders",
+    description: 'Another customer’s order id is 404: the scope is `not_found`.',
+  })
+  @ApiResponse({ status: 200, description: 'The order with its lines' })
+  @ApiResponse({ status: 404, description: 'not_found (or not this customer’s)' })
+  async order(
+    @Param('orderId', new ZodValidationPipe(orderIdSchema)) orderId: string,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ order: OrderSnapshot }> {
+    const customer = await this.account(claims);
+    const payload: OrderGetMessage = {
+      orderId,
+      customerId: customer.customerId,
+    };
+    const response = await this.rpc.call<OrderGetResponse>({
+      queue: SALES_ORDERS_GET_RPC,
+      request: orderGetMessageSchema,
+      payload,
+      response: orderGetResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { order: response.order };
+  }
+
+  @Get('statement')
+  @ApiOperation({
+    summary: "This customer's statement in one currency",
+    description:
+      'openingBalance + the window entries = closingBalance; format=CSV also ' +
+      'returns the rendered document.',
+  })
+  @ApiQuery({ name: 'currency', required: true, example: 'SYP' })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: salesStatementFormatSchema.options,
+    description: 'JSON (default) or CSV.',
+  })
+  @ApiResponse({ status: 200, description: 'The statement' })
+  @ApiResponse({ status: 404, description: 'No customer account for this user' })
+  @ApiResponse({ status: 422, description: 'invalid_currency' })
+  async statement(
+    @Query(new ZodValidationPipe(statementQuerySchema))
+    query: z.infer<typeof statementQuerySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<SalesStatementResponse & { ok: true }> {
+    const customer = await this.account(claims);
+    const payload: SalesStatementMessage = {
+      ...query,
+      customerId: customer.customerId,
+    };
+    const response = await this.rpc.call<SalesStatementResponse>({
+      queue: SALES_CUSTOMERS_STATEMENT_RPC,
+      request: salesStatementMessageSchema,
+      payload,
+      response: salesStatementResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return response;
+  }
+}
