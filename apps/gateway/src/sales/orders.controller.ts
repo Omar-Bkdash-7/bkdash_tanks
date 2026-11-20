@@ -58,6 +58,7 @@ import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
 import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { assertClaim } from '../auth/claim-checks.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
@@ -169,6 +170,11 @@ export class OrdersController {
     body: z.infer<typeof createBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
   ): Promise<{ order: OrderSnapshot }> {
+    // A line priced by hand is `sales:override-price`, not `sales:write`: the
+    // list price is the promise, and writing over it is a separate decision.
+    if (body.lines.some((line) => line.unitPrice !== undefined)) {
+      assertClaim(claims, 'sales:override-price', 'a manual line price');
+    }
     const payload: OrderCreateMessage = {
       ...body,
       source: 'STAFF',

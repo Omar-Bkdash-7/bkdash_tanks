@@ -57,6 +57,7 @@ import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
 import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { assertClaim } from '../auth/claim-checks.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
@@ -203,6 +204,10 @@ export class InvoicesController {
     body: z.infer<typeof createBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
   ): Promise<{ invoice: InvoiceSnapshot }> {
+    // A hand-written price is `sales:override-price` (see the order route).
+    if (body.lines?.some((line) => line.unitPrice !== undefined) === true) {
+      assertClaim(claims, 'sales:override-price', 'a manual line price');
+    }
     const payload: InvoiceCreateMessage = {
       ...body,
       actor: actorOf(claims),
@@ -245,6 +250,11 @@ export class InvoicesController {
     @CurrentUser() claims: AccessTokenClaims | undefined,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ invoice: InvoiceSnapshot }> {
+    // Overruling the credit limit is its own claim, not a flag the write
+    // permission may set on its own.
+    if (body.overrideCredit === true) {
+      assertClaim(claims, 'sales:override-credit', 'overriding the credit limit');
+    }
     const payload: InvoiceConfirmMessage = {
       ...body,
       invoiceId,

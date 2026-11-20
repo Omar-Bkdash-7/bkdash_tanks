@@ -81,6 +81,7 @@ describe('gateway sales routes (e2e)', () => {
   let staffToken: string;
   let readerToken: string;
   let noSalesToken: string;
+  let overrideToken: string;
   const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 
   const state: {
@@ -270,6 +271,16 @@ describe('gateway sales routes (e2e)', () => {
       sub: '0190f0aa-0000-7000-8000-0000000000ab',
       role: 'STAFF',
       permissions: ['costs:read'],
+    });
+    overrideToken = await mint({
+      sub: '0190f0aa-0000-7000-8000-0000000000ac',
+      role: 'STAFF',
+      permissions: [
+        'sales:read',
+        'sales:write',
+        'sales:override-price',
+        'sales:override-credit',
+      ],
     });
   }, 300_000);
 
@@ -672,5 +683,94 @@ describe('gateway sales routes (e2e)', () => {
       return salesReturn.inventoryStatus === 'APPLIED' ? salesReturn : null;
     }, 30_000);
     expect(answered.inventoryStatus).toBe('APPLIED');
+  });
+
+  it('keeps a manual price and the credit override behind their own claims', async () => {
+    // `sales:write` creates documents; it does not price them by hand.
+    const manualLine = {
+      itemId: state.itemId,
+      quantity: '1',
+      unitPrice: '9999',
+    };
+    const orderBody = {
+      customerId: state.customerId,
+      currency: 'SYP',
+      deliveryMethod: 'PICKUP',
+      lines: [manualLine],
+    };
+
+    const refusedOrder = await http()
+      .post('/v1/orders')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send(orderBody);
+    expect(refusedOrder.status).toBe(403);
+    expect(JSON.stringify(refusedOrder.body)).toContain('sales:override-price');
+
+    const pricedOrder = await http()
+      .post('/v1/orders')
+      .set('authorization', `Bearer ${overrideToken}`)
+      .send(orderBody)
+      .expect(201);
+    expect(pricedOrder.body.order.lines[0]).toMatchObject({ unitPrice: '9999' });
+
+    // The same rule on a direct invoice, where the line is the document's.
+    const invoiceBody = {
+      customerId: state.customerId,
+      currency: 'SYP',
+      deliveryMethod: 'PICKUP',
+      lines: [manualLine],
+    };
+    const refusedInvoice = await http()
+      .post('/v1/invoices')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send(invoiceBody);
+    expect(refusedInvoice.status).toBe(403);
+    expect(JSON.stringify(refusedInvoice.body)).toContain('sales:override-price');
+
+    const pricedInvoice = await http()
+      .post('/v1/invoices')
+      .set('authorization', `Bearer ${overrideToken}`)
+      .send(invoiceBody)
+      .expect(201);
+    expect(pricedInvoice.body.invoice.lines[0]).toMatchObject({ unitPrice: '9999' });
+    const invoiceId = pricedInvoice.body.invoice.invoiceId as string;
+
+    // And the credit override: a flag only `sales:override-credit` may raise.
+    const refusedConfirm = await http()
+      .post(`/v1/invoices/${invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .set('idempotency-key', 'e2e-override-credit-1')
+      .send({ overrideCredit: true });
+    expect(refusedConfirm.status).toBe(403);
+    expect(JSON.stringify(refusedConfirm.body)).toContain('sales:override-credit');
+
+    const acceptedConfirm = await http()
+      .post(`/v1/invoices/${invoiceId}/confirm`)
+      .set('authorization', `Bearer ${overrideToken}`)
+      .set('idempotency-key', 'e2e-override-credit-1')
+      .send({ overrideCredit: true })
+      .expect(200);
+    expect(acceptedConfirm.body.invoice.status).toBe('CONFIRMING');
+
+    // The claim is asked for by the BODY, so an ordinary write still passes
+    // without it: no confirmation that overrides nothing is refused.
+    const plain = await http()
+      .post('/v1/invoices')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        customerId: state.customerId,
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1' }],
+      })
+      .expect(201);
+    const plainConfirm = await http()
+      .post(`/v1/invoices/${plain.body.invoice.invoiceId}/confirm`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .set('idempotency-key', 'e2e-plain-confirm-1')
+      .send({});
+    // 200, or inventory's account of the stock: what matters is that the
+    // gateway itself did not refuse a write the caller may perform.
+    expect(plainConfirm.status).not.toBe(403);
   });
 });
