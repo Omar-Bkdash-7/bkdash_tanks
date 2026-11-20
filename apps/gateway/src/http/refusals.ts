@@ -44,6 +44,7 @@ const UNPROCESSABLE = new Set([
   'allocation_exceeds_payment',
   'invalid_movement',
   'insufficient_stock',
+  'nothing_to_restock',
 ]);
 
 export function throwRefusal(reason: string, message?: string): never {

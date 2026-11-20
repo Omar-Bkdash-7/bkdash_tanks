@@ -34,6 +34,7 @@ import { StockAdjustmentsController } from './inventory/stock-adjustments.contro
 import { SuppliersController } from './procurement/suppliers.controller.js';
 import { PurchaseInvoicesController } from './procurement/purchase-invoices.controller.js';
 import { SupplierPaymentsController } from './procurement/supplier-payments.controller.js';
+import { ReturnsController } from './sales/returns.controller.js';
 import {
   BomsController,
   EquipmentController,
@@ -183,6 +184,7 @@ export class AppModule implements NestModule {
         SuppliersController,
         PurchaseInvoicesController,
         SupplierPaymentsController,
+        ReturnsController,
         EquipmentController,
         BomsController,
         ProductionRunsController,
