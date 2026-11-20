@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { SignJWT } from 'jose';
+import amqp from 'amqplib';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -14,6 +15,11 @@ import {
   createLogger,
   type AppConfig,
 } from '@bkdash/common';
+import {
+  INVENTORY_MOVEMENTS_REJECTED_EVENT,
+  makeEventEnvelope,
+} from '@bkdash/contracts';
+import { EventPublisher } from '@bkdash/messaging';
 import { configureMoney } from '@bkdash/money';
 import {
   startPostgres,
@@ -74,6 +80,7 @@ describe('gateway sales routes (e2e)', () => {
   let adminToken: string;
   let staffToken: string;
   let readerToken: string;
+  let noSalesToken: string;
   const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 
   const state: {
@@ -82,12 +89,14 @@ describe('gateway sales routes (e2e)', () => {
     customerId: string;
     orderId: string;
     invoiceId: string;
+    returnId: string;
   } = {
     itemId: '',
     priceListId: '',
     customerId: '',
     orderId: '',
     invoiceId: '',
+    returnId: '',
   };
 
   const http = () => request(gateway.getHttpServer());
@@ -257,6 +266,11 @@ describe('gateway sales routes (e2e)', () => {
       role: 'STAFF',
       permissions: ['sales:read'],
     });
+    noSalesToken = await mint({
+      sub: '0190f0aa-0000-7000-8000-0000000000ab',
+      role: 'STAFF',
+      permissions: ['costs:read'],
+    });
   }, 300_000);
 
   afterAll(async () => {
@@ -284,6 +298,7 @@ describe('gateway sales routes (e2e)', () => {
       '/v1/invoices/{invoiceId}/confirm',
       '/v1/payments',
       '/v1/returns',
+      '/v1/returns/{returnId}',
       '/v1/returns/{returnId}/retry',
     ]) {
       expect(paths[route], route).toBeDefined();
@@ -492,5 +507,170 @@ describe('gateway sales routes (e2e)', () => {
       .expect(200);
     expect(visible.body.invoice.cogsBase).toBe('48000');
     expect(visible.body.invoice.lines[0].unitCostBase).toBe('8000');
+  });
+
+  it('lists and reads a return for the retry screen', async () => {
+    const invoice = await http()
+      .get(`/v1/invoices/${state.invoiceId}`)
+      .set('authorization', `Bearer ${adminToken}`)
+      .expect(200);
+    const invoiceLineId = invoice.body.invoice.lines[0].lineId as string;
+    const businessDate = invoice.body.invoice.businessDate as string;
+
+    const created = await http()
+      .post('/v1/returns')
+      .set('authorization', `Bearer ${staffToken}`)
+      .set('idempotency-key', 'e2e-return-1')
+      .send({
+        invoiceId: state.invoiceId,
+        reason: 'two cartons came back damaged',
+        returnDate: businessDate,
+        lines: [{ invoiceLineId, quantity: '2', condition: 'RESTOCK' }],
+      })
+      .expect(201);
+    state.returnId = created.body.salesReturn.returnId as string;
+    expect(created.body.salesReturn).toMatchObject({
+      status: 'CONFIRMED',
+      inventoryStatus: 'PENDING',
+      invoiceId: state.invoiceId,
+      customerId: state.customerId,
+      total: '24000',
+    });
+    expect(created.body.salesReturn.lines[0]).toMatchObject({
+      invoiceLineId,
+      quantity: '2',
+      condition: 'RESTOCK',
+    });
+
+    // GET /:id is how the screen follows the answer; the goods really went back.
+    const applied = await until('the restock to be applied', async () => {
+      const read = await http()
+        .get(`/v1/returns/${state.returnId}`)
+        .set('authorization', `Bearer ${readerToken}`);
+      const salesReturn = read.body.salesReturn as { inventoryStatus: string };
+      return salesReturn.inventoryStatus === 'APPLIED' ? salesReturn : null;
+    }, 30_000);
+    expect(applied).toMatchObject({ status: 'CONFIRMED', inventoryStatus: 'APPLIED' });
+
+    const listed = await http()
+      .get(`/v1/returns?invoiceId=${state.invoiceId}`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(listed.body.total).toBe(1);
+    expect(listed.body.returns[0]).toMatchObject({
+      returnId: state.returnId,
+      returnNo: created.body.salesReturn.returnNo,
+      inventoryStatus: 'APPLIED',
+    });
+
+    const filtered = await http()
+      .get('/v1/returns?status=CONFIRMED&inventoryStatus=APPLIED')
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(
+      (filtered.body.returns as Array<{ returnId: string }>).map((row) => row.returnId),
+    ).toContain(state.returnId);
+
+    // The filters are the contract's, not the caller's: an unknown state is a
+    // 400, a bad uuid is one too, and a missing return is a 404. DRAFT and
+    // CANCELLED are legal filter values (the contract has them) that no return
+    // is ever written with, so they answer an empty page rather than an error.
+    expect(
+      (await http().get('/v1/returns?status=NOPE').set('authorization', `Bearer ${readerToken}`))
+        .status,
+    ).toBe(400);
+    const drafts = await http()
+      .get(`/v1/returns?invoiceId=${state.invoiceId}&status=DRAFT`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(drafts.body.total).toBe(0);
+    expect(
+      (
+        await http()
+          .get('/v1/returns/018f0000-0000-7cc2-9d3e-0000000000ff')
+          .set('authorization', `Bearer ${readerToken}`)
+      ).status,
+    ).toBe(404);
+    expect(
+      (await http().get('/v1/returns/not-a-uuid').set('authorization', `Bearer ${readerToken}`))
+        .status,
+    ).toBe(400);
+
+    // sales:read is what opens them, on both routes.
+    expect(
+      (await http().get('/v1/returns').set('authorization', `Bearer ${noSalesToken}`)).status,
+    ).toBe(403);
+    expect(
+      (
+        await http()
+          .get(`/v1/returns/${state.returnId}`)
+          .set('authorization', `Bearer ${noSalesToken}`)
+      ).status,
+    ).toBe(403);
+  });
+
+  it('shows the return inventory refused, and the retry clears it', async () => {
+    // Inventory's refusal, on the real exchange and through the real consumer:
+    // the same `inventory.movements-rejected.v1` the service publishes when the
+    // goods cannot go back. Sales keeps the credit and marks the restock FAILED.
+    const connection = await amqp.connect(rabbit.url);
+    const channel = await connection.createConfirmChannel();
+    try {
+      const publisher = new EventPublisher({ channel });
+      await publisher.publish(
+        makeEventEnvelope({
+          type: INVENTORY_MOVEMENTS_REJECTED_EVENT,
+          version: 1,
+          producer: 'inventory',
+          occurredAt: new Date().toISOString(),
+          correlationId: 'e2e-return-rejection-1',
+          actor: {},
+          data: {
+            sourceType: 'SALES_RETURN',
+            sourceId: state.returnId,
+            reasons: [{ itemId: state.itemId, requested: '2', available: '0' }],
+          },
+        }),
+      );
+      await publisher.flush();
+    } finally {
+      await channel.close();
+      await connection.close();
+    }
+
+    const failed = await until('the return to be marked FAILED', async () => {
+      const read = await http()
+        .get(`/v1/returns/${state.returnId}`)
+        .set('authorization', `Bearer ${readerToken}`);
+      const salesReturn = read.body.salesReturn as { inventoryStatus: string };
+      return salesReturn.inventoryStatus === 'FAILED' ? salesReturn : null;
+    }, 30_000);
+    expect(failed).toMatchObject({ status: 'CONFIRMED', inventoryStatus: 'FAILED' });
+
+    // The screen's own query: what is failing, so it can offer the retry.
+    const failedList = await http()
+      .get('/v1/returns?inventoryStatus=FAILED')
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(
+      (failedList.body.returns as Array<{ returnId: string }>).map((row) => row.returnId),
+    ).toContain(state.returnId);
+
+    const retried = await http()
+      .post(`/v1/returns/${state.returnId}/retry`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .expect(200);
+    expect(retried.body.salesReturn.inventoryStatus).toBe('PENDING');
+
+    // The replay finds the movements the first attempt wrote and answers from
+    // the ledger, so the screen ends in APPLIED without moving the goods twice.
+    const answered = await until('the retry to be answered', async () => {
+      const read = await http()
+        .get(`/v1/returns/${state.returnId}`)
+        .set('authorization', `Bearer ${readerToken}`);
+      const salesReturn = read.body.salesReturn as { inventoryStatus: string };
+      return salesReturn.inventoryStatus === 'APPLIED' ? salesReturn : null;
+    }, 30_000);
+    expect(answered.inventoryStatus).toBe('APPLIED');
   });
 });

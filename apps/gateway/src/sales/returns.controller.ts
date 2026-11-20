@@ -15,6 +15,8 @@ import {
   ApiBody,
   ApiHeader,
   ApiOperation,
+  ApiParam,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -111,7 +113,59 @@ export class ReturnsController {
 
   @Get()
   @RequirePermissions('sales:read')
-  @ApiOperation({ summary: 'List returns, newest first' })
+  @ApiOperation({
+    summary: 'List returns, newest first',
+    description:
+      'The retry screen asks for `inventoryStatus=FAILED`: those are the ' +
+      'returns whose restock inventory refused, and `POST /:id/retry` is ' +
+      'theirs. A PENDING row is one nobody answered yet — the monitor\'s job, ' +
+      'not a person\'s.',
+  })
+  @ApiQuery({ name: 'customerId', required: false, format: 'uuid' })
+  @ApiQuery({ name: 'invoiceId', required: false, format: 'uuid' })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: ['DRAFT', 'CONFIRMED', 'CANCELLED'],
+    description: 'A return is written CONFIRMED; the other two are in the contract.',
+  })
+  @ApiQuery({
+    name: 'inventoryStatus',
+    required: false,
+    enum: ['NOT_REQUIRED', 'PENDING', 'APPLIED', 'FAILED'],
+    description:
+      'NOT_REQUIRED: every line was SCRAP, so nothing was asked of inventory. ' +
+      'FAILED: the restock was refused and can be retried.',
+  })
+  @ApiQuery({
+    name: 'from',
+    required: false,
+    example: '2026-04-01',
+    description: 'returnDate on or after this business date (inclusive).',
+  })
+  @ApiQuery({
+    name: 'to',
+    required: false,
+    example: '2026-04-30',
+    description: 'returnDate on or before this business date (inclusive).',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+  })
+  @ApiQuery({
+    name: 'offset',
+    required: false,
+    schema: { type: 'integer', minimum: 0, default: 0 },
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The page: { returns, total, limit, offset }, newest first',
+  })
+  @ApiResponse({ status: 400, description: 'Unknown status, bad uuid or bad page' })
+  @ApiResponse({ status: 502, description: 'The sales service did not answer' })
+  @ApiResponse({ status: 503, description: 'No broker connection' })
   async list(
     @Query(new ZodValidationPipe(returnsListQuerySchema))
     query: z.infer<typeof returnsListQuerySchema>,
@@ -127,7 +181,22 @@ export class ReturnsController {
 
   @Get(':returnId')
   @RequirePermissions('sales:read')
-  @ApiOperation({ summary: 'One return with its lines' })
+  @ApiParam({ name: 'returnId', format: 'uuid' })
+  @ApiOperation({
+    summary: 'One return with its lines and its inventory state',
+    description:
+      'What the retry screen renders: `status` (the document), ' +
+      '`inventoryStatus` (whether the goods went back), the lines that were ' +
+      'returned and `version` for the next write.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The return, the same shape the list carries',
+  })
+  @ApiResponse({ status: 400, description: 'returnId is not a uuid' })
+  @ApiResponse({ status: 404, description: 'No such return' })
+  @ApiResponse({ status: 502, description: 'The sales service did not answer' })
+  @ApiResponse({ status: 503, description: 'No broker connection' })
   async get(
     @Param('returnId', new ZodValidationPipe(returnIdSchema))
     returnId: string,
