@@ -314,4 +314,55 @@ describe('sales cancellation and returns in inventory (integration)', () => {
     expect(await movementsOf('SALES_RETURN', returnId)).toHaveLength(1);
     expect((await balanceOf(itemId)).onHand.toString()).toBe('7');
   });
+
+  it('answers a republished return from the ledger without moving the goods', async () => {
+    const itemId = await createItem('5', '1000');
+    const returnId = nextId('e');
+    const lineId = nextId('b');
+    const invoiceId = nextId('d');
+
+    await apply(
+      returnEnvelope({
+        returnId,
+        invoiceId,
+        lines: [{ lineId, itemId, quantity: '2', condition: 'RESTOCK' }],
+      }),
+    );
+    // M4.9.1's retry: a new event id, the same return.
+    await apply(
+      returnEnvelope({
+        returnId,
+        invoiceId,
+        lines: [{ lineId, itemId, quantity: '2', condition: 'RESTOCK' }],
+      }),
+    );
+
+    expect(await movementsOf('SALES_RETURN', returnId)).toHaveLength(1);
+    expect((await balanceOf(itemId)).onHand.toString()).toBe('7');
+
+    // The reply is repeated from the ledger, so sales can settle on APPLIED
+    // instead of waiting for an answer that will never come.
+    const replies = await prisma.outboxEvent.findMany({
+      where: {
+        aggregateId: returnId,
+        type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
+      },
+      orderBy: { occurredAt: 'asc' },
+    });
+    expect(replies).toHaveLength(2);
+    expect(replies[1]?.payload).toMatchObject({
+      sourceType: 'SALES_RETURN',
+      sourceId: returnId,
+      totalValueBase: '2000',
+      lines: [
+        {
+          lineId,
+          itemId,
+          quantity: '2',
+          unitCostBase: '1000',
+          valueBase: '2000',
+        },
+      ],
+    });
+  });
 });

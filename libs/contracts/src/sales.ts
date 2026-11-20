@@ -66,6 +66,8 @@ export const SALES_INVOICES_CANCEL_RPC = 'sales.invoices.cancel';
 export const SALES_RETURNS_CREATE_RPC = 'sales.returns.create';
 export const SALES_RETURNS_GET_RPC = 'sales.returns.get';
 export const SALES_RETURNS_LIST_RPC = 'sales.returns.list';
+/** Republishing the restock of a return inventory refused (M4.9.1). */
+export const SALES_RETURNS_RETRY_RPC = 'sales.returns.retry';
 
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
@@ -1790,6 +1792,42 @@ export function parseSalesReturnsListMessage(
   value: unknown,
 ): SalesReturnsListMessage {
   return salesReturnsListMessageSchema.parse(value);
+}
+
+/**
+ * M4.9.1: republish the restock of a return whose inventory answer was a
+ * rejection (`inventoryStatus = FAILED`). The move is safe to repeat: the
+ * movement key is `SALES_RETURN:{returnId}:{lineId}:1`, so a second event
+ * carrying the same document cannot move the goods twice.
+ */
+export const salesReturnRetryMessageSchema = z
+  .object({ actor: actorField, returnId: z.uuid() })
+  .strict();
+
+export type SalesReturnRetryMessage = z.infer<
+  typeof salesReturnRetryMessageSchema
+>;
+
+export const salesReturnRetryResponseSchema = z.union([
+  z.object({ ok: z.literal(true), salesReturn: salesReturnSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      /** `not_failed`: nothing to retry — the return already applied, is still
+       * pending, or needs no stock at all. */
+      reason: z.enum(['not_found', 'not_failed', 'nothing_to_restock']),
+    })
+    .strict(),
+]);
+
+export type SalesReturnRetryResponse = z.infer<
+  typeof salesReturnRetryResponseSchema
+>;
+
+export function parseSalesReturnRetryMessage(
+  value: unknown,
+): SalesReturnRetryMessage {
+  return salesReturnRetryMessageSchema.parse(value);
 }
 
 /** ---------------------------------------------------------------------
