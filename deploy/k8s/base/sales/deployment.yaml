@@ -54,6 +54,23 @@ spec:
                   name: sales-db
                   key: url
                   optional: true
+
+            # --- broker (bkdash-infra): the sales queues and the outbox ---
+            # Without this URL the runner is a no-op (the brokerless boot the
+            # generated tests rely on), nobody binds `sales.*`, and every
+            # monitor run would time out with an empty queue.
+            - name: RABBITMQ_DEFAULT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-infra
+                  key: RABBITMQ_DEFAULT_USER
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-infra
+                  key: RABBITMQ_DEFAULT_PASS
+            - name: SALES_RABBITMQ_URL
+              value: "amqp://$(RABBITMQ_DEFAULT_USER):$(RABBITMQ_DEFAULT_PASS)@rabbitmq:5672"
           startupProbe:
             httpGet:
               path: /health/live
