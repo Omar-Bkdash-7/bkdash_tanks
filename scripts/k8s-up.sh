@@ -122,6 +122,19 @@ elif ! grep -q 'BOOTSTRAP_ADMIN_EMAIL' "$OVERLAY_DIR/secrets.yaml"; then
   echo "== $OVERLAY_DIR/secrets.yaml predates the milestone layer (no BOOTSTRAP_ADMIN_*)"
   echo "   regenerating it from the example"
   cp "$OVERLAY_DIR/secrets.example.yaml" "$OVERLAY_DIR/secrets.yaml"
+elif grep -q 'name: sales-db' "$OVERLAY_DIR/secrets.yaml"; then
+  # M4.12 composes the sales DATABASE_URL from bkdash-db's SALES_DB_* triple,
+  # so the example no longer carries a `sales-db` Secret. A copy that still
+  # HAS one is older than that change: it spells the sales password a second
+  # time, and re-running with it leaves the drift in place — an unused secret
+  # nobody rotates, next to the one the Deployment reads.
+  #
+  # The test is for PRESENCE, unlike the two above, because absence is now the
+  # correct state: a "no sales-db" test would regenerate this file on every
+  # run forever, discarding whatever the developer put in it.
+  echo "== $OVERLAY_DIR/secrets.yaml predates M4.12 (still carries the sales-db Secret)"
+  echo "   regenerating it from the example"
+  cp "$OVERLAY_DIR/secrets.example.yaml" "$OVERLAY_DIR/secrets.yaml"
 fi
 
 # --- 2. the cluster --------------------------------------------------------
