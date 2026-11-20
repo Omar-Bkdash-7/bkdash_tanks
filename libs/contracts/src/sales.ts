@@ -68,6 +68,8 @@ export const SALES_RETURNS_GET_RPC = 'sales.returns.get';
 export const SALES_RETURNS_LIST_RPC = 'sales.returns.list';
 /** Republishing the restock of a return inventory refused (M4.9.1). */
 export const SALES_RETURNS_RETRY_RPC = 'sales.returns.retry';
+/** The stuck-return monitor (M4.9.3), called by a CronJob. */
+export const SALES_RETURNS_MONITOR_RPC = 'sales.returns.monitor';
 
 /** The caller, recorded as `createdBy`/`updatedBy`/`updatedBy` of the item. */
 const actorField = z.object({ userId: z.uuid() }).strict();
@@ -1828,6 +1830,55 @@ export function parseSalesReturnRetryMessage(
   value: unknown,
 ): SalesReturnRetryMessage {
   return salesReturnRetryMessageSchema.parse(value);
+}
+
+/**
+ * M4.9.3: the stuck-return monitor — the invoice monitor's pattern (M4.7.2)
+ * applied to a restock whose answer never came. A return parked in `PENDING`
+ * is not a refusal (`FAILED`, which the retry route handles): it is a lost
+ * message, and the only safe cure is to ask again.
+ */
+export const salesReturnsMonitorMessageSchema = z
+  .object({
+    /** How long a return may sit in PENDING before it is republished. */
+    olderThanMinutes: z.int().min(1).max(1_440).default(15),
+    limit: z.int().min(1).max(200).default(50),
+  })
+  .strict();
+
+export type SalesReturnsMonitorMessage = z.infer<
+  typeof salesReturnsMonitorMessageSchema
+>;
+
+export const salesReturnsMonitorResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    /** The instant the window opened (now - olderThanMinutes): everything
+     * that has not been republished since is due. */
+    cutoff: z.iso.datetime({ offset: true }),
+    /** Returns that were stuck and due for a republish. */
+    examined: z.int().min(0),
+    republished: z
+      .array(
+        z
+          .object({
+            returnId: z.uuid(),
+            returnNo: z.string().min(1).max(30),
+          })
+          .strict(),
+      )
+      .max(200),
+  })
+  .strict();
+
+export type SalesReturnsMonitorResponse = z.infer<
+  typeof salesReturnsMonitorResponseSchema
+>;
+
+export function parseSalesReturnsMonitorMessage(
+  value: unknown,
+): SalesReturnsMonitorMessage {
+  return salesReturnsMonitorMessageSchema.parse(value);
 }
 
 /** ---------------------------------------------------------------------

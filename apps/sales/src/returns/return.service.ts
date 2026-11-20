@@ -13,6 +13,8 @@ import {
   type SalesReturnRetryMessage,
   type SalesReturnRetryResponse,
   type SalesReturnSnapshot,
+  type SalesReturnsMonitorMessage,
+  type SalesReturnsMonitorResponse,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
 import {
@@ -60,7 +62,9 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
  *   `inventoryStatus = FAILED` (the credit is real either way), and `retry`
  *   republishes that confirmation under a new event id. Nothing in the
  *   document changes: the movement key, not the event id, is what keeps the
- *   replay from moving the goods twice (M4.9.1).
+ *   replay from moving the goods twice (M4.9.1);
+ * - a return stuck at `PENDING` — no answer arrived at all — is the monitor's
+ *   concern (M4.9.3), not the retry's: nobody refused it, the reply was lost.
  */
 export class ReturnService {
   private readonly prisma: PrismaService;
@@ -268,6 +272,99 @@ export class ReturnService {
       return decision;
     }
     return { ok: true, salesReturn: await this.snapshot(message.returnId) };
+  }
+
+  /**
+   * M4.9.3: republish every return left `PENDING` past the window, oldest
+   * first — `sales.invoices.monitor` for the restock.
+   *
+   * The cutoff is measured from the last `CONFIRMED → CONFIRMED` history row
+   * (a retry or an earlier monitor run) and falls back to `confirmedAt`. That
+   * row is written by every republish, so it is also the throttle: a return
+   * the monitor just asked about is not asked again until the window passes.
+   */
+  async monitor(
+    message: SalesReturnsMonitorMessage,
+  ): Promise<SalesReturnsMonitorResponse> {
+    const cutoff = new Date(
+      this.now().getTime() - message.olderThanMinutes * 60_000,
+    );
+    return this.prisma.$transaction(async (tx) => {
+      const stuck = await tx.$queryRawUnsafe<
+        Array<{ id: string; return_no: string }>
+      >(
+        `SELECT r.id, r.return_no
+           FROM sales_returns r
+          WHERE r.status = 'CONFIRMED'
+            AND r.inventory_status = 'PENDING'
+            AND COALESCE(
+                  (SELECT MAX(sh.created_at)
+                     FROM status_history sh
+                    WHERE sh.entity_type = 'SalesReturn'
+                      AND sh.entity_id = r.id
+                      AND sh.from_status = 'CONFIRMED'
+                      AND sh.to_status = 'CONFIRMED'),
+                  r.confirmed_at,
+                  r.updated_at
+                ) < $1::timestamptz
+          ORDER BY COALESCE(r.confirmed_at, r.updated_at) ASC, r.id
+          LIMIT $2`,
+        cutoff.toISOString(),
+        message.limit,
+      );
+
+      const republished: SalesReturnsMonitorResponse['republished'] = [];
+      for (const row of stuck) {
+        const current = await tx.salesReturn.findUnique({
+          where: { id: row.id },
+          include: { lines: { orderBy: { id: 'asc' } } },
+        });
+        if (
+          current === null ||
+          current.status !== 'CONFIRMED' ||
+          current.inventoryStatus !== 'PENDING'
+        ) {
+          continue; // Answered (or retried) since the scan read it.
+        }
+
+        const eventId = newEventId();
+        const costOfLine = await costOfInvoiceLines(tx, current);
+        await this.outbox.add(
+          tx,
+          makeEventEnvelope({
+            id: eventId,
+            type: SALES_RETURN_CONFIRMED_EVENT,
+            version: 1,
+            producer: 'sales',
+            occurredAt: this.now().toISOString(),
+            correlationId: newEventId(),
+            actor: {},
+            data: returnConfirmedData(current, costOfLine),
+          }),
+          { aggregateType: 'SalesReturn', aggregateId: current.id },
+        );
+        // Also the throttle: the next run measures from this row.
+        await recordStatus(tx, {
+          entityType: 'SalesReturn',
+          entityId: current.id,
+          fromStatus: 'CONFIRMED',
+          toStatus: 'CONFIRMED',
+          actorId: null,
+          reason: `monitor: republished ${SALES_RETURN_CONFIRMED_EVENT} (event ${eventId})`,
+        });
+        republished.push({
+          returnId: current.id,
+          returnNo: current.returnNo,
+        });
+      }
+
+      return {
+        ok: true as const,
+        cutoff: cutoff.toISOString(),
+        examined: stuck.length,
+        republished,
+      };
+    });
   }
 
   private async confirmReturn(

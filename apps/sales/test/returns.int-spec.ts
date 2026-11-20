@@ -752,4 +752,109 @@ describe('sales returns and invoice cancellation (integration)', () => {
       ),
     ).toHaveLength(1);
   });
+
+  it('republishes a return nobody answered, oldest first and once per window', async () => {
+    const customer = await newCustomer('C-0012', 'Raqqa Supplies');
+    const invoice = await confirmedInvoice(customer, [
+      { itemId: itemAId, quantity: '6' },
+    ]);
+    const line = invoice.lines[0]!;
+
+    const createReturn = async (key: string, returnDate: string) => {
+      const created = await returns.create({
+        actor: ACTOR,
+        invoiceId: invoice.invoiceId,
+        reason: 'one came back',
+        returnDate,
+        lines: [
+          { invoiceLineId: line.lineId, quantity: '1', condition: 'RESTOCK' },
+        ],
+        idempotencyKey: key,
+      });
+      if (!created.ok) {
+        throw new Error(`create failed: ${created.reason}`);
+      }
+      return created.salesReturn;
+    };
+
+    const newer = await createReturn('monitor-newer', '2026-03-05');
+    const older = await createReturn('monitor-older', '2026-03-06');
+    // Two returns nobody answered: 40 and 20 minutes in PENDING, both past the
+    // 15-minute window.
+    for (const [returnId, minutes] of [
+      [older.returnId, '40'],
+      [newer.returnId, '20'],
+    ] as const) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE sales_returns
+            SET confirmed_at = now() - ($2 || ' minutes')::interval,
+                updated_at = now() - ($2 || ' minutes')::interval
+          WHERE id = $1::uuid`,
+        returnId,
+        minutes,
+      );
+    }
+    const fresh = await createReturn('monitor-fresh', '2026-03-07');
+
+    // Oldest first; the limit leaves the second for the next run, and the
+    // fresh return is not due at all.
+    const first = await returns.monitor({ olderThanMinutes: 15, limit: 1 });
+    expect(first.examined).toBe(1);
+    expect(first.republished).toEqual([
+      { returnId: older.returnId, returnNo: older.returnNo },
+    ]);
+    expect(
+      Math.abs(Date.parse(first.cutoff) - (Date.now() - 15 * 60_000)),
+    ).toBeLessThan(5_000);
+
+    const second = await returns.monitor({ olderThanMinutes: 15, limit: 1 });
+    expect(second.republished).toEqual([
+      { returnId: newer.returnId, returnNo: newer.returnNo },
+    ]);
+
+    // The monitor's own history row is the throttle: nothing is due again, and
+    // the fresh return is still waiting on its first answer.
+    expect(await returns.monitor({ olderThanMinutes: 15, limit: 10 })).toMatchObject(
+      { examined: 0, republished: [] },
+    );
+    expect(
+      (await prisma.salesReturn.findUniqueOrThrow({ where: { id: fresh.returnId } }))
+        .inventoryStatus,
+    ).toBe('PENDING');
+
+    // No duplication: two events, one document. The second carries exactly the
+    // first's payload, so inventory's movement key finds the goods already
+    // moved; the money and the returned quantity never moved twice.
+    const events = await eventsOf(older.returnId, SALES_RETURN_CONFIRMED_EVENT);
+    expect(events).toHaveLength(2);
+    expect(events[1]?.id).not.toBe(events[0]?.id);
+    expect(events[1]?.payload).toEqual(events[0]?.payload);
+
+    const history = await prisma.statusHistory.findMany({
+      where: { entityType: 'SalesReturn', entityId: older.returnId },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(history.map((row) => [row.fromStatus, row.toStatus])).toEqual([
+      [null, 'CONFIRMED'],
+      ['CONFIRMED', 'CONFIRMED'],
+    ]);
+    expect(history[1]?.reason).toMatch(
+      /^monitor: republished sales\.return\.confirmed\.v1 \(event /,
+    );
+    expect(history[1]?.actorId).toBeNull();
+
+    const row = await prisma.salesReturn.findUniqueOrThrow({
+      where: { id: older.returnId },
+    });
+    expect(row.inventoryStatus).toBe('PENDING');
+    // Three returns, three credits: the monitor added none.
+    expect(
+      (await ledgerOf(customer)).filter(
+        (entry) => entry.entryType === 'RETURN_CREDIT',
+      ),
+    ).toHaveLength(3);
+    expect(
+      (await invoiceRow(invoice.invoiceId)).lines[0]?.returnedQty.toString(),
+    ).toBe('3');
+  });
 });

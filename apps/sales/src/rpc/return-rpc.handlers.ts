@@ -3,10 +3,12 @@ import {
   parseSalesReturnGetMessage,
   parseSalesReturnRetryMessage,
   parseSalesReturnsListMessage,
+  parseSalesReturnsMonitorMessage,
   type SalesReturnCreateResponse,
   type SalesReturnGetResponse,
   type SalesReturnRetryResponse,
   type SalesReturnsListResponse,
+  type SalesReturnsMonitorResponse,
 } from '@bkdash/contracts';
 import type { ReturnService } from '../returns/return.service.js';
 
@@ -33,5 +35,10 @@ export class ReturnRpcHandlers {
   /** M4.9.1: the retry screen republishes a return whose restock FAILED. */
   async handleRetry(raw: unknown): Promise<SalesReturnRetryResponse> {
     return this.returns.retry(parseSalesReturnRetryMessage(raw));
+  }
+
+  /** M4.9.3: the stuck-return monitor, called by a CronJob. */
+  async handleMonitor(raw: unknown): Promise<SalesReturnsMonitorResponse> {
+    return this.returns.monitor(parseSalesReturnsMonitorMessage(raw));
   }
 }
