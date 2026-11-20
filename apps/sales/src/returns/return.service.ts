@@ -9,6 +9,9 @@ import {
   type SalesReturnGetResponse,
   type SalesReturnsListMessage,
   type SalesReturnsListResponse,
+  type SalesReturnConfirmedData,
+  type SalesReturnRetryMessage,
+  type SalesReturnRetryResponse,
   type SalesReturnSnapshot,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
@@ -52,7 +55,12 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
  * - `RESTOCK` lines go back to stock through `sales.return.confirmed` and the
  *   inventory handler; a return whose lines are all `SCRAP` needs no inventory
  *   answer, so its `inventoryStatus` is `NOT_REQUIRED`. Restocking at the
- *   invoice line's cost keeps the goods' value where it was when they left.
+ *   invoice line's cost keeps the goods' value where it was when they left;
+ * - a return whose restock inventory refused stays `CONFIRMED` with
+ *   `inventoryStatus = FAILED` (the credit is real either way), and `retry`
+ *   republishes that confirmation under a new event id. Nothing in the
+ *   document changes: the movement key, not the event id, is what keeps the
+ *   replay from moving the goods twice (M4.9.1).
  */
 export class ReturnService {
   private readonly prisma: PrismaService;
@@ -189,6 +197,77 @@ export class ReturnService {
       limit: message.limit,
       offset: message.offset,
     };
+  }
+
+  /**
+   * M4.9.1: republish the confirmation of a return whose restock FAILED — the
+   * procurement retry (M2.8), on a return. The row lock makes two retries one
+   * after the other; the first moves the status to PENDING, so the second sees
+   * something that is not FAILED and answers `not_failed` instead of
+   * publishing a third event.
+   */
+  async retry(
+    message: SalesReturnRetryMessage,
+  ): Promise<SalesReturnRetryResponse> {
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+        'SELECT id FROM sales_returns WHERE id = $1::uuid FOR UPDATE',
+        message.returnId,
+      );
+      if (locked[0] === undefined) {
+        return { ok: false as const, reason: 'not_found' as const };
+      }
+      const row = await tx.salesReturn.findUniqueOrThrow({
+        where: { id: message.returnId },
+        include: { lines: { orderBy: { id: 'asc' } } },
+      });
+      if (row.status !== 'CONFIRMED' || row.inventoryStatus !== 'FAILED') {
+        return { ok: false as const, reason: 'not_failed' as const };
+      }
+      if (!row.lines.some((line) => line.condition === 'RESTOCK')) {
+        // Nothing went to stock, so there is nothing to ask for again; saying
+        // so is better than publishing an event the consumer would ignore.
+        return { ok: false as const, reason: 'nothing_to_restock' as const };
+      }
+
+      const costOfLine = await costOfInvoiceLines(tx, row);
+      await tx.salesReturn.update({
+        where: { id: row.id },
+        data: {
+          inventoryStatus: 'PENDING',
+          updatedBy: message.actor.userId,
+        },
+      });
+      // The document did not change stage — it is still the return it was — so
+      // the history records a republish, not a transition.
+      await recordStatus(tx, {
+        entityType: 'SalesReturn',
+        entityId: row.id,
+        fromStatus: 'CONFIRMED',
+        toStatus: 'CONFIRMED',
+        actorId: message.actor.userId,
+        reason: `retry: republished ${SALES_RETURN_CONFIRMED_EVENT}`,
+      });
+      await this.outbox.add(
+        tx,
+        makeEventEnvelope({
+          type: SALES_RETURN_CONFIRMED_EVENT,
+          version: 1,
+          producer: 'sales',
+          occurredAt: this.now().toISOString(),
+          correlationId: newEventId(),
+          actor: { userId: message.actor.userId },
+          data: returnConfirmedData(row, costOfLine),
+        }),
+        { aggregateType: 'SalesReturn', aggregateId: row.id },
+      );
+      return { ok: true as const };
+    });
+
+    if (decision.ok === false) {
+      return decision;
+    }
+    return { ok: true, salesReturn: await this.snapshot(message.returnId) };
   }
 
   private async confirmReturn(
@@ -368,23 +447,7 @@ export class ReturnService {
           occurredAt: confirmedAt.toISOString(),
           correlationId: newEventId(),
           actor: { userId: message.actor.userId },
-          data: {
-            returnId: created.id,
-            returnNo: created.returnNo,
-            invoiceId: invoice.id,
-            customerId: invoice.customerId,
-            currency: invoice.currency,
-            businessDate: returnDate.toISOString().slice(0, 10),
-            totalBase: totalBase.toString(),
-            lines: created.lines.map((line) => ({
-              lineId: line.id,
-              invoiceLineId: line.invoiceLineId,
-              itemId: line.itemId,
-              quantity: line.quantity.toString(),
-              condition: line.condition,
-              unitCostBase: costOfLine.get(line.invoiceLineId) ?? null,
-            })),
-          },
+          data: returnConfirmedData(created, costOfLine),
         }),
         { aggregateType: 'SalesReturn', aggregateId: created.id },
       );
@@ -396,10 +459,61 @@ export class ReturnService {
       return { ok: true as const, salesReturn: toReturnSnapshot(stored) };
     });
   }
+
+  private async snapshot(returnId: string): Promise<SalesReturnSnapshot> {
+    const row = await this.prisma.salesReturn.findUniqueOrThrow({
+      where: { id: returnId },
+      include: { lines: { orderBy: { id: 'asc' } } },
+    });
+    return toReturnSnapshot(row);
+  }
 }
 
 function businessDateOf(value: string): Date {
   return new Date(`${value}T00:00:00Z`);
+}
+
+/** The confirmation payload, shared by the confirmation and the M4.9.1 retry.
+ * The costs live on the invoice lines, so a republished event reads them back
+ * instead of inventing them. */
+function returnConfirmedData(
+  row: ReturnRow,
+  costOfLine: ReadonlyMap<string, string | null>,
+): SalesReturnConfirmedData {
+  return {
+    returnId: row.id,
+    returnNo: row.returnNo,
+    invoiceId: row.invoiceId,
+    customerId: row.customerId,
+    currency: row.currency,
+    businessDate: row.returnDate.toISOString().slice(0, 10),
+    totalBase: row.totalBase.toString(),
+    lines: row.lines.map((line) => ({
+      lineId: line.id,
+      invoiceLineId: line.invoiceLineId,
+      itemId: line.itemId,
+      quantity: line.quantity.toString(),
+      condition: line.condition,
+      unitCostBase: costOfLine.get(line.invoiceLineId) ?? null,
+    })),
+  };
+}
+
+async function costOfInvoiceLines(
+  tx: Prisma.TransactionClient,
+  row: ReturnRow,
+): Promise<Map<string, string | null>> {
+  const ids = [...new Set(row.lines.map((line) => line.invoiceLineId))];
+  if (ids.length === 0) {
+    return new Map();
+  }
+  const lines = await tx.invoiceLine.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, unitCostBase: true },
+  });
+  return new Map(
+    lines.map((line) => [line.id, line.unitCostBase?.toString() ?? null]),
+  );
 }
 
 function toReturnSnapshot(row: ReturnRow): SalesReturnSnapshot {

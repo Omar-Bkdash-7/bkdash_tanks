@@ -40,6 +40,7 @@ import {
   SALES_RETURNS_CREATE_RPC,
   SALES_RETURNS_GET_RPC,
   SALES_RETURNS_LIST_RPC,
+  SALES_RETURNS_RETRY_RPC,
 } from '@bkdash/contracts';
 import {
   EventPublisher,
@@ -97,7 +98,9 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  *   answered;
  * - payments (M4.8): record a receipt with automatic or manual allocation,
  *   void it with a reversing entry, read and list them, and the counter sale
- *   that writes the invoice and its full payment under one key.
+ *   that writes the invoice and its full payment under one key;
+ * - returns (M4.9): confirm one against a confirmed invoice, read and list
+ *   them, and republish the restock of a return inventory refused (M4.9.1).
  *
  * Pricing calls `inventory.items.resolve` over the same channel through an
  * `RpcClient` with Direct Reply-To, so a price row's SKU and name are
@@ -228,6 +231,7 @@ export class SalesRpcRunner {
       [SALES_RETURNS_CREATE_RPC, (raw) => returns.handleCreate(raw)],
       [SALES_RETURNS_GET_RPC, (raw) => returns.handleGet(raw)],
       [SALES_RETURNS_LIST_RPC, (raw) => returns.handleList(raw)],
+      [SALES_RETURNS_RETRY_RPC, (raw) => returns.handleRetry(raw)],
       [SALES_CUSTOMERS_STATEMENT_RPC, (raw) => reports.handleStatement(raw)],
       [SALES_CUSTOMERS_AGING_RPC, (raw) => reports.handleAging(raw)],
       [SALES_CUSTOMERS_EXPOSURE_RPC, (raw) => reports.handleExposure(raw)],

@@ -205,8 +205,12 @@ export class SalesConsumer extends IdempotentConsumer {
     const result = await this.engine.apply(tx, requests);
 
     if (result.applied.length === 0) {
-      // Every movement already existed under the same key (a redelivery under a
-      // new event id): nothing changed, so there is nothing to report.
+      // Every movement already existed under the same key: a redelivery under a
+      // new event id, or M4.9.1's retry of a return whose answer was lost after
+      // the goods moved. Nothing moves again, but the answer still comes back
+      // from the ledger — the retry screen must not be answered with silence
+      // for work that is already done (the invoice saga's rule, above).
+      await this.answerFromLedger(tx, envelope, data.returnId);
       return;
     }
 
@@ -238,6 +242,64 @@ export class SalesConsumer extends IdempotentConsumer {
         },
       }),
       { aggregateType: 'StockMovement', aggregateId: data.returnId },
+    );
+  }
+
+  /** A `movements-applied` rebuilt from what the ledger already holds for a
+   * return, so a replay answers the same lines it applied the first time. */
+  private async answerFromLedger(
+    tx: Prisma.TransactionClient,
+    envelope: EventEnvelope,
+    returnId: string,
+  ): Promise<void> {
+    const existing = await tx.$queryRawUnsafe<
+      Array<{
+        item_id: string;
+        source_line_id: string | null;
+        quantity: string;
+        unit_cost_base: string;
+        value_base: string;
+      }>
+    >(
+      `SELECT item_id, source_line_id, quantity, unit_cost_base, value_base
+         FROM stock_movements
+        WHERE source_type = 'SALES_RETURN'
+          AND source_id = $1::uuid
+        ORDER BY id`,
+      returnId,
+    );
+    if (existing.length === 0) {
+      return; // Nothing was applied and nothing is recorded: nothing to say.
+    }
+
+    const total = existing.reduce(
+      (sum, movement) => sum.plus(decimalOf(movement.value_base)),
+      new Decimal(0),
+    );
+    await this.outbox.add(
+      tx,
+      makeEventEnvelope({
+        type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
+        version: 1,
+        producer: 'inventory',
+        occurredAt: new Date().toISOString(),
+        correlationId: envelope.correlationId,
+        causationId: envelope.id,
+        actor: {},
+        data: {
+          sourceType: 'SALES_RETURN',
+          sourceId: returnId,
+          lines: existing.map((movement) => ({
+            lineId: movement.source_line_id ?? returnId,
+            itemId: movement.item_id,
+            quantity: decimalOf(movement.quantity).toString(),
+            unitCostBase: decimalOf(movement.unit_cost_base).toString(),
+            valueBase: decimalOf(movement.value_base).toString(),
+          })),
+          totalValueBase: total.toString(),
+        },
+      }),
+      { aggregateType: 'StockMovement', aggregateId: returnId },
     );
   }
 

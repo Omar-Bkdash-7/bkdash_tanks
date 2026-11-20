@@ -1,9 +1,11 @@
 import {
   parseSalesReturnCreateMessage,
   parseSalesReturnGetMessage,
+  parseSalesReturnRetryMessage,
   parseSalesReturnsListMessage,
   type SalesReturnCreateResponse,
   type SalesReturnGetResponse,
+  type SalesReturnRetryResponse,
   type SalesReturnsListResponse,
 } from '@bkdash/contracts';
 import type { ReturnService } from '../returns/return.service.js';
@@ -26,5 +28,10 @@ export class ReturnRpcHandlers {
 
   async handleList(raw: unknown): Promise<SalesReturnsListResponse> {
     return this.returns.list(parseSalesReturnsListMessage(raw));
+  }
+
+  /** M4.9.1: the retry screen republishes a return whose restock FAILED. */
+  async handleRetry(raw: unknown): Promise<SalesReturnRetryResponse> {
+    return this.returns.retry(parseSalesReturnRetryMessage(raw));
   }
 }

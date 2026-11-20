@@ -633,4 +633,123 @@ describe('sales returns and invoice cancellation (integration)', () => {
       ),
     ).toHaveLength(1);
   });
+
+  it('republishes a return whose restock failed, with the same payload', async () => {
+    const customer = await newCustomer('C-0010', 'Deir ez-Zor Market');
+    const invoice = await confirmedInvoice(customer, [
+      { itemId: itemAId, quantity: '2' },
+    ]);
+    const line = invoice.lines[0]!;
+
+    const created = await returns.create({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+      reason: 'one came back damaged',
+      returnDate: '2026-03-05',
+      lines: [
+        { invoiceLineId: line.lineId, quantity: '1', condition: 'RESTOCK' },
+      ],
+      idempotencyKey: 'return-retry',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const returnId = created.salesReturn.returnId;
+
+    // inventory's answer: the restock was refused. The credit stays.
+    await prisma.salesReturn.update({
+      where: { id: returnId },
+      data: { inventoryStatus: 'FAILED' },
+    });
+
+    const retried = await returns.retry({ actor: ACTOR, returnId });
+    expect(retried.ok).toBe(true);
+    if (!retried.ok) return;
+    expect(retried.salesReturn).toMatchObject({
+      returnId,
+      status: 'CONFIRMED',
+      inventoryStatus: 'PENDING',
+      total: '12000',
+      totalBase: '12000',
+    });
+
+    // Two events, one document: the retry publishes the confirmation again.
+    const events = await eventsOf(returnId, SALES_RETURN_CONFIRMED_EVENT);
+    expect(events).toHaveLength(2);
+    expect(events[1]?.id).not.toBe(events[0]?.id);
+    expect(events[1]?.payload).toEqual(events[0]?.payload);
+
+    // The history records a republish, not a new stage of the return.
+    const history = await prisma.statusHistory.findMany({
+      where: { entityType: 'SalesReturn', entityId: returnId },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(history.map((row) => [row.fromStatus, row.toStatus])).toEqual([
+      [null, 'CONFIRMED'],
+      ['CONFIRMED', 'CONFIRMED'],
+    ]);
+    expect(history[1]?.reason).toContain('retry');
+
+    // Retrying is about stock, never about the money.
+    expect(
+      (await ledgerOf(customer)).filter(
+        (entry) => entry.entryType === 'RETURN_CREDIT',
+      ),
+    ).toHaveLength(1);
+    expect(
+      (await invoiceRow(invoice.invoiceId)).lines[0]?.returnedQty.toString(),
+    ).toBe('1');
+
+    // One retry at a time: the next one finds PENDING, not FAILED.
+    expect(await returns.retry({ actor: ACTOR, returnId })).toEqual({
+      ok: false,
+      reason: 'not_failed',
+    });
+    expect(
+      await returns.retry({
+        actor: ACTOR,
+        returnId: '0190f0aa-0000-7000-8000-000000000000',
+      }),
+    ).toEqual({ ok: false, reason: 'not_found' });
+  });
+
+  it('refuses to retry a return that restocks nothing', async () => {
+    const customer = await newCustomer('C-0011', 'Idlib Market');
+    const invoice = await confirmedInvoice(customer, [
+      { itemId: itemAId, quantity: '2' },
+    ]);
+    const line = invoice.lines[0]!;
+
+    const created = await returns.create({
+      actor: ACTOR,
+      invoiceId: invoice.invoiceId,
+      reason: 'all of it was scrapped',
+      returnDate: '2026-03-05',
+      lines: [
+        { invoiceLineId: line.lineId, quantity: '1', condition: 'SCRAP' },
+      ],
+      idempotencyKey: 'return-scrap-retry',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.salesReturn.inventoryStatus).toBe('NOT_REQUIRED');
+
+    // Even a stale FAILED answer cannot make a scrap-only return restock.
+    await prisma.salesReturn.update({
+      where: { id: created.salesReturn.returnId },
+      data: { inventoryStatus: 'FAILED' },
+    });
+
+    expect(
+      await returns.retry({
+        actor: ACTOR,
+        returnId: created.salesReturn.returnId,
+      }),
+    ).toEqual({ ok: false, reason: 'nothing_to_restock' });
+    expect(
+      await eventsOf(
+        created.salesReturn.returnId,
+        SALES_RETURN_CONFIRMED_EVENT,
+      ),
+    ).toHaveLength(1);
+  });
 });
