@@ -156,39 +156,63 @@ export class MeController {
    * catalog answers "is there any", not "is there enough" — the quantity is
    * only known once the customer picks one, and inventory decides then.
    *
-   * An item inventory no longer knows (archived, or from another database) is
-   * answered as no availability instead of failing the whole catalog: one
-   * stale price row must not hide the rest of the list.
+   * Two different things must not look alike:
+   *
+   * - **inventory does not know an item** (`unknown_item`, with the ids): one
+   *   stale price row — an item archived after the price was recorded — is a
+   *   `null` line, and the rest of the catalog is still answered. The call is
+   *   retried once without those ids, because inventory's refusal carries no
+   *   balances for the OTHER items either;
+   * - **inventory did not answer at all**: the RPC throws and the route becomes
+   *   a 502 (`DomainRpcClient`'s rule). A catalog that quietly showed every
+   *   item as unavailable during an outage would be the worst answer: it is
+   *   indistinguishable from an empty shelf.
    */
-  private async availabilityOf(
-    items: CatalogItem[],
-  ): Promise<
-    Map<string, { onHand: string; reserved: string; available: string }>
-  > {
-    if (items.length === 0) {
-      return new Map();
-    }
-    const response = await this.rpc.call<AvailabilityCheckResponse>({
-      queue: INVENTORY_AVAILABILITY_CHECK_RPC,
-      request: availabilityCheckMessageSchema,
-      payload: {
-        lines: items.map((item) => ({ itemId: item.itemId, quantity: '1' })),
-      },
-      response: availabilityCheckResponseSchema,
-    });
-    if (!response.ok) {
-      return new Map();
-    }
-    return new Map(
-      response.lines.map((line) => [
-        line.itemId,
-        {
-          onHand: line.onHand,
-          reserved: line.reserved,
-          available: line.available,
+  private async availabilityOf(items: CatalogItem[]): Promise<{
+    known: Map<string, { onHand: string; reserved: string; available: string }>;
+    unknown: Set<string>;
+  }> {
+    const known = new Map<
+      string,
+      { onHand: string; reserved: string; available: string }
+    >();
+    const unknown = new Set<string>();
+    let pending = items.map((item) => item.itemId);
+
+    // At most three rounds: each one drops the ids inventory just refused, so
+    // the loop ends when nothing is pending or when inventory keeps naming
+    // something already refused (which the filter makes impossible).
+    for (let round = 0; round < 3 && pending.length > 0; round += 1) {
+      const response = await this.rpc.call<AvailabilityCheckResponse>({
+        queue: INVENTORY_AVAILABILITY_CHECK_RPC,
+        request: availabilityCheckMessageSchema,
+        payload: {
+          lines: pending.map((itemId) => ({ itemId, quantity: '1' })),
         },
-      ]),
-    );
+        response: availabilityCheckResponseSchema,
+      });
+      if (response.ok) {
+        for (const line of response.lines) {
+          known.set(line.itemId, {
+            onHand: line.onHand,
+            reserved: line.reserved,
+            available: line.available,
+          });
+        }
+        break;
+      }
+      for (const itemId of response.itemIds) {
+        unknown.add(itemId);
+      }
+      pending = pending.filter((itemId) => !unknown.has(itemId));
+    }
+    // Anything still pending after the last round is an id inventory would not
+    // price either; the app shows it without a balance rather than with a zero.
+    for (const itemId of pending) {
+      unknown.add(itemId);
+    }
+
+    return { known, unknown };
   }
 
   @Get('catalog')
@@ -225,7 +249,13 @@ export class MeController {
     description:
       'The catalog: { customerId, priceListId, priceListCode, items, total, ' +
       'limit, offset }, each item carrying `availability` (onHand, reserved, ' +
-      'available)',
+      'available) or `null` when inventory does not know that item.',
+  })
+  @ApiResponse({
+    status: 502,
+    description:
+      'Inventory did not answer at all — every `availability` stays unknown ' +
+      'instead of being reported as unavailable',
   })
   @ApiResponse({ status: 404, description: 'No customer account for this user' })
   @ApiResponse({ status: 422, description: 'no_price_list' })
@@ -272,7 +302,9 @@ export class MeController {
       priceListCode: catalog.priceListCode,
       items: catalog.items.map((item) => ({
         ...item,
-        availability: availability.get(item.itemId) ?? null,
+        // null means "inventory does not know this item"; an outage is a 502,
+        // so a null is never read as "we could not ask".
+        availability: availability.known.get(item.itemId) ?? null,
       })),
       total: catalog.total,
       limit: catalog.limit,

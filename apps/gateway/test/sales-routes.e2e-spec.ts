@@ -39,6 +39,7 @@ import { configureGatewayApp } from '../src/gateway.setup.js';
 import { AppModule as InventoryModule } from '../../inventory/src/app.module.js';
 import { PrismaService as InventoryPrisma } from '../../inventory/src/prisma/prisma.service.js';
 import { AppModule as SalesModule } from '../../sales/src/app.module.js';
+import { PrismaService as SalesPrisma } from '../../sales/src/prisma/prisma.service.js';
 
 const KID = 'e2e-key-1';
 const ISSUER = 'bkdash-auth';
@@ -92,6 +93,8 @@ describe('gateway sales routes (e2e)', () => {
     orderId: string;
     invoiceId: string;
     returnId: string;
+    meCustomerId: string;
+    mePriceListId: string;
   } = {
     itemId: '',
     priceListId: '',
@@ -99,6 +102,8 @@ describe('gateway sales routes (e2e)', () => {
     orderId: '',
     invoiceId: '',
     returnId: '',
+    meCustomerId: '',
+    mePriceListId: '',
   };
 
   const http = () => request(gateway.getHttpServer());
@@ -811,6 +816,8 @@ describe('gateway sales routes (e2e)', () => {
       })
       .expect(201);
     const meCustomerId = meCustomer.body.customer.customerId as string;
+    state.meCustomerId = meCustomerId;
+    state.mePriceListId = meList.body.priceList.priceListId as string;
 
     // The catalog is their list, joined with inventory's balance (ADR-057).
     const catalog = await http()
@@ -923,4 +930,62 @@ describe('gateway sales routes (e2e)', () => {
       .set('authorization', `Bearer ${readerToken}`);
     expect(unlinked.status).toBe(404);
   });
+
+  it('keeps one unknown item beside the rest of the catalog', async () => {
+    // A price row for an item inventory never had (archived after the price
+    // was recorded): written straight into the sales schema, because the price
+    // list route resolves names through inventory and would refuse it.
+    const ghostItemId = '018f0000-0000-7cc2-9d3e-0000000000ee';
+    const salesPrisma = salesApp.get(SalesPrisma);
+    await salesPrisma.priceListItem.create({
+      data: {
+        priceListId: state.mePriceListId,
+        itemId: ghostItemId,
+        itemSku: 'GHOST-1',
+        itemName: 'Archived in inventory',
+        currency: 'SYP',
+        minQty: '1',
+        unitPrice: '100',
+      },
+    });
+
+    const catalog = await http()
+      .get('/v1/me/catalog')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(catalog.body.items).toHaveLength(2);
+
+    const byId = new Map(
+      (catalog.body.items as Array<{ itemId: string }>).map((item) => [
+        item.itemId,
+        item as {
+          itemId: string;
+          availability: {
+            onHand: string;
+            reserved: string;
+            available: string;
+          } | null;
+        },
+      ]),
+    );
+    // The unknown line is null, and ONLY it: the known item kept its balance.
+    expect(byId.get(ghostItemId)?.availability).toBeNull();
+    expect(byId.get(state.itemId)?.availability).not.toBeNull();
+    expect(
+      Number(byId.get(state.itemId)?.availability?.available),
+    ).toBeGreaterThan(0);
+  });
+
+  it('answers 502 when inventory is silent, instead of an empty shelf', async () => {
+    // The service is gone: no consumer on `inventory.availability.check`, so
+    // the call times out. Every availability is UNKNOWN — which must not look
+    // like "nothing is in stock".
+    await inventoryApp.close();
+
+    const response = await http()
+      .get('/v1/me/catalog')
+      .set('authorization', `Bearer ${meToken}`);
+    expect(response.status).toBe(502);
+    expect(JSON.stringify(response.body)).not.toContain('availability');
+  }, 40_000);
 });
