@@ -134,8 +134,11 @@ describe('sales returns and invoice cancellation (integration)', () => {
     await prisma.$transaction((tx) =>
       saga.applyApplied(tx, reply, { correlationId: newEventId() }),
     );
+    // The test reads the line costs, so it asks for the claim that unlocks
+    // them (M4.11: `costs:read` shapes the snapshot).
     const reread = await invoices.get({
       invoiceId: confirmed.invoice.invoiceId,
+      permissions: ['costs:read'],
     });
     if (!reread.ok) {
       throw new Error('the invoice vanished');

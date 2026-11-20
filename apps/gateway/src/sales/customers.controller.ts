@@ -1,0 +1,336 @@
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { z } from 'zod';
+import {
+  SALES_CUSTOMERS_APPROVE_RPC,
+  SALES_CUSTOMERS_CREATE_RPC,
+  SALES_CUSTOMERS_GET_RPC,
+  SALES_CUSTOMERS_LIST_RPC,
+  SALES_CUSTOMERS_MERGE_RPC,
+  SALES_CUSTOMERS_STATEMENT_RPC,
+  SALES_CUSTOMERS_UPDATE_RPC,
+  customerApproveMessageSchema,
+  customerApproveResponseSchema,
+  customerCreateMessageSchema,
+  customerCreateResponseSchema,
+  customerGetMessageSchema,
+  customerGetResponseSchema,
+  customerMergeMessageSchema,
+  customerMergeResponseSchema,
+  customerSnapshotSchema,
+  customerStatusSchema,
+  customerTypeSchema,
+  customerUpdateMessageSchema,
+  customerUpdateResponseSchema,
+  customersListMessageSchema,
+  customersListResponseSchema,
+  salesCurrencySchema,
+  salesStatementFormatSchema,
+  salesStatementMessageSchema,
+  salesStatementResponseSchema,
+  type AccessTokenClaims,
+  type CustomerApproveMessage,
+  type CustomerApproveResponse,
+  type CustomerCreateMessage,
+  type CustomerCreateResponse,
+  type CustomerGetMessage,
+  type CustomerGetResponse,
+  type CustomerMergeMessage,
+  type CustomerMergeResponse,
+  type CustomerSnapshot,
+  type CustomerUpdateMessage,
+  type CustomerUpdateResponse,
+  type CustomersListMessage,
+  type CustomersListResponse,
+  type SalesStatementMessage,
+  type SalesStatementResponse,
+} from '@bkdash/contracts';
+import { CurrentUser } from '../auth/current-user.decorator.js';
+import { RequirePermissions } from '../auth/permissions.decorator.js';
+import { DOMAIN_RPC } from '../tokens.js';
+import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { actorOf } from '../identity/identity.request-context.js';
+import { throwRefusal } from '../http/refusals.js';
+import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+
+/**
+ * The customer routes (M4.11, 08-sales.md and flow 5 of 13-flows.md):
+ * `/v1/customers`.
+ *
+ * The bodies are the RPC messages minus the fields the gateway owns — the
+ * actor from the verified JWT — so a route cannot be more permissive than the
+ * contract it forwards to. Reading is `sales:read`; writing master data and
+ * approving an account are `sales:write`.
+ *
+ * `GET /:id/statement` is the same document as the CSV export: `format=CSV`
+ * returns the entries AND the rendered `csv` string, so a browser can download
+ * exactly what it displayed.
+ */
+
+const customerIdSchema = z.uuid();
+
+export const customersListQuerySchema = z
+  .object({
+    search: z.string().trim().min(1).max(120).optional(),
+    type: customerTypeSchema.optional(),
+    status: customerStatusSchema.optional(),
+    priceListId: z.uuid().optional(),
+    includeMerged: z
+      .enum(['true', 'false'])
+      .transform((value) => value === 'true')
+      .default(false),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+    offset: z.coerce.number().int().min(0).default(0),
+  })
+  .strict();
+
+export const statementQuerySchema = z
+  .object({
+    currency: salesCurrencySchema,
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    format: salesStatementFormatSchema.default('JSON'),
+  })
+  .strict();
+
+const createBodySchema = customerCreateMessageSchema.omit({ actor: true });
+const updateBodySchema = customerUpdateMessageSchema.omit({
+  actor: true,
+  customerId: true,
+});
+const approveBodySchema = customerApproveMessageSchema.omit({
+  actor: true,
+  customerId: true,
+});
+const mergeBodySchema = customerMergeMessageSchema.omit({
+  actor: true,
+  customerId: true,
+});
+
+const CUSTOMER_EXAMPLE = {
+  code: 'C-1001',
+  type: 'WHOLESALE',
+  name: 'Al Noor Trading',
+  phone: '0993111222',
+  city: 'Damascus',
+  paymentTermsDays: 30,
+  creditLimitBase: '2000000',
+};
+
+@ApiTags('customers')
+@ApiBearerAuth('authAccessToken')
+@Controller('customers')
+export class CustomersController {
+  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+
+  @Get()
+  @RequirePermissions('sales:read')
+  @ApiOperation({
+    summary: 'List customers',
+    description: 'Merged records are hidden unless includeMerged=true.',
+  })
+  async list(
+    @Query(new ZodValidationPipe(customersListQuerySchema))
+    query: z.infer<typeof customersListQuerySchema>,
+  ): Promise<Omit<CustomersListResponse, 'ok'>> {
+    const payload: CustomersListMessage = query;
+    return this.rpc.call<CustomersListResponse>({
+      queue: SALES_CUSTOMERS_LIST_RPC,
+      request: customersListMessageSchema,
+      payload,
+      response: customersListResponseSchema,
+    });
+  }
+
+  @Get(':customerId')
+  @RequirePermissions('sales:read')
+  @ApiOperation({ summary: 'One customer' })
+  async get(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+  ): Promise<{ customer: CustomerSnapshot }> {
+    const payload: CustomerGetMessage = { customerId };
+    const response = await this.rpc.call<CustomerGetResponse>({
+      queue: SALES_CUSTOMERS_GET_RPC,
+      request: customerGetMessageSchema,
+      payload,
+      response: customerGetResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { customer: response.customer };
+  }
+
+  @Post()
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions('sales:write')
+  @ApiOperation({
+    summary: 'Create a customer',
+    description:
+      'Staff master data is usable at once (ACTIVE); self-registration is ' +
+      'sales.customers.approve, not this route.',
+  })
+  @ApiBody({
+    schema: { type: 'object' },
+    examples: { wholesaler: { summary: 'A wholesaler with terms', value: CUSTOMER_EXAMPLE } },
+  })
+  @ApiResponse({ status: 201, description: 'The customer' })
+  @ApiResponse({ status: 409, description: 'duplicate_code / duplicate_user' })
+  async create(
+    @Body(new ZodValidationPipe(createBodySchema))
+    body: z.infer<typeof createBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ customer: CustomerSnapshot }> {
+    const payload: CustomerCreateMessage = { ...body, actor: actorOf(claims) };
+    const response = await this.rpc.call<CustomerCreateResponse>({
+      queue: SALES_CUSTOMERS_CREATE_RPC,
+      request: customerCreateMessageSchema,
+      payload,
+      response: customerCreateResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { customer: response.customer };
+  }
+
+  @Patch(':customerId')
+  @RequirePermissions('sales:write')
+  @ApiOperation({
+    summary: 'Edit a customer',
+    description: 'Absent = unchanged; null clears (the item-update convention).',
+  })
+  async update(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+    @Body(new ZodValidationPipe(updateBodySchema))
+    body: z.infer<typeof updateBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ customer: CustomerSnapshot }> {
+    const payload: CustomerUpdateMessage = {
+      ...body,
+      customerId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<CustomerUpdateResponse>({
+      queue: SALES_CUSTOMERS_UPDATE_RPC,
+      request: customerUpdateMessageSchema,
+      payload,
+      response: customerUpdateResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { customer: response.customer };
+  }
+
+  @Post(':customerId/approve')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('sales:write')
+  @ApiOperation({
+    summary: 'Approve a self-registered customer',
+    description: 'The type and the price list are the staff decision (rule 6).',
+  })
+  async approve(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+    @Body(new ZodValidationPipe(approveBodySchema))
+    body: z.infer<typeof approveBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ customer: CustomerSnapshot }> {
+    const payload: CustomerApproveMessage = {
+      ...body,
+      customerId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<CustomerApproveResponse>({
+      queue: SALES_CUSTOMERS_APPROVE_RPC,
+      request: customerApproveMessageSchema,
+      payload,
+      response: customerApproveResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { customer: response.customer };
+  }
+
+  @Post(':customerId/merge')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('sales:write')
+  @ApiOperation({
+    summary: 'Merge this customer into another',
+    description:
+      'The account moves to the target and this record stays a MERGED tombstone.',
+  })
+  async merge(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+    @Body(new ZodValidationPipe(mergeBodySchema))
+    body: z.infer<typeof mergeBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ customer: CustomerSnapshot; merged: CustomerSnapshot }> {
+    const payload: CustomerMergeMessage = {
+      ...body,
+      customerId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<CustomerMergeResponse>({
+      queue: SALES_CUSTOMERS_MERGE_RPC,
+      request: customerMergeMessageSchema,
+      payload,
+      response: customerMergeResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { customer: response.customer, merged: response.merged };
+  }
+
+  @Get(':customerId/statement')
+  @RequirePermissions('sales:read')
+  @ApiOperation({
+    summary: 'The customer statement of one currency',
+    description:
+      'openingBalance + the window entries = closingBalance, because the ' +
+      'balance is the sum of the ledger. format=CSV also returns the rendered ' +
+      'document in `csv`.',
+  })
+  @ApiResponse({ status: 200, description: 'The statement' })
+  @ApiResponse({ status: 404, description: 'customer_not_found' })
+  @ApiResponse({ status: 422, description: 'invalid_currency' })
+  async statement(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+    @Query(new ZodValidationPipe(statementQuerySchema))
+    query: z.infer<typeof statementQuerySchema>,
+  ): Promise<Omit<SalesStatementResponse, 'ok'>> {
+    const payload: SalesStatementMessage = { ...query, customerId };
+    return this.rpc.call<SalesStatementResponse>({
+      queue: SALES_CUSTOMERS_STATEMENT_RPC,
+      request: salesStatementMessageSchema,
+      payload,
+      response: salesStatementResponseSchema,
+    });
+  }
+}
+
+export { customerSnapshotSchema };

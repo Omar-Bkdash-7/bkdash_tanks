@@ -400,7 +400,10 @@ export class InvoiceService {
       return invoice;
     });
 
-    return { ok: true, invoice: toSnapshot(created) };
+    return {
+      ok: true,
+      invoice: toSnapshot(created, costsVisibleOf(message.permissions)),
+    };
   }
 
   async get(message: InvoiceGetMessage): Promise<InvoiceGetResponse> {
@@ -416,7 +419,10 @@ export class InvoiceService {
     if (invoice === null) {
       return { ok: false, reason: 'not_found' };
     }
-    return { ok: true, invoice: toSnapshot(invoice) };
+    return {
+      ok: true,
+      invoice: toSnapshot(invoice, costsVisibleOf(message.permissions)),
+    };
   }
 
   async list(message: InvoicesListMessage): Promise<InvoicesListResponse> {
@@ -460,7 +466,9 @@ export class InvoiceService {
     ]);
     return {
       ok: true,
-      invoices: invoices.map(toSnapshot),
+      invoices: invoices.map((row) =>
+        toSnapshot(row, costsVisibleOf(message.permissions)),
+      ),
       total,
       limit: message.limit,
       offset: message.offset,
@@ -686,7 +694,10 @@ export class InvoiceService {
         where: { id: invoice.id },
         include: { lines: { orderBy: { lineNo: 'asc' } } },
       });
-      return { ok: true as const, invoice: toSnapshot(updated) };
+      return {
+        ok: true as const,
+        invoice: toSnapshot(updated, costsVisibleOf(message.permissions)),
+      };
     });
   }
 
@@ -887,7 +898,7 @@ export class InvoiceService {
           where: { id: invoice.id },
           include: { lines: { orderBy: { lineNo: 'asc' } } },
         });
-        return toSnapshot(updated);
+        return toSnapshot(updated, costsVisibleOf(message.permissions));
       });
       return { ok: true, invoice: snapshot };
     } catch (error) {
@@ -994,7 +1005,15 @@ function resolveDueDate(
   return due;
 }
 
-function toSnapshot(invoice: InvoiceRow): InvoiceSnapshot {
+/** `costs:read` is the one claim that unlocks the cost fields (ADR-025). */
+function costsVisibleOf(permissions: readonly string[] | undefined): boolean {
+  return permissions?.includes('costs:read') ?? false;
+}
+
+function toSnapshot(
+  invoice: InvoiceRow,
+  costsVisible = true,
+): InvoiceSnapshot {
   return {
     invoiceId: invoice.id,
     invoiceNo: invoice.invoiceNo,
@@ -1019,7 +1038,7 @@ function toSnapshot(invoice: InvoiceRow): InvoiceSnapshot {
     taxAmount: invoice.taxAmount.toString(),
     total: invoice.total.toString(),
     totalBase: invoice.totalBase.toString(),
-    cogsBase: invoice.cogsBase?.toString() ?? null,
+    cogsBase: costsVisible ? (invoice.cogsBase?.toString() ?? null) : null,
     paidAmount: invoice.paidAmount.toString(),
     note: invoice.note,
     version: invoice.version,
@@ -1035,7 +1054,9 @@ function toSnapshot(invoice: InvoiceRow): InvoiceSnapshot {
       unitPrice: line.unitPrice.toString(),
       discountAmount: line.discountAmount.toString(),
       lineTotal: line.lineTotal.toString(),
-      unitCostBase: line.unitCostBase?.toString() ?? null,
+      unitCostBase: costsVisible
+        ? (line.unitCostBase?.toString() ?? null)
+        : null,
       returnedQty: line.returnedQty.toString(),
     })),
   };
