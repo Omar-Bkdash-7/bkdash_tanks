@@ -48,12 +48,27 @@ spec:
               value: "USD"
             - name: FACTORY_TIMEZONE
               value: "Asia/Damascus"
-            - name: DATABASE_URL
+            # --- database (bkdash-db): composed here, from the same triple the
+            # migrate-sales Job reads, exactly as inventory/procurement compose
+            # theirs. One password, one key, one place to rotate it (the
+            # generated `sales-db` Secret spelled it a second time).
+            - name: SALES_DB_NAME
               valueFrom:
                 secretKeyRef:
-                  name: sales-db
-                  key: url
-                  optional: true
+                  name: bkdash-db
+                  key: SALES_DB_NAME
+            - name: SALES_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: SALES_DB_USER
+            - name: SALES_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: SALES_DB_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql://$(SALES_DB_USER):$(SALES_DB_PASSWORD)@postgres:5432/$(SALES_DB_NAME)"
 
             # --- broker (bkdash-infra): the sales queues and the outbox ---
             # Without this URL the runner is a no-op (the brokerless boot the
