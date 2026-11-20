@@ -27,6 +27,13 @@ export const SALES_CUSTOMERS_GET_RPC = 'sales.customers.get';
 export const SALES_CUSTOMERS_LIST_RPC = 'sales.customers.list';
 export const SALES_CUSTOMERS_APPROVE_RPC = 'sales.customers.approve';
 export const SALES_CUSTOMERS_MERGE_RPC = 'sales.customers.merge';
+/**
+ * The customer behind a token (M4.11): M4.3 links a self-registered account to
+ * its customer record through the unique `userId`, so `sub` is enough to find
+ * it — and it is the ONLY input, which is what keeps `/v1/me/*` from being
+ * addressable on someone else's behalf.
+ */
+export const SALES_CUSTOMERS_ME_RPC = 'sales.customers.me';
 export const SALES_PRICE_LISTS_CREATE_RPC = 'sales.price-lists.create';
 export const SALES_PRICE_LISTS_UPDATE_RPC = 'sales.price-lists.update';
 export const SALES_PRICE_LISTS_GET_RPC = 'sales.price-lists.get';
@@ -2230,4 +2237,105 @@ export function parseSalesReconcileMessage(
   value: unknown,
 ): SalesReconcileMessage {
   return salesReconcileMessageSchema.parse(value);
+}
+
+/** ---------------------------------------------------------------------
+ * The customer app (M4.11): the account behind the token and its catalog.
+ * ------------------------------------------------------------------- */
+
+/**
+ * The token's `sub` is the only input: `userId` is unique on a customer, so
+ * one account answers one record, and an account with no record (a person
+ * who registered but was never linked) is `not_found` — never somebody
+ * else's customer.
+ */
+export const customerMeMessageSchema = z
+  .object({
+    userId: z.uuid(),
+  })
+  .strict();
+
+export type CustomerMeMessage = z.infer<typeof customerMeMessageSchema>;
+
+export const customerMeResponseSchema = z.union([
+  z.object({ ok: z.literal(true), customer: customerSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.literal('not_found') }).strict(),
+]);
+
+export type CustomerMeResponse = z.infer<typeof customerMeResponseSchema>;
+
+/** `sales.catalog.items`: the customer's price list, read back (M4.11). */
+export const SALES_CATALOG_ITEMS_RPC = 'sales.catalog.items';
+
+/** One tier of a list row: the price applies from `minQty` upwards. */
+export const catalogItemTierSchema = z
+  .object({
+    minQty: z.string(),
+    unitPrice: z.string(),
+  })
+  .strict();
+
+export type CatalogItemTier = z.infer<typeof catalogItemTierSchema>;
+
+export const catalogItemSchema = z
+  .object({
+    itemId: z.uuid(),
+    itemSku: z.string().min(1).max(40),
+    itemName: z.string().min(1).max(160),
+    currency: z.string().length(3),
+    /** The smallest tier's price — what one unit costs. */
+    unitPrice: z.string(),
+    /** Every tier of this item, smallest `minQty` first. */
+    tiers: z.array(catalogItemTierSchema).min(1),
+  })
+  .strict();
+
+export type CatalogItem = z.infer<typeof catalogItemSchema>;
+
+/**
+ * Availability is deliberately absent: stock lives in inventory, and the
+ * gateway joins the two answers when it serves `/v1/me/catalog` (ADR-057).
+ * Copying a balance into sales would be a second ledger, not a catalog.
+ */
+export const catalogItemsMessageSchema = z
+  .object({
+    customerId: z.uuid(),
+    currency: salesCurrencySchema.optional(),
+    /** Matches the SKU or the name. */
+    search: z.string().trim().min(1).max(120).optional(),
+    limit: z.int().min(1).max(200).default(100),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type CatalogItemsMessage = z.infer<typeof catalogItemsMessageSchema>;
+
+export const catalogItemsResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      customerId: z.uuid(),
+      /** The list the prices came from (the customer's, or the default one). */
+      priceListId: z.uuid().nullable(),
+      priceListCode: z.string().nullable(),
+      items: z.array(catalogItemSchema),
+      total: z.int().min(0),
+      limit: z.int().min(1).max(200),
+      offset: z.int().min(0),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['customer_not_found', 'no_price_list']),
+    })
+    .strict(),
+]);
+
+export type CatalogItemsResponse = z.infer<typeof catalogItemsResponseSchema>;
+
+export function parseCatalogItemsMessage(
+  value: unknown,
+): CatalogItemsMessage {
+  return catalogItemsMessageSchema.parse(value);
 }

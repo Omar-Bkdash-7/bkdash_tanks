@@ -5,8 +5,10 @@ import {
   AUTH_USER_STATUS_CHANGED_EVENT,
   SALES_CASH_SALES_CREATE_RPC,
   SALES_CUSTOMERS_APPROVE_RPC,
+  SALES_CATALOG_ITEMS_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
   SALES_CUSTOMERS_GET_RPC,
+  SALES_CUSTOMERS_ME_RPC,
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_AGING_RPC,
   SALES_CUSTOMERS_EXPOSURE_RPC,
@@ -73,6 +75,8 @@ import { InvoiceRpcHandlers } from './invoice-rpc.handlers.js';
 import { PaymentRpcHandlers } from './payment-rpc.handlers.js';
 import { AuthEventsConsumer } from '../consumers/auth-events.consumer.js';
 import { CustomerRpcHandlers } from './customer-rpc.handlers.js';
+import { CatalogRpcHandlers } from './catalog-rpc.handlers.js';
+import { CatalogService } from '../pricing/catalog.service.js';
 import { PriceListRpcHandlers } from './price-list-rpc.handlers.js';
 import { ReturnRpcHandlers } from './return-rpc.handlers.js';
 import { ReportRpcHandlers } from './report-rpc.handlers.js';
@@ -166,6 +170,9 @@ export class SalesRpcRunner {
     const customers = new CustomerRpcHandlers(
       new CustomerService({ prisma: this.prisma, outbox }),
     );
+    const catalog = new CatalogRpcHandlers(
+      new CatalogService({ prisma: this.prisma }),
+    );
     const priceLists = new PriceListRpcHandlers(
       new PriceListService({ prisma: this.prisma, items }),
     );
@@ -218,6 +225,8 @@ export class SalesRpcRunner {
       [SALES_CUSTOMERS_LIST_RPC, (raw) => customers.handleList(raw)],
       [SALES_CUSTOMERS_APPROVE_RPC, (raw) => customers.handleApprove(raw)],
       [SALES_CUSTOMERS_MERGE_RPC, (raw) => customers.handleMerge(raw)],
+      [SALES_CUSTOMERS_ME_RPC, (raw) => customers.handleMe(raw)],
+      [SALES_CATALOG_ITEMS_RPC, (raw) => catalog.handleItems(raw)],
       [SALES_ORDERS_CREATE_RPC, (raw) => orders.handleCreate(raw)],
       [SALES_ORDERS_GET_RPC, (raw) => orders.handleGet(raw)],
       [SALES_ORDERS_LIST_RPC, (raw) => orders.handleList(raw)],

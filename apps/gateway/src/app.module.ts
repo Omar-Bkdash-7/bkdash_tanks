@@ -40,6 +40,7 @@ import { OrdersController } from './sales/orders.controller.js';
 import { InvoicesController } from './sales/invoices.controller.js';
 import { SalesPaymentsController } from './sales/payments.controller.js';
 import { ReturnsController } from './sales/returns.controller.js';
+import { MeController } from './sales/me.controller.js';
 import {
   BomsController,
   EquipmentController,
@@ -195,6 +196,7 @@ export class AppModule implements NestModule {
         InvoicesController,
         SalesPaymentsController,
         ReturnsController,
+        MeController,
         EquipmentController,
         BomsController,
         ProductionRunsController,

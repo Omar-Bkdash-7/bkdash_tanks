@@ -82,6 +82,7 @@ describe('gateway sales routes (e2e)', () => {
   let readerToken: string;
   let noSalesToken: string;
   let overrideToken: string;
+  let meToken: string;
   const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 
   const state: {
@@ -104,7 +105,7 @@ describe('gateway sales routes (e2e)', () => {
 
   const mint = async (claims: {
     sub: string;
-    role: 'ADMIN' | 'STAFF';
+    role: 'ADMIN' | 'STAFF' | 'CUSTOMER';
     permissions: string[];
   }): Promise<string> =>
     new SignJWT({
@@ -281,6 +282,12 @@ describe('gateway sales routes (e2e)', () => {
         'sales:override-price',
         'sales:override-credit',
       ],
+    });
+    // A customer account: signed in, holds no staff permission at all.
+    meToken = await mint({
+      sub: '0190f0aa-0000-7000-8000-0000000000d2',
+      role: 'CUSTOMER',
+      permissions: [],
     });
   }, 300_000);
 
@@ -772,5 +779,148 @@ describe('gateway sales routes (e2e)', () => {
     // 200, or inventory's account of the stock: what matters is that the
     // gateway itself did not refuse a write the caller may perform.
     expect(plainConfirm.status).not.toBe(403);
+  });
+
+  it('serves a customer only their own catalog, orders and statement', async () => {
+    // A second account, with its own list: the same SKU at another price.
+    const meList = await http()
+      .post('/v1/price-lists')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        code: 'E2E-ME',
+        name: 'E2E customer app',
+        items: [
+          {
+            itemId: state.itemId,
+            currency: 'SYP',
+            minQty: '1',
+            unitPrice: '15000',
+          },
+        ],
+      })
+      .expect(201);
+    const meCustomer = await http()
+      .post('/v1/customers')
+      .set('authorization', `Bearer ${staffToken}`)
+      .send({
+        code: 'E2E-C-ME',
+        type: 'RETAIL',
+        name: 'E2E app customer',
+        userId: '0190f0aa-0000-7000-8000-0000000000d2',
+        priceListId: meList.body.priceList.priceListId,
+      })
+      .expect(201);
+    const meCustomerId = meCustomer.body.customer.customerId as string;
+
+    // The catalog is their list, joined with inventory's balance (ADR-057).
+    const catalog = await http()
+      .get('/v1/me/catalog')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(catalog.body.customerId).toBe(meCustomerId);
+    expect(catalog.body.priceListCode).toBe('E2E-ME');
+    expect(catalog.body.items).toHaveLength(1);
+    expect(catalog.body.items[0]).toMatchObject({
+      itemId: state.itemId,
+      currency: 'SYP',
+      unitPrice: '15000',
+      tiers: [{ minQty: '1', unitPrice: '15000' }],
+    });
+    expect(catalog.body.items[0].availability).not.toBeNull();
+    expect(
+      Number(catalog.body.items[0].availability.available),
+    ).toBeGreaterThan(0);
+
+    // ... and the staff list still prices the same today's customer at 12,000.
+    const staffList = await http()
+      .get(`/v1/price-lists/${state.priceListId}`)
+      .set('authorization', `Bearer ${staffToken}`)
+      .expect(200);
+    expect(staffList.body.priceList.items[0].unitPrice).toBe('12000');
+
+    // An order placed in the app: REQUESTED, CUSTOMER_APP, priced by the list.
+    const placed = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '2' }],
+      })
+      .expect(201);
+    expect(placed.body.order).toMatchObject({
+      customerId: meCustomerId,
+      source: 'CUSTOMER_APP',
+      status: 'REQUESTED',
+      total: '30000',
+    });
+    const meOrderId = placed.body.order.orderId as string;
+
+    // Staff see what the app asked for.
+    const forStaff = await http()
+      .get(`/v1/orders?customerId=${meCustomerId}`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(forStaff.body.total).toBe(1);
+    expect(forStaff.body.orders[0]).toMatchObject({
+      orderId: meOrderId,
+      source: 'CUSTOMER_APP',
+      status: 'REQUESTED',
+    });
+
+    // Their list is theirs only.
+    const mine = await http()
+      .get('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(mine.body.total).toBe(1);
+    expect(
+      (mine.body.orders as Array<{ orderId: string; customerId: string }>).map(
+        (order) => [order.orderId, order.customerId],
+      ),
+    ).toEqual([[meOrderId, meCustomerId]]);
+
+    const own = await http()
+      .get(`/v1/me/orders/${meOrderId}`)
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(own.body.order.orderId).toBe(meOrderId);
+
+    // Another customer's order id is NOT FOUND — never forbidden, never theirs.
+    const foreign = await http()
+      .get(`/v1/me/orders/${state.orderId}`)
+      .set('authorization', `Bearer ${meToken}`);
+    expect(foreign.status).toBe(404);
+
+    // The statement is theirs: a new account owes nothing, and the staff
+    // customer's 72,000 debt is nowhere in it.
+    const statement = await http()
+      .get('/v1/me/statement?currency=SYP')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(statement.body).toMatchObject({
+      customerId: meCustomerId,
+      currency: 'SYP',
+      openingBalance: '0',
+      closingBalance: '0',
+    });
+    expect(statement.body.entries).toEqual([]);
+
+    // A manual price is not a customer's decision.
+    const priced = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1', unitPrice: '1' }],
+      });
+    expect(priced.status).toBe(403);
+
+    // A signed-in user with no customer record has no account here.
+    const unlinked = await http()
+      .get('/v1/me/catalog')
+      .set('authorization', `Bearer ${readerToken}`);
+    expect(unlinked.status).toBe(404);
   });
 });

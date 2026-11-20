@@ -8,6 +8,8 @@ import {
   type CustomerCreateResponse,
   type CustomerGetMessage,
   type CustomerGetResponse,
+  type CustomerMeMessage,
+  type CustomerMeResponse,
   type CustomerMergeMessage,
   type CustomerMergeResponse,
   type CustomerSnapshot,
@@ -403,6 +405,21 @@ export class CustomerService {
       customer: toSnapshot(customer),
       merged: toSnapshot(merged),
     };
+  }
+
+  /**
+   * M4.11: the customer the token belongs to. `userId` is unique, so the claim
+   * cannot name two records; no record is `not_found`, and the answer never
+   * depends on anything the caller controls besides `sub`.
+   */
+  async me(message: CustomerMeMessage): Promise<CustomerMeResponse> {
+    const customer = await this.prisma.customer.findUnique({
+      where: { userId: message.userId },
+    });
+    if (customer === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    return { ok: true, customer: toSnapshot(customer) };
   }
 
   async get(message: CustomerGetMessage): Promise<CustomerGetResponse> {
