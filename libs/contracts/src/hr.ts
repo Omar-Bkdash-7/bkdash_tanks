@@ -873,7 +873,11 @@ export type WageAdjustmentCreateResponse = z.infer<
   typeof wageAdjustmentCreateResponseSchema
 >;
 
-/** Voiding is refused once a payroll applied it (`already_applied`). */
+/**
+ * Voiding is refused once a payroll applied the adjustment (`already_applied`),
+ * and for an advance a payroll already recovered part of (`partially_recovered`)
+ * — that money was withheld from a payslip and cannot be undone by a void.
+ */
 export const wageAdjustmentVoidMessageSchema = z
   .object({
     adjustmentId: z.uuid(),
@@ -899,7 +903,12 @@ export const wageAdjustmentVoidResponseSchema = z.union([
   z
     .object({
       ok: z.literal(false),
-      reason: z.enum(['not_found', 'already_voided', 'already_applied']),
+      reason: z.enum([
+        'not_found',
+        'already_voided',
+        'already_applied',
+        'partially_recovered',
+      ]),
     })
     .strict(),
 ]);

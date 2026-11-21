@@ -339,6 +339,58 @@ describe('wage adjustments (integration)', () => {
     ).resolves.toMatchObject({ status: 'APPLIED', voidedAt: null });
   });
 
+  it('refuses to void an advance a payroll partly recovered', async () => {
+    const workerId = await createWorker('ADJ-PARTIAL');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '1000',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-16',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+    const adjustmentId = created.adjustment.adjustmentId;
+
+    // What M5.3 leaves behind after recovering part of the advance: the row is
+    // still ACTIVE, with 400 of its 1000 already withheld from a payslip.
+    await prisma.wageAdjustment.update({
+      where: { id: adjustmentId },
+      data: { recoveredAmount: '400', status: 'ACTIVE' },
+    });
+
+    await expect(
+      adjustments.void({
+        adjustmentId,
+        reason: 'typo in the amount',
+        actor: { userId: actorId },
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'partially_recovered' });
+
+    const row = await prisma.wageAdjustment.findUniqueOrThrow({
+      where: { id: adjustmentId },
+    });
+    expect(row.status).toBe('ACTIVE');
+    expect(row.voidedAt).toBeNull();
+    expect(row.recoveredAmount.toString()).toBe('400');
+
+    // Nothing was settled behind finance's back: the paid event stands and no
+    // voided event was written.
+    await expect(
+      prisma.outboxEvent.count({
+        where: { type: HR_ADVANCE_PAID_EVENT, aggregateId: adjustmentId },
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      prisma.outboxEvent.count({
+        where: { type: HR_ADVANCE_VOIDED_EVENT, aggregateId: adjustmentId },
+      }),
+    ).resolves.toBe(0);
+  });
+
   it('refuses an unknown worker and lists by status', async () => {
     await expect(
       adjustments.create({
