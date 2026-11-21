@@ -29,6 +29,15 @@ const CONFLICT = new Set([
   'entries_exist',
   'key_conflict',
   'request_in_progress',
+  // hr (M5.4): a duplicate day, a period that is not DRAFT any more, an
+  // advance or a wage already settled, and pay periods that overlap.
+  'duplicate_record',
+  'duplicate_period',
+  'not_calculated',
+  'not_approved',
+  'already_paid',
+  'already_applied',
+  'already_cancelled',
 ]);
 
 const UNPROCESSABLE = new Set([
@@ -45,6 +54,12 @@ const UNPROCESSABLE = new Set([
   'invalid_movement',
   'insufficient_stock',
   'nothing_to_restock',
+  // hr (M5.4): a request that is well-formed but not acceptable.
+  'unknown_worker',
+  'missing_rate',
+  'missing_fx_rate',
+  'invalid_range',
+  'invalid_period',
 ]);
 
 export function throwRefusal(reason: string, message?: string): never {

@@ -1,6 +1,15 @@
 import { formatDocNo, nextDocNo } from '@bkdash/common';
 import {
+  HR_WAGE_PAID_EVENT,
+  makeEventEnvelope,
+  newEventId,
+  type PayrollItemPayMessage,
+  type PayrollItemPayResponse,
   type PayrollItemSnapshot,
+  type PayrollPeriodApproveMessage,
+  type PayrollPeriodApproveResponse,
+  type PayrollPeriodCancelMessage,
+  type PayrollPeriodCancelResponse,
   type PayrollPeriodCalculateMessage,
   type PayrollPeriodCalculateResponse,
   type PayrollPeriodCreateMessage,
@@ -12,6 +21,7 @@ import {
   type PayrollPeriodsListResponse,
 } from '@bkdash/contracts';
 import { Decimal } from 'decimal.js';
+import type { OutboxService } from '@bkdash/outbox';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { calculatePayroll } from './payroll-calculator.js';
@@ -135,13 +145,21 @@ export interface PayrollServiceOptions {
   baseCurrency: string;
   /** `PAYROLL_OVERTIME_COEFFICIENT` (09-hr.md rule 3). */
   overtimeCoefficient: number;
+  /** Writes `hr.wage.paid.v1` in the payment's transaction (M5.4). */
+  outbox?: OutboxService;
+  /** Injectable clock so a test can pin the payment date. */
+  now?: () => Date;
 }
 
 export class PayrollService {
+  private readonly now: () => Date;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly options: PayrollServiceOptions,
-  ) {}
+  ) {
+    this.now = options.now ?? (() => new Date());
+  }
 
   async create(
     message: PayrollPeriodCreateMessage,
@@ -438,6 +456,183 @@ export class PayrollService {
         period: toPeriodSnapshot(updated),
         items,
         totalNetBase: totalNetBase.toDecimalPlaces(2).toFixed(2),
+      } as const;
+    });
+  }
+
+  /**
+   * CALCULATED → APPROVED (M5.4). From here the snapshot is final: the period
+   * can no longer be recalculated, and every item is paid from these amounts.
+   */
+  async approve(
+    message: PayrollPeriodApproveMessage,
+  ): Promise<PayrollPeriodApproveResponse> {
+    const period = await this.prisma.payrollPeriod.findUnique({
+      where: { id: message.periodId },
+    });
+    if (period === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (period.status !== 'CALCULATED') {
+      return { ok: false, reason: 'not_calculated' };
+    }
+
+    const updated = await this.prisma.payrollPeriod.update({
+      where: { id: period.id },
+      data: {
+        status: 'APPROVED',
+        // `<doc>`: confirmedAt/By IS the approval (09-hr.md).
+        confirmedAt: this.now(),
+        confirmedBy: message.actor.userId,
+        version: { increment: 1 },
+        updatedBy: message.actor.userId,
+      },
+    });
+    return { ok: true, period: toPeriodSnapshot(updated) };
+  }
+
+  /**
+   * An unpaid period is cancelled with who/when/why. A period with any paid
+   * item is refused: the wages already left, and reversing a payment is a
+   * finance decision, not a payroll edit.
+   */
+  async cancel(
+    message: PayrollPeriodCancelMessage,
+  ): Promise<PayrollPeriodCancelResponse> {
+    const period = await this.prisma.payrollPeriod.findUnique({
+      where: { id: message.periodId },
+      include: {
+        items: { where: { status: 'PAID' }, select: { id: true } },
+      },
+    });
+    if (period === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (period.status === 'CANCELLED') {
+      return { ok: false, reason: 'already_cancelled' };
+    }
+    if (period.status === 'PAID' || period.items.length > 0) {
+      return { ok: false, reason: 'already_paid' };
+    }
+
+    const updated = await this.prisma.payrollPeriod.update({
+      where: { id: period.id },
+      data: {
+        status: 'CANCELLED',
+        cancelledAt: this.now(),
+        cancelledBy: message.actor.userId,
+        cancelReason: message.reason,
+        version: { increment: 1 },
+        updatedBy: message.actor.userId,
+      },
+    });
+    return { ok: true, period: toPeriodSnapshot(updated) };
+  }
+
+  /**
+   * One item, one payment (09-hr.md rule 4). The conditional update is the
+   * guard: only the transaction that moves the row out of PENDING publishes
+   * `hr.wage.paid.v1`, so paying an item twice answers `already_paid` and
+   * leaves one event. When the last item is paid the period closes as PAID.
+   */
+  async payItem(message: PayrollItemPayMessage): Promise<PayrollItemPayResponse> {
+    return this.prisma.$transaction(async (tx) => {
+      const item = await tx.payrollItem.findUnique({
+        where: { id: message.itemId },
+        include: {
+          period: true,
+          worker: { select: { fullName: true } },
+        },
+      });
+      if (item === null) {
+        return { ok: false, reason: 'not_found' } as const;
+      }
+      // The item's own state first: a second payment of a paid item is that,
+      // not a complaint about the period (which may have closed as PAID).
+      if (item.status === 'PAID') {
+        return { ok: false, reason: 'already_paid' } as const;
+      }
+      if (item.period.status !== 'APPROVED') {
+        return { ok: false, reason: 'not_approved' } as const;
+      }
+
+      const paidAt = this.now();
+      const businessDate =
+        message.businessDate ?? paidAt.toISOString().slice(0, 10);
+
+      const claimed = await tx.payrollItem.updateMany({
+        where: { id: item.id, status: 'PENDING' },
+        data: {
+          status: 'PAID',
+          paidAt,
+          paidBy: message.actor.userId,
+          method: message.method,
+          ...(message.accountId === undefined
+            ? {}
+            : { accountId: message.accountId }),
+          ...(message.reference === undefined
+            ? {}
+            : { reference: message.reference }),
+          ...(message.note === undefined ? {} : { note: message.note }),
+        },
+      });
+      if (claimed.count === 0) {
+        return { ok: false, reason: 'already_paid' } as const;
+      }
+
+      const updated = await tx.payrollItem.findUniqueOrThrow({
+        where: { id: item.id },
+      });
+
+      if (this.options.outbox !== undefined) {
+        await this.options.outbox.add(
+          tx,
+          makeEventEnvelope({
+            type: HR_WAGE_PAID_EVENT,
+            version: 1,
+            producer: 'hr',
+            occurredAt: paidAt.toISOString(),
+            correlationId: newEventId(),
+            actor: { userId: message.actor.userId },
+            data: {
+              payrollItemId: updated.id,
+              workerId: updated.workerId,
+              workerName: item.worker.fullName,
+              netAmount: updated.netAmount.toString(),
+              currency: updated.currency,
+              fxRate: updated.fxRate.toString(),
+              accountId: updated.accountId,
+              periodName: item.period.name,
+              businessDate,
+            },
+          }),
+          { aggregateType: 'PayrollItem', aggregateId: updated.id },
+        );
+      }
+
+      const stillPending = await tx.payrollItem.count({
+        where: { periodId: item.periodId, status: 'PENDING' },
+      });
+      const period =
+        stillPending === 0
+          ? await tx.payrollPeriod.update({
+              where: { id: item.periodId },
+              data: {
+                status: 'PAID',
+                paidAt,
+                paidBy: message.actor.userId,
+                version: { increment: 1 },
+                updatedBy: message.actor.userId,
+              },
+            })
+          : await tx.payrollPeriod.findUniqueOrThrow({
+              where: { id: item.periodId },
+            });
+
+      return {
+        ok: true,
+        item: toItemSnapshot(updated),
+        period: toPeriodSnapshot(period),
       } as const;
     });
   }
