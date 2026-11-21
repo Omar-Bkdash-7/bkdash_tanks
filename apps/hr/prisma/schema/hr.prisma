@@ -1,0 +1,262 @@
+/// Workers, their pay history, attendance, advances and payroll
+/// (docs/design/09-hr.md). The shared structural tables live in common.prisma;
+/// the CHECK constraints and the rate-period exclusion constraint that Prisma
+/// cannot declare are hand-written in the migration SQL (02-conventions.md).
+///
+/// A worker is a record, not a user: nothing here joins across services. The
+/// `accountId` on an advance and a payroll item is a soft reference to
+/// finance's accounts, and the events published later carry it there.
+
+enum WorkerStatus {
+  ACTIVE
+  INACTIVE
+  TERMINATED
+}
+
+/// DAILY = a day rate, MONTHLY = a monthly salary (09-hr.md rules 1 and 2).
+enum PayType {
+  DAILY
+  MONTHLY
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  HALF_DAY
+  PAID_LEAVE
+  UNPAID_LEAVE
+  HOLIDAY
+}
+
+enum AdjustmentKind {
+  ADVANCE
+  DEDUCTION
+  BONUS
+  OVERTIME_PAY
+}
+
+/// ACTIVE = still to be recovered or applied; APPLIED = used by a payroll
+/// item; VOIDED = reversed before it was applied.
+enum AdjustmentStatus {
+  ACTIVE
+  APPLIED
+  VOIDED
+}
+
+enum PayrollStatus {
+  DRAFT
+  CALCULATED
+  APPROVED
+  PAID
+  CANCELLED
+}
+
+enum PayrollItemStatus {
+  PENDING
+  PAID
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  OTHER
+}
+
+/// Master data: retired with `status`, never deleted (02-conventions.md).
+model Worker {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code     String       @unique @db.VarChar(20)
+  fullName String       @map("full_name") @db.VarChar(120)
+  phone    String?      @db.VarChar(20)
+  jobTitle String?      @map("job_title") @db.VarChar(80)
+
+  hireDate        DateTime? @map("hire_date") @db.Date
+  terminationDate DateTime? @map("termination_date") @db.Date
+
+  status WorkerStatus @default(ACTIVE)
+  payType PayType @map("pay_type")
+
+  /// The currency this worker is paid in (09-hr.md `workers`).
+  payCurrency String @map("pay_currency") @db.Char(3)
+  notes       String? @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  rates        WorkerRate[]
+  attendance   AttendanceRecord[]
+  adjustments  WageAdjustment[]
+  payrollItems PayrollItem[]
+
+  @@index([status])
+  @@map("workers")
+}
+
+/// Pay history. The rate used in a payroll is the one in force on the last day
+/// of the period. Periods may not overlap per worker — that rule is an
+/// exclusion constraint over `daterange(effective_from, effective_to)`, added
+/// in its own migration because Prisma cannot express it.
+model WorkerRate {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  workerId String @map("worker_id") @db.Uuid
+  worker   Worker @relation(fields: [workerId], references: [id], onDelete: Restrict)
+
+  /// Daily wage for DAILY, monthly salary for MONTHLY.
+  rate     Decimal @db.Decimal(18, 2)
+  currency String  @db.Char(3)
+
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  /// null = still in force.
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+
+  createdBy String?  @map("created_by") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([workerId, effectiveFrom])
+  @@index([workerId, effectiveFrom])
+  @@map("worker_rates")
+}
+
+/// One row per worker per day; bulk entry writes a whole day (M5.2).
+model AttendanceRecord {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  workerId String @map("worker_id") @db.Uuid
+  worker   Worker @relation(fields: [workerId], references: [id], onDelete: Restrict)
+
+  workDate      DateTime         @map("work_date") @db.Date
+  status        AttendanceStatus
+  overtimeHours Decimal          @default(0) @map("overtime_hours") @db.Decimal(5, 2)
+  note          String?          @db.Text
+
+  recordedBy String   @map("recorded_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy  String?  @map("created_by") @db.Uuid
+  updatedBy  String?  @map("updated_by") @db.Uuid
+
+  @@unique([workerId, workDate])
+  @@map("attendance_records")
+}
+
+/// Advances, deductions, bonuses and overtime pay (M5.2). An ADVANCE is paid
+/// when recorded (event `hr.advance.paid`) and recovered from the next payroll;
+/// whatever the net cannot absorb stays ACTIVE.
+model WageAdjustment {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  workerId String @map("worker_id") @db.Uuid
+  worker   Worker @relation(fields: [workerId], references: [id], onDelete: Restrict)
+
+  kind     AdjustmentKind
+  /// Greater than zero (CHECK in the migration).
+  amount   Decimal @db.Decimal(18, 2)
+  currency String  @db.Char(3)
+  fxRate   Decimal @map("fx_rate") @db.Decimal(18, 6)
+
+  businessDate DateTime @map("business_date") @db.Date
+
+  status AdjustmentStatus @default(ACTIVE)
+
+  /// Set when a payroll item recovers or applies this row.
+  payrollItemId String?      @map("payroll_item_id") @db.Uuid
+  payrollItem   PayrollItem? @relation(fields: [payrollItemId], references: [id], onDelete: SetNull)
+
+  /// Advances only: how the money went out and from which account.
+  method    PaymentMethod?
+  accountId String?        @map("account_id") @db.Uuid
+
+  reason String? @db.Text
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  @@index([workerId, status])
+  @@index([businessDate])
+  @@map("wage_adjustments")
+}
+
+/// A payroll run over a period; `confirmedAt/By` means approval (09-hr.md).
+model PayrollPeriod {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  docNo String @unique @map("doc_no") @db.VarChar(30)
+  name  String @db.VarChar(60)
+
+  startDate DateTime @map("start_date") @db.Date
+  endDate   DateTime @map("end_date") @db.Date
+
+  status PayrollStatus @default(DRAFT)
+
+  paidAt DateTime? @map("paid_at") @db.Timestamptz(6)
+  paidBy String?   @map("paid_by") @db.Uuid
+
+  version      Int       @default(1)
+  confirmedAt  DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  confirmedBy  String?   @map("confirmed_by") @db.Uuid
+  cancelledAt  DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy  String?   @map("cancelled_by") @db.Uuid
+  cancelReason String?   @map("cancel_reason") @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  items PayrollItem[]
+
+  @@unique([startDate, endDate])
+  @@map("payroll_periods")
+}
+
+/// The calculation's snapshot: changing a formula never alters an old payroll
+/// (09-hr.md rule 2). Amounts are in the item's own currency; `netBase` is the
+/// period's base-currency figure for the reports.
+model PayrollItem {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  periodId String        @map("period_id") @db.Uuid
+  period   PayrollPeriod @relation(fields: [periodId], references: [id], onDelete: Cascade)
+
+  workerId String @map("worker_id") @db.Uuid
+  worker   Worker @relation(fields: [workerId], references: [id], onDelete: Restrict)
+
+  payType  PayType @map("pay_type")
+  rate     Decimal @db.Decimal(18, 2)
+  currency String  @db.Char(3)
+  fxRate   Decimal @map("fx_rate") @db.Decimal(18, 6)
+
+  daysWorked      Decimal @map("days_worked") @db.Decimal(6, 2)
+  grossAmount     Decimal @map("gross_amount") @db.Decimal(18, 2)
+  overtimeAmount  Decimal @default(0) @map("overtime_amount") @db.Decimal(18, 2)
+  bonusAmount     Decimal @default(0) @map("bonus_amount") @db.Decimal(18, 2)
+  deductionAmount Decimal @default(0) @map("deduction_amount") @db.Decimal(18, 2)
+  advanceRecovered Decimal @default(0) @map("advance_recovered") @db.Decimal(18, 2)
+  netAmount       Decimal @map("net_amount") @db.Decimal(18, 2)
+  netBase         Decimal @map("net_base") @db.Decimal(18, 2)
+
+  status PayrollItemStatus @default(PENDING)
+
+  paidAt    DateTime?     @map("paid_at") @db.Timestamptz(6)
+  paidBy    String?       @map("paid_by") @db.Uuid
+  method    PaymentMethod?
+  accountId String?       @map("account_id") @db.Uuid
+  reference String?       @db.VarChar(80)
+  note      String?       @db.Text
+
+  adjustments WageAdjustment[]
+
+  @@unique([periodId, workerId])
+  @@index([status])
+  @@map("payroll_items")
+}

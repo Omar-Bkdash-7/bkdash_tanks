@@ -55,11 +55,11 @@ REBUILD_IMAGES="${K8S_REBUILD_IMAGES:-0}"
 # built, never loaded and never waited on, so the cluster keeps whatever stale
 # tag the node held — the exact failure that made `/v1/boms` answer 404 while
 # the Deployment looked Ready.
-SERVICES=(auth notification gateway inventory procurement production sales)
+SERVICES=(auth notification gateway inventory procurement production sales hr)
 # The services that own a schema, in the same order; `migrate-<service>`.
 # A service missing here keeps a schema from an earlier run, so a new migration
 # is never applied and the service fails at its first query.
-MIGRATED_SERVICES=(auth notification inventory procurement production sales)
+MIGRATED_SERVICES=(auth notification inventory procurement production sales hr)
 
 require() {
   command -v "$1" >/dev/null 2>&1 || {

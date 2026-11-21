@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         service:
-          [auth, notification, gateway, inventory, procurement, production, sales]
+          [auth, notification, gateway, inventory, procurement, production, sales, hr]
 
     steps:
       - uses: actions/checkout@v4
