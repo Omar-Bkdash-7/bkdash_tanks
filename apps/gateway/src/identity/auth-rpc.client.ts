@@ -56,9 +56,13 @@ import {
   type AuthUsersListMessage,
   type AuthUsersListResponse,
 } from '@bkdash/contracts';
-import { RpcClient, type RpcRequestOptions } from '@bkdash/messaging';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import {
+  MessagingSupervisor,
+  RpcClient,
+  type MessagingSession,
+  type RpcRequestOptions,
+} from '@bkdash/messaging';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { AUTH_RPC_TRANSPORT, GATEWAY_RABBIT_URL } from '../tokens.js';
 import type { AuthRpcPort } from './auth-rpc.port.js';
@@ -112,8 +116,7 @@ export interface AuthRpcTransport {
 export class AuthRpcClient
   implements AuthRpcPort, OnApplicationBootstrap, OnApplicationShutdown
 {
-  private connection?: ChannelModel;
-  private channel?: Channel;
+  private supervisor?: MessagingSupervisor;
   private transport?: AuthRpcTransport;
 
   constructor(
@@ -143,36 +146,56 @@ export class AuthRpcClient
       return;
     }
 
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error({ err: err.message }, 'gateway.identity.connection_error');
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'gateway.identity',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the Direct Reply-To channel on one live connection. The supervisor
+   * runs it again after a broker restart; while it is disconnected the
+   * transport is undefined, so the identity routes answer 503 rather than
+   * hanging on a channel that no longer exists.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'gateway.identity.channel_error');
     });
 
-    const rpc = new RpcClient(this.channel, IDENTITY_RPC_TIMEOUT_MS);
+    const rpc = new RpcClient(channel, IDENTITY_RPC_TIMEOUT_MS);
     await rpc.start();
     this.transport = rpc;
     this.logger?.info({ routes: 'identity' }, 'gateway.identity.rpc_ready');
+
+    return {
+      stop: async () => {
+        if (this.transport === rpc) {
+          this.transport = undefined;
+        }
+        await rpc.stop().catch(() => undefined);
+        // A channel killed by the broker never settles its close promise —
+        // cap it (the M1.3 transport lesson, ephemeral.ts).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
     if (this.injectedTransport) {
       return; // Not ours to stop.
     }
-    if (this.transport instanceof RpcClient) {
-      await this.transport.stop().catch(() => undefined);
-    }
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
     this.transport = undefined;
-    // A channel killed by the broker never settles its close promise — cap
-    // it (the M1.3 transport lesson, ephemeral.ts).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.connection?.close().catch(() => undefined);
   }
 
   async register(message: AuthRegisterMessage): Promise<AuthRegisterResponse> {

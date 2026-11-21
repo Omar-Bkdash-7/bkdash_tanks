@@ -17,12 +17,13 @@ import {
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import {
   EventPublisher,
+  MessagingSupervisor,
   RpcServer,
   setupTopology,
   publishEphemeralCommand,
+  type MessagingSession,
 } from '@bkdash/messaging';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import type { OtpConfig } from '../config/otp.config.js';
 import type { AuthRateLimitConfig } from '../config/rate-limit.config.js';
@@ -63,11 +64,7 @@ export const AUTH_RPC_RABBIT_URL = Symbol('bkdash.auth.rpc.rabbitUrl');
  */
 @Injectable()
 export class AuthRpcRunner {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private eventsChannel?: amqp.ConfirmChannel;
-  private consumerTags: string[] = [];
-  private outboxWorker?: OutboxWorker;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -88,16 +85,26 @@ export class AuthRpcRunner {
     if (!this.rabbitUrl) {
       return; // Brokerless boot.
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error({ err: err.message }, 'auth.rpc.connection_error');
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'auth.rpc',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the auth queues and outbox worker on one live connection; the
+   * supervisor runs it again after every reconnect.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'auth.rpc.channel_error');
     });
-
-    const channel = this.channel;
+    const consumerTags: string[] = [];
     const publishOtp: OtpCommandPublisher = async (command, ttlMs) => {
       await publishEphemeralCommand(channel, OTP_SEND_COMMAND, command, {
         ttlMs,
@@ -149,52 +156,52 @@ export class AuthRpcRunner {
     });
 
     const server = new RpcServer(channel);
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_OTP_REQUEST_RPC, (raw, ctx) =>
         otpHandlers.handleRequest(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_OTP_VERIFY_RPC, (raw, ctx) =>
         otpHandlers.handleVerify(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_REGISTER_RPC, (raw, ctx) =>
         registerHandlers.handleRegister(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_REFRESH_RPC, (raw, ctx) =>
         sessionHandlers.handleRefresh(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_LOGOUT_RPC, (raw, ctx) =>
         sessionHandlers.handleLogout(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_USER_CREATE_RPC, (raw, ctx) =>
         userAdminHandlers.handleCreate(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_USER_SET_PERMISSIONS_RPC, (raw, ctx) =>
         userAdminHandlers.handleSetPermissions(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_USER_SET_STATUS_RPC, (raw, ctx) =>
         userAdminHandlers.handleSetStatus(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_USERS_LIST_RPC, (raw, ctx) =>
         userAdminHandlers.handleList(raw, ctx),
       ),
     );
-    this.consumerTags.push(
+    consumerTags.push(
       await server.serve(AUTH_USERS_BY_PERMISSION_RPC, (raw, ctx) =>
         userAdminHandlers.handleByPermission(raw, ctx),
       ),
@@ -203,13 +210,13 @@ export class AuthRpcRunner {
     // The outbox side: assert the events exchange (idempotent), then publish
     // due rows on a CONFIRM channel — the worker resolves per-row only after
     // the broker confirms.
-    this.eventsChannel = await this.connection.createConfirmChannel();
-    this.eventsChannel.on('error', (err: Error) => {
+    const eventsChannel = await connection.createConfirmChannel();
+    eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'auth.outbox.channel_error');
     });
-    await setupTopology(this.eventsChannel, { bindings: [] });
-    const publisher = new EventPublisher({ channel: this.eventsChannel });
-    this.outboxWorker = new OutboxWorker({
+    await setupTopology(eventsChannel, { bindings: [] });
+    const publisher = new EventPublisher({ channel: eventsChannel });
+    const outboxWorker = new OutboxWorker({
       client: this.prisma,
       publisher,
       ...(this.logger
@@ -223,7 +230,7 @@ export class AuthRpcRunner {
           }
         : {}),
     });
-    this.outboxWorker.start();
+    outboxWorker.start();
 
     this.logger?.info(
       {
@@ -242,22 +249,26 @@ export class AuthRpcRunner {
       },
       'auth.rpc.serving',
     );
+
+    return {
+      stop: async () => {
+        await outboxWorker.stop().catch(() => undefined);
+        for (const tag of consumerTags) {
+          await channel.cancel(tag).catch(() => undefined);
+        }
+        // A channel killed by the broker (e.g. a 404) never settles its close
+        // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+        await eventsChannel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    await this.outboxWorker?.stop().catch(() => undefined);
-    this.outboxWorker = undefined;
-    for (const tag of this.consumerTags) {
-      await this.channel?.cancel(tag).catch(() => undefined);
-    }
-    this.consumerTags = [];
-    // A channel killed by the broker (e.g. a 404) never settles its close
-    // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.eventsChannel?.close().catch(() => undefined);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }

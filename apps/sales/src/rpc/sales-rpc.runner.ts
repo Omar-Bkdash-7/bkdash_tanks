@@ -47,14 +47,15 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  MessagingSupervisor,
   RpcClient,
   RpcServer,
   setupTopology,
+  type MessagingSession,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CustomerService } from '../customers/customer.service.js';
@@ -123,15 +124,14 @@ export const SALES_FACTORY_TIMEZONE = Symbol('bkdash.sales.factoryTimezone');
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e and unit tests) stay legitimate, the inventory/M1.4 pattern.
+ *
+ * The wiring is a {@link MessagingSupervisor} session, so a broker restart
+ * restores the forty-odd queues, the consumers and the outbox worker instead
+ * of leaving them silently unbound.
  */
 @Injectable()
 export class SalesRpcRunner {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private eventsChannel?: ConfirmChannel;
-  private consumerTags: string[] = [];
-  private rpcClient?: RpcClient;
-  private outboxWorker?: OutboxWorker;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -148,22 +148,38 @@ export class SalesRpcRunner {
     }
     // An order without a date takes the factory's calendar day; booting
     // without the configured time zone would mean guessing it.
+    if (!this.timeZone) {
+      throw new Error('sales: FACTORY_TIMEZONE is not configured');
+    }
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'sales.rpc',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
+    });
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the sales queues, consumers, RPC client and outbox worker on one
+   * live connection; the supervisor re-runs it after every reconnect.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    // Checked again here: a reconnect must not build handlers that would
+    // silently fall back to UTC when dating an order.
     const timeZone = this.timeZone;
     if (!timeZone) {
       throw new Error('sales: FACTORY_TIMEZONE is not configured');
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error({ err: err.message }, 'sales.rpc.connection_error');
-    });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'sales.rpc.channel_error');
     });
+    const consumerTags: string[] = [];
 
-    const rpcClient = new RpcClient(this.channel);
+    const rpcClient = new RpcClient(channel);
     await rpcClient.start();
-    this.rpcClient = rpcClient;
     const items = new InventoryPriceItemsResolver({ client: rpcClient });
 
     const outbox = new OutboxService();
@@ -215,7 +231,7 @@ export class SalesRpcRunner {
       new ReconciliationService(this.prisma),
     );
 
-    const server = new RpcServer(this.channel);
+    const server = new RpcServer(channel);
     const queues: Array<
       [string, (raw: unknown, ctx: RpcHandlerContext) => Promise<unknown>]
     > = [
@@ -274,17 +290,17 @@ export class SalesRpcRunner {
       ],
     ];
     for (const [name, handler] of queues) {
-      this.consumerTags.push(await server.serve(name, handler));
+      consumerTags.push(await server.serve(name, handler));
     }
 
     // The events side: assert the exchange and both consumer bindings, then
     // publish due outbox rows on a CONFIRM channel so a row resolves only
     // after the broker confirms it.
-    this.eventsChannel = await this.connection.createConfirmChannel();
-    this.eventsChannel.on('error', (err: Error) => {
+    const eventsChannel = await connection.createConfirmChannel();
+    eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'sales.events.channel_error');
     });
-    await setupTopology(this.eventsChannel, {
+    await setupTopology(eventsChannel, {
       bindings: [
         {
           consumer: 'sales',
@@ -298,19 +314,19 @@ export class SalesRpcRunner {
         },
       ],
     });
-    const inventoryEvents = new InventoryEventsConsumer(this.channel, {
+    const inventoryEvents = new InventoryEventsConsumer(channel, {
       client: this.prisma,
       outbox,
       saga,
     });
-    const authEvents = new AuthEventsConsumer(this.channel, {
+    const authEvents = new AuthEventsConsumer(channel, {
       client: this.prisma,
     });
-    this.consumerTags.push(await inventoryEvents.start());
-    this.consumerTags.push(await authEvents.start());
+    consumerTags.push(await inventoryEvents.start());
+    consumerTags.push(await authEvents.start());
 
-    const publisher = new EventPublisher({ channel: this.eventsChannel });
-    this.outboxWorker = new OutboxWorker({
+    const publisher = new EventPublisher({ channel: eventsChannel });
+    const outboxWorker = new OutboxWorker({
       client: this.prisma,
       publisher,
       ...(this.logger
@@ -326,30 +342,33 @@ export class SalesRpcRunner {
           }
         : {}),
     });
-    this.outboxWorker.start();
+    outboxWorker.start();
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
       'sales.rpc.serving',
     );
+
+    return {
+      stop: async () => {
+        for (const tag of consumerTags) {
+          await channel.cancel(tag).catch(() => undefined);
+        }
+        await outboxWorker.stop().catch(() => undefined);
+        await rpcClient.stop().catch(() => undefined);
+        // A channel killed by the broker never settles its close promise —
+        // cap it (the M1.3 transport lesson).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+        await eventsChannel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    for (const tag of this.consumerTags) {
-      await this.channel?.cancel(tag).catch(() => undefined);
-    }
-    this.consumerTags = [];
-    await this.outboxWorker?.stop().catch(() => undefined);
-    this.outboxWorker = undefined;
-    await this.rpcClient?.stop().catch(() => undefined);
-    this.rpcClient = undefined;
-    // A channel killed by the broker never settles its close promise — cap it
-    // (the M1.3 transport lesson).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.eventsChannel?.close().catch(() => undefined);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }

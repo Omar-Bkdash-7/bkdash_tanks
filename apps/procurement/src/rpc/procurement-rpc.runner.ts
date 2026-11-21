@@ -24,14 +24,15 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  MessagingSupervisor,
   RpcClient,
   RpcServer,
   setupTopology,
+  type MessagingSession,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { SuppliersService } from '../suppliers/suppliers.service.js';
@@ -69,16 +70,14 @@ export const PROCUREMENT_RPC_RABBIT_URL = Symbol(
  *
  * A missing broker token makes the runner a no-op — bare boots (the generated
  * e2e, unit tests) stay legitimate, the inventory/M1.4 pattern.
+ *
+ * The wiring is a {@link MessagingSupervisor} session: a broker restart brings
+ * the twenty queues, the reply consumer and the outbox worker back instead of
+ * leaving them unbound.
  */
 @Injectable()
 export class ProcurementRpcRunner {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private eventsChannel?: amqp.ConfirmChannel;
-  private consumerTags: string[] = [];
-  private outboxWorker?: OutboxWorker;
-  private reconcileTimer?: NodeJS.Timeout;
-  private rpcClient?: RpcClient;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -91,22 +90,30 @@ export class ProcurementRpcRunner {
     if (!this.rabbitUrl) {
       return; // Brokerless boot.
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error(
-        { err: err.message },
-        'procurement.rpc.connection_error',
-      );
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'procurement.rpc',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the procurement queues, reply consumer, RPC client and outbox worker
+   * on one live connection; the supervisor re-runs it after every reconnect.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'procurement.rpc.channel_error');
     });
+    const consumerTags: string[] = [];
 
     const outbox = new OutboxService();
-    const rpcClient = new RpcClient(this.channel);
+    const rpcClient = new RpcClient(channel);
     await rpcClient.start();
-    this.rpcClient = rpcClient;
 
     const suppliers = new SuppliersRpcHandlers(
       new SuppliersService({ prisma: this.prisma }),
@@ -129,7 +136,7 @@ export class ProcurementRpcRunner {
       reconciliation,
     );
 
-    const server = new RpcServer(this.channel);
+    const server = new RpcServer(channel);
     const queues: Array<
       [string, (raw: unknown, ctx: RpcHandlerContext) => Promise<unknown>]
     > = [
@@ -170,14 +177,14 @@ export class ProcurementRpcRunner {
       ],
     ];
     for (const [name, handler] of queues) {
-      this.consumerTags.push(await server.serve(name, handler));
+      consumerTags.push(await server.serve(name, handler));
     }
 
     // The outbox side: assert the events exchange (idempotent), then publish
     // due rows on a CONFIRM channel — the worker resolves per row only after
     // the broker confirms.
-    this.eventsChannel = await this.connection.createConfirmChannel();
-    this.eventsChannel.on('error', (err: Error) => {
+    const eventsChannel = await connection.createConfirmChannel();
+    eventsChannel.on('error', (err: Error) => {
       this.logger?.error(
         { err: err.message },
         'procurement.outbox.channel_error',
@@ -185,7 +192,7 @@ export class ProcurementRpcRunner {
     });
     // The inventory reply side (M2.8): APPLIED / REJECTED move the invoice's
     // inventoryStatus on `procurement.inventory`.
-    await setupTopology(this.eventsChannel, {
+    await setupTopology(eventsChannel, {
       bindings: [
         {
           consumer: 'procurement',
@@ -194,12 +201,12 @@ export class ProcurementRpcRunner {
         },
       ],
     });
-    const movementsConsumer = new InventoryMovementsConsumer(this.channel, {
+    const movementsConsumer = new InventoryMovementsConsumer(channel, {
       client: this.prisma,
     });
-    this.consumerTags.push(await movementsConsumer.start());
-    const publisher = new EventPublisher({ channel: this.eventsChannel });
-    this.outboxWorker = new OutboxWorker({
+    consumerTags.push(await movementsConsumer.start());
+    const publisher = new EventPublisher({ channel: eventsChannel });
+    const outboxWorker = new OutboxWorker({
       client: this.prisma,
       publisher,
       ...(this.logger
@@ -215,16 +222,18 @@ export class ProcurementRpcRunner {
           }
         : {}),
     });
-    this.outboxWorker.start();
+    outboxWorker.start();
 
     // The reconciliation job of 06-procurement.md rule 4: a repair of the
     // invoice caches. Off by default; a deployment that wants it sets the
-    // interval (the M6 CronJob will call the same RPC).
+    // interval (the M6 CronJob will call the same RPC). Per session: a
+    // reconnect must not stack a second interval on the first.
+    let reconcileTimer: NodeJS.Timeout | undefined;
     const reconcileMs = Number(
       process.env.PROCUREMENT_RECONCILE_INTERVAL_MS ?? 0,
     );
     if (Number.isFinite(reconcileMs) && reconcileMs > 0) {
-      this.reconcileTimer = setInterval(() => {
+      reconcileTimer = setInterval(() => {
         void reconciliation.reconcile({}).catch((error: unknown) => {
           this.logger?.error(
             { err: error instanceof Error ? error.message : String(error) },
@@ -232,35 +241,37 @@ export class ProcurementRpcRunner {
           );
         });
       }, reconcileMs);
-      this.reconcileTimer.unref?.();
+      reconcileTimer.unref?.();
     }
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
       'procurement.rpc.serving',
     );
+
+    return {
+      stop: async () => {
+        if (reconcileTimer !== undefined) {
+          clearInterval(reconcileTimer);
+        }
+        await outboxWorker.stop().catch(() => undefined);
+        await rpcClient.stop().catch(() => undefined);
+        for (const tag of consumerTags) {
+          await channel.cancel(tag).catch(() => undefined);
+        }
+        // A channel killed by the broker never settles its close promise —
+        // cap it (the M1.3 transport lesson).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+        await eventsChannel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.reconcileTimer !== undefined) {
-      clearInterval(this.reconcileTimer);
-      this.reconcileTimer = undefined;
-    }
-    await this.outboxWorker?.stop().catch(() => undefined);
-    this.outboxWorker = undefined;
-    await this.rpcClient?.stop().catch(() => undefined);
-    this.rpcClient = undefined;
-    for (const tag of this.consumerTags) {
-      await this.channel?.cancel(tag).catch(() => undefined);
-    }
-    this.consumerTags = [];
-    // A channel killed by the broker never settles its close promise — cap it
-    // (the M1.3 transport lesson).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.eventsChannel?.close().catch(() => undefined);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }

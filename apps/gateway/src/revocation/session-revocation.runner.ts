@@ -1,8 +1,11 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { LOGGER } from '@bkdash/common';
-import { setupTopology } from '@bkdash/messaging';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import {
+  MessagingSupervisor,
+  setupTopology,
+  type MessagingSession,
+} from '@bkdash/messaging';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import {
   SessionRevocationConsumer,
@@ -32,12 +35,14 @@ const BINDINGS = [
  *
  * A missing broker token makes it all a no-op — brokerless boots (the bare
  * unit/e2e specs of M1.7) are legitimate, exactly like auth's runner.
+ *
+ * The wiring is a {@link MessagingSupervisor} session: after a broker restart
+ * the queue is re-bound and re-consumed, so a revocation published later still
+ * reaches Redis.
  */
 @Injectable()
 export class SessionRevocationRunner {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private consumerTag?: string;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     @Inject(SESSION_REVOCATIONS)
@@ -53,51 +58,62 @@ export class SessionRevocationRunner {
     if (!this.rabbitUrl) {
       return; // Brokerless boot.
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error(
-        { err: err.message },
-        'gateway.revocation.connection_error',
-      );
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'gateway.revocation',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Declares the topology and starts the revocation consumer on one live
+   * connection; the supervisor re-runs it after every reconnect.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error(
         { err: err.message },
         'gateway.revocation.channel_error',
       );
     });
 
-    const topology = await setupTopology(this.channel, {
+    const topology = await setupTopology(channel, {
       bindings: BINDINGS.map((binding) => ({ ...binding, patterns: [...binding.patterns] })),
     });
     const queue = topology.queues[0]?.queue ?? 'gateway.auth';
 
     const consumer = new SessionRevocationConsumer(
-      this.channel,
+      channel,
       this.store,
       this.accessTokenTtlSeconds ?? 900,
       this.logger,
     );
-    this.consumerTag = await consumer.start();
+    const consumerTag = await consumer.start();
 
     this.logger?.info(
       { queue, event: 'auth.session.revoked.*' },
       'gateway.revocation.consuming',
     );
+
+    return {
+      stop: async () => {
+        await channel.cancel(consumerTag).catch(() => undefined);
+        // A channel killed by the broker never settles its close promise —
+        // cap it (the M1.3 transport lesson, ephemeral.ts).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.consumerTag !== undefined) {
-      await this.channel?.cancel(this.consumerTag).catch(() => undefined);
-      this.consumerTag = undefined;
-    }
-    // A channel killed by the broker never settles its close promise — cap
-    // it (the M1.3 transport lesson, ephemeral.ts).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }

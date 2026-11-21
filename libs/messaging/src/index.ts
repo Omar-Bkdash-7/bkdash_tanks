@@ -24,3 +24,8 @@ export {
 } from './ephemeral.js';
 export { RpcClient, type RpcRequestOptions } from './rpc-client.js';
 export { RpcServer, type RpcHandlerContext } from './rpc-server.js';
+export {
+  MessagingSupervisor,
+  type MessagingSession,
+  type MessagingSupervisorOptions,
+} from './supervisor.js';
