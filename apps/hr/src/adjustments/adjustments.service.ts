@@ -172,6 +172,13 @@ export class AdjustmentsService {
     if (existing.status === 'APPLIED') {
       return { ok: false, reason: 'already_applied' };
     }
+    // A partly recovered advance is still ACTIVE, but part of it was already
+    // withheld from a payslip (M5.3 wrote `recovered_amount`). Voiding would
+    // hide money that left the worker's wage and leave that payslip claiming a
+    // deduction nothing explains: the recovery has to be settled first.
+    if (existing.kind === 'ADVANCE' && existing.recoveredAmount.gt(0)) {
+      return { ok: false, reason: 'partially_recovered' };
+    }
 
     const voidedAt = this.now();
     const row = await this.prisma.$transaction(async (tx) => {

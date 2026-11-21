@@ -38,6 +38,8 @@ const CONFLICT = new Set([
   'already_paid',
   'already_applied',
   'already_cancelled',
+  // An advance a payroll already recovered part of cannot be voided.
+  'partially_recovered',
 ]);
 
 const UNPROCESSABLE = new Set([
