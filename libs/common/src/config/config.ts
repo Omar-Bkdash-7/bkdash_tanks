@@ -11,6 +11,12 @@ export interface AppConfig {
   baseCurrency: string;
   secondaryCurrency: string;
   factoryTimezone: string;
+  /**
+   * Multiplier on an hour of overtime (09-hr.md rule 3). Configuration, not a
+   * code constant, because the factory's overtime policy changes without a
+   * deployment; 1.5 is the common rate.
+   */
+  payrollOvertimeCoefficient: number;
 }
 
 export function isValidTimeZone(tz: string): boolean {
@@ -63,6 +69,14 @@ export const envSchema = z
         message: 'must be a valid IANA time zone name',
       })
       .describe('IANA time zone used to compute business dates'),
+    PAYROLL_OVERTIME_COEFFICIENT: z.coerce
+      .number()
+      .min(1)
+      .max(10)
+      .default(1.5)
+      .describe(
+        'Multiplier on an hour of overtime when a payroll is calculated',
+      ),
   })
   .refine((env) => env.BASE_CURRENCY !== env.SECONDARY_CURRENCY, {
     message: 'BASE_CURRENCY and SECONDARY_CURRENCY must differ',
@@ -100,5 +114,6 @@ export function loadConfig(
     baseCurrency: env2.BASE_CURRENCY,
     secondaryCurrency: env2.SECONDARY_CURRENCY,
     factoryTimezone: env2.FACTORY_TIMEZONE,
+    payrollOvertimeCoefficient: env2.PAYROLL_OVERTIME_COEFFICIENT,
   } satisfies AppConfig);
 }

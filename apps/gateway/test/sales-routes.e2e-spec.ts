@@ -54,6 +54,7 @@ const config: AppConfig = {
   baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
+  payrollOvertimeCoefficient: 1.5,
 };
 
 /**

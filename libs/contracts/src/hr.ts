@@ -470,10 +470,216 @@ export type WageAdjustmentStatusContract = z.infer<
 export const hrPaymentMethodSchema = z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']);
 
 /** dec(18,6) on the wire: base units per one unit of the row's currency. */
+/** dec(18,6) on the wire: base units per one unit of the row's currency. */
 export const hrFxRateSchema = z
   .string()
   .trim()
   .regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be a rate with at most six decimals');
+
+export const HR_PAYROLL_PERIODS_CREATE_RPC = 'hr.payroll.periods.create';
+export const HR_PAYROLL_PERIODS_CALCULATE_RPC = 'hr.payroll.periods.calculate';
+export const HR_PAYROLL_PERIODS_GET_RPC = 'hr.payroll.periods.get';
+export const HR_PAYROLL_PERIODS_LIST_RPC = 'hr.payroll.periods.list';
+
+export const payrollStatusSchema = z.enum([
+  'DRAFT',
+  'CALCULATED',
+  'APPROVED',
+  'PAID',
+  'CANCELLED',
+]);
+export const payrollItemStatusSchema = z.enum(['PENDING', 'PAID']);
+
+export const payrollPeriodSnapshotSchema = z
+  .object({
+    periodId: z.uuid(),
+    docNo: z.string(),
+    name: z.string(),
+    startDate: z.iso.date(),
+    endDate: z.iso.date(),
+    status: payrollStatusSchema,
+    /** Approval (`confirmedAt/By` of `<doc>`) — M5.4. */
+    confirmedAt: z.iso.datetime({ offset: true }).nullable(),
+    paidAt: z.iso.datetime({ offset: true }).nullable(),
+    version: z.int(),
+    createdAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type PayrollPeriodSnapshot = z.infer<
+  typeof payrollPeriodSnapshotSchema
+>;
+
+/** The calculation's snapshot: changing a formula never alters an old payroll. */
+export const payrollItemSnapshotSchema = z
+  .object({
+    itemId: z.uuid(),
+    periodId: z.uuid(),
+    workerId: z.uuid(),
+    payType: payTypeSchema,
+    rate: z.string(),
+    currency: z.string(),
+    fxRate: z.string(),
+    daysWorked: z.string(),
+    grossAmount: z.string(),
+    overtimeAmount: z.string(),
+    bonusAmount: z.string(),
+    deductionAmount: z.string(),
+    advanceRecovered: z.string(),
+    netAmount: z.string(),
+    netBase: z.string(),
+    status: payrollItemStatusSchema,
+  })
+  .strict();
+
+export type PayrollItemSnapshot = z.infer<typeof payrollItemSnapshotSchema>;
+
+export const payrollPeriodCreateMessageSchema = z
+  .object({
+    name: z.string().trim().min(1).max(60),
+    startDate: z.iso.date(),
+    endDate: z.iso.date(),
+    actor: actorField,
+  })
+  .strict();
+
+export type PayrollPeriodCreateMessage = z.infer<
+  typeof payrollPeriodCreateMessageSchema
+>;
+
+export function parsePayrollPeriodCreateMessage(
+  value: unknown,
+): PayrollPeriodCreateMessage {
+  return payrollPeriodCreateMessageSchema.parse(value);
+}
+
+export const payrollPeriodCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), period: payrollPeriodSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['duplicate_period', 'invalid_range']),
+    })
+    .strict(),
+]);
+
+export type PayrollPeriodCreateResponse = z.infer<
+  typeof payrollPeriodCreateResponseSchema
+>;
+
+/**
+ * `fxRates` is base-units-per-one-unit for every currency a worker is paid in;
+ * the base currency itself is implicit (1). hr owns no exchange rates — finance
+ * does (M5.6) — so the caller supplies the rate the payroll is computed with,
+ * the way a document carries its own rate elsewhere in the system.
+ */
+export const payrollPeriodCalculateMessageSchema = z
+  .object({
+    periodId: z.uuid(),
+    fxRates: z.record(z.string(), hrFxRateSchema).default({}),
+    actor: actorField,
+  })
+  .strict();
+
+export type PayrollPeriodCalculateMessage = z.infer<
+  typeof payrollPeriodCalculateMessageSchema
+>;
+
+export function parsePayrollPeriodCalculateMessage(
+  value: unknown,
+): PayrollPeriodCalculateMessage {
+  return payrollPeriodCalculateMessageSchema.parse(value);
+}
+
+export const payrollPeriodCalculateResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      period: payrollPeriodSnapshotSchema,
+      items: z.int().min(0),
+      totalNetBase: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'not_found',
+        'not_draft',
+        'missing_rate',
+        'missing_fx_rate',
+      ]),
+    })
+    .strict(),
+]);
+
+export type PayrollPeriodCalculateResponse = z.infer<
+  typeof payrollPeriodCalculateResponseSchema
+>;
+
+export const payrollPeriodGetMessageSchema = z
+  .object({ periodId: z.uuid() })
+  .strict();
+
+export type PayrollPeriodGetMessage = z.infer<
+  typeof payrollPeriodGetMessageSchema
+>;
+
+export function parsePayrollPeriodGetMessage(
+  value: unknown,
+): PayrollPeriodGetMessage {
+  return payrollPeriodGetMessageSchema.parse(value);
+}
+
+export const payrollPeriodGetResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      period: payrollPeriodSnapshotSchema,
+      items: z.array(payrollItemSnapshotSchema),
+    })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['not_found']) })
+    .strict(),
+]);
+
+export type PayrollPeriodGetResponse = z.infer<
+  typeof payrollPeriodGetResponseSchema
+>;
+
+export const payrollPeriodsListMessageSchema = z
+  .object({
+    status: payrollStatusSchema.optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type PayrollPeriodsListMessage = z.infer<
+  typeof payrollPeriodsListMessageSchema
+>;
+
+export function parsePayrollPeriodsListMessage(
+  value: unknown,
+): PayrollPeriodsListMessage {
+  return payrollPeriodsListMessageSchema.parse(value);
+}
+
+export const payrollPeriodsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    periods: z.array(payrollPeriodSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type PayrollPeriodsListResponse = z.infer<
+  typeof payrollPeriodsListResponseSchema
+>;
 
 export const wageAdjustmentSnapshotSchema = z
   .object({

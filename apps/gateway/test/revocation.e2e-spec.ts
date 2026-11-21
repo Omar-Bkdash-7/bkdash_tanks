@@ -64,6 +64,7 @@ const config: AppConfig = {
   baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
+  payrollOvertimeCoefficient: 1.5,
 };
 
 /** Polls until `condition` holds or the budget is spent (asserts inside). */

@@ -1,5 +1,5 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
-import { LOGGER } from '@bkdash/common';
+import { CONFIG, LOGGER, type AppConfig } from '@bkdash/common';
 import {
   HR_ADJUSTMENTS_CREATE_RPC,
   HR_ADJUSTMENTS_LIST_RPC,
@@ -7,6 +7,10 @@ import {
   HR_ATTENDANCE_BULK_RPC,
   HR_ATTENDANCE_LIST_RPC,
   HR_ATTENDANCE_RECORD_RPC,
+  HR_PAYROLL_PERIODS_CALCULATE_RPC,
+  HR_PAYROLL_PERIODS_CREATE_RPC,
+  HR_PAYROLL_PERIODS_GET_RPC,
+  HR_PAYROLL_PERIODS_LIST_RPC,
   HR_WORKERS_CREATE_RPC,
   HR_WORKERS_GET_RPC,
   HR_WORKERS_LIST_RPC,
@@ -27,8 +31,10 @@ import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { AdjustmentsService } from '../adjustments/adjustments.service.js';
 import { AttendanceService } from '../attendance/attendance.service.js';
+import { PayrollService } from '../payroll/payroll.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { WorkersService } from '../workers/workers.service.js';
+import { PayrollRpcHandlers } from './payroll-rpc.handlers.js';
 import { AdjustmentRpcHandlers } from './adjustments-rpc.handlers.js';
 import { AttendanceRpcHandlers } from './attendance-rpc.handlers.js';
 import { WorkerRpcHandlers } from './worker-rpc.handlers.js';
@@ -40,10 +46,11 @@ export const HR_RPC_RABBIT_URL = Symbol('bkdash.hr.rpc.rabbitUrl');
  * Runs the HR service's queues for the lifetime of the app:
  *
  * - M5.1: `hr.workers.create/update/get/list`, `hr.workers.rates.add/list`;
- * - M5.2: `hr.attendance.record/bulk/list`, `hr.adjustments.create/void/list`.
+ * - M5.2: `hr.attendance.record/bulk/list`, `hr.adjustments.create/void/list`;
+ * - M5.3: `hr.payroll.periods.create/calculate/get/list`.
  *
- * M5.3 adds the payroll calculation and M5.4 its approval and payment — those
- * queues join this runner the way sales grew over M4.
+ * M5.4 adds approval and payment — those queues join this runner the way sales
+ * grew over M4.
  *
  * The events side is an {@link OutboxWorker} on a confirm channel: an advance
  * writes its `hr.advance.paid.v1` row inside the business transaction, and this
@@ -65,6 +72,7 @@ export class HrRpcRunner {
     @Optional() @Inject(HR_RPC_RABBIT_URL)
     private readonly rabbitUrl?: string,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
+    @Optional() @Inject(CONFIG) private readonly config?: AppConfig,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -101,6 +109,12 @@ export class HrRpcRunner {
     const adjustments = new AdjustmentRpcHandlers(
       new AdjustmentsService(this.prisma, outbox),
     );
+    const payroll = new PayrollRpcHandlers(
+      new PayrollService(this.prisma, {
+        baseCurrency: this.config?.baseCurrency ?? 'SYP',
+        overtimeCoefficient: this.config?.payrollOvertimeCoefficient ?? 1.5,
+      }),
+    );
 
     const server = new RpcServer(channel);
     const queues: Array<
@@ -118,6 +132,10 @@ export class HrRpcRunner {
       [HR_ADJUSTMENTS_CREATE_RPC, (raw) => adjustments.handleCreate(raw)],
       [HR_ADJUSTMENTS_VOID_RPC, (raw) => adjustments.handleVoid(raw)],
       [HR_ADJUSTMENTS_LIST_RPC, (raw) => adjustments.handleList(raw)],
+      [HR_PAYROLL_PERIODS_CREATE_RPC, (raw) => payroll.handleCreate(raw)],
+      [HR_PAYROLL_PERIODS_CALCULATE_RPC, (raw) => payroll.handleCalculate(raw)],
+      [HR_PAYROLL_PERIODS_GET_RPC, (raw) => payroll.handleGet(raw)],
+      [HR_PAYROLL_PERIODS_LIST_RPC, (raw) => payroll.handleList(raw)],
     ];
 
     const consumerTags: string[] = [];

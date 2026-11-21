@@ -148,6 +148,7 @@ describe('notification OTP command, full path (integration)', () => {
       baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
       factoryTimezone: 'Asia/Damascus',
+      payrollOvertimeCoefficient: 1.5,
     };
 
     const moduleRef = await Test.createTestingModule({
