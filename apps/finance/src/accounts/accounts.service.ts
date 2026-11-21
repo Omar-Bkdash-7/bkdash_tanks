@@ -24,6 +24,21 @@ export function dayText(value: Date): string {
 }
 
 /**
+ * A `P2002` from Prisma: a unique index said no. The insert is the check, so
+ * two requests with the same code race on the index instead of both passing a
+ * read-then-insert; the loser reports the conflict the caller can act on. The
+ * shape is duck-typed because the generated client is per-service and its error
+ * classes are not shared.
+ */
+export function isUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'P2002'
+  );
+}
+
+/**
  * Cashboxes and bank accounts (M5.5, `financial_accounts` of 10-finance.md).
  *
  * The balance is never a column: it is `openingBalance` + the sum of the
@@ -38,55 +53,60 @@ export function dayText(value: Date): string {
 export class AccountsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * One insert, no read-then-check: `code` is unique in the database, and the
+   * constraint is the claim (M5.5b). A concurrent request with the same code
+   * loses it and answers `duplicate_code` instead of a 500 from a raw P2002.
+   */
   async create(
     message: FinanceAccountCreateMessage,
   ): Promise<FinanceAccountCreateResponse> {
-    const existing = await this.prisma.financialAccount.findUnique({
-      where: { code: message.code },
-      select: { id: true },
-    });
-    if (existing !== null) {
-      return { ok: false, reason: 'duplicate_code' };
-    }
+    let row: AccountRow;
+    try {
+      row = await this.prisma.$transaction(async (tx) => {
+        if (message.isDefault) {
+          await tx.financialAccount.updateMany({
+            where: { currency: message.currency, isDefault: true },
+            data: { isDefault: false, updatedBy: message.actor.userId },
+          });
+        }
 
-    const row = await this.prisma.$transaction(async (tx) => {
-      if (message.isDefault) {
-        await tx.financialAccount.updateMany({
-          where: { currency: message.currency, isDefault: true },
-          data: { isDefault: false, updatedBy: message.actor.userId },
+        const created = await tx.financialAccount.create({
+          data: {
+            code: message.code,
+            name: message.name,
+            type: message.type,
+            currency: message.currency,
+            openingBalance: message.openingBalance,
+            openingDate: dayValue(message.openingDate),
+            isDefault: message.isDefault,
+            createdBy: message.actor.userId,
+            updatedBy: message.actor.userId,
+          },
         });
+
+        await recordAudit(tx, {
+          entityType: 'FinancialAccount',
+          entityId: created.id,
+          action: 'CREATE',
+          changes: {
+            code: [null, created.code],
+            type: [null, created.type],
+            currency: [null, created.currency],
+            openingBalance: [null, created.openingBalance.toString()],
+            isDefault: [null, created.isDefault],
+          },
+          actorId: message.actor.userId,
+        });
+
+        return created;
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        return { ok: false, reason: 'duplicate_code' };
       }
-
-      const created = await tx.financialAccount.create({
-        data: {
-          code: message.code,
-          name: message.name,
-          type: message.type,
-          currency: message.currency,
-          openingBalance: message.openingBalance,
-          openingDate: dayValue(message.openingDate),
-          isDefault: message.isDefault,
-          createdBy: message.actor.userId,
-          updatedBy: message.actor.userId,
-        },
-      });
-
-      await recordAudit(tx, {
-        entityType: 'FinancialAccount',
-        entityId: created.id,
-        action: 'CREATE',
-        changes: {
-          code: [null, created.code],
-          type: [null, created.type],
-          currency: [null, created.currency],
-          openingBalance: [null, created.openingBalance.toString()],
-          isDefault: [null, created.isDefault],
-        },
-        actorId: message.actor.userId,
-      });
-
-      return created;
-    });
+      throw error;
+    }
 
     return {
       ok: true,

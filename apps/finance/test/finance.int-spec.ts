@@ -290,6 +290,54 @@ describe('finance accounts, expenses and ledger (integration)', () => {
     ).rejects.toThrow(/financial_accounts_one_default_per_currency/);
   });
 
+  it('answers duplicate_code when creates with the same code race', async () => {
+    // The insert IS the check: both requests reach the unique index, so the
+    // loser must map the database conflict instead of surfacing a 500.
+    const categoryAttempts = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        categories.create({
+          code: 'RACE-CAT',
+          name: 'Racing category',
+          sortOrder: 99,
+          actor,
+        }),
+      ),
+    );
+    expect(categoryAttempts.filter((result) => result.ok)).toHaveLength(1);
+    expect(
+      categoryAttempts.filter(
+        (result) => !result.ok && result.reason === 'duplicate_code',
+      ),
+    ).toHaveLength(4);
+    expect(
+      await prisma.expenseCategory.count({ where: { code: 'RACE-CAT' } }),
+    ).toBe(1);
+
+    const accountAttempts = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        accounts.create({
+          code: 'RACE-ACC',
+          name: 'Racing account',
+          type: 'CASH',
+          currency: 'SYP',
+          openingBalance: '0',
+          openingDate: '2026-11-21',
+          isDefault: false,
+          actor,
+        }),
+      ),
+    );
+    expect(accountAttempts.filter((result) => result.ok)).toHaveLength(1);
+    expect(
+      accountAttempts.filter(
+        (result) => !result.ok && result.reason === 'duplicate_code',
+      ),
+    ).toHaveLength(4);
+    expect(
+      await prisma.financialAccount.count({ where: { code: 'RACE-ACC' } }),
+    ).toBe(1);
+  });
+
   it('refuses a non-positive expense amount in the database', async () => {
     await expect(
       prisma.expense.create({
