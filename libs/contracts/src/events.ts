@@ -651,6 +651,23 @@ export const hrAdvancePaidDataSchema = z
 
 export type HrAdvancePaidData = z.infer<typeof hrAdvancePaidDataSchema>;
 
+/**
+ * An advance was voided (M5.2). Consumer: finance, by id only — the same shape
+ * `sales.payment.voided.v1` uses, because reversing an entry needs nothing
+ * more than the thing that no longer stands.
+ *
+ * Published ONLY when the paid event already left the outbox; an advance voided
+ * before its paid event was published has that pending row cancelled instead,
+ * so finance never hears about money that never moved.
+ */
+export const HR_ADVANCE_VOIDED_EVENT = 'hr.advance.voided.v1';
+
+export const hrAdvanceVoidedDataSchema = z
+  .object({ adjustmentId: z.uuid() })
+  .strict();
+
+export type HrAdvanceVoidedData = z.infer<typeof hrAdvanceVoidedDataSchema>;
+
 /** A customer payment was voided (M4.8) — consumer: finance, by id only. */
 export const SALES_PAYMENT_VOIDED_EVENT = 'sales.payment.voided.v1';
 
