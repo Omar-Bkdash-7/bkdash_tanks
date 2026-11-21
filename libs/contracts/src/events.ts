@@ -628,6 +628,29 @@ export type SalesPaymentReceivedData = z.infer<
   typeof salesPaymentReceivedDataSchema
 >;
 
+/**
+ * An advance was paid the moment it was recorded (M5.2) — consumer: finance
+ * (M5.7 books it as ADVANCE_PAYMENT). 12-events.md lists the payload; the
+ * account is optional because a cash advance may name none.
+ */
+export const HR_ADVANCE_PAID_EVENT = 'hr.advance.paid.v1';
+
+export const hrAdvancePaidDataSchema = z
+  .object({
+    adjustmentId: z.uuid(),
+    workerId: z.uuid(),
+    workerName: z.string(),
+    amount: z.string(),
+    currency: z.string().length(3),
+    /** BASE per one unit of `currency`. */
+    fxRate: z.string(),
+    accountId: z.uuid().nullable(),
+    businessDate: z.iso.date(),
+  })
+  .strict();
+
+export type HrAdvancePaidData = z.infer<typeof hrAdvancePaidDataSchema>;
+
 /** A customer payment was voided (M4.8) — consumer: finance, by id only. */
 export const SALES_PAYMENT_VOIDED_EVENT = 'sales.payment.voided.v1';
 
