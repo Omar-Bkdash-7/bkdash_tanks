@@ -391,6 +391,64 @@ describe('wage adjustments (integration)', () => {
     ).resolves.toBe(0);
   });
 
+  it('loses the claim when a payroll recovers the advance during the void', async () => {
+    const workerId = await createWorker('ADJ-RACE');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '1000',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-17',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+    const adjustmentId = created.adjustment.adjustmentId;
+
+    // The race, made deterministic: another transaction holds the advance's row
+    // with `recovered_amount = 1` uncommitted, exactly where a payroll would be
+    // when it recovers the advance. The void must block on its conditional
+    // claim, and lose it once that recovery commits.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.wageAdjustment.update({
+        where: { id: adjustmentId },
+        data: { recoveredAmount: '1' },
+      });
+      locked();
+      await gate;
+    });
+
+    await lockHeld;
+    const voiding = adjustments.void({
+      adjustmentId,
+      reason: 'raced by a payroll',
+      actor: { userId: actorId },
+    });
+    // Give the claim time to reach the row lock before the recovery commits.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await holder;
+
+    await expect(voiding).resolves.toEqual({
+      ok: false,
+      reason: 'partially_recovered',
+    });
+    await expect(
+      prisma.wageAdjustment.findUniqueOrThrow({ where: { id: adjustmentId } }),
+    ).resolves.toMatchObject({ status: 'ACTIVE', voidedAt: null });
+  });
+
   it('refuses an unknown worker and lists by status', async () => {
     await expect(
       adjustments.create({
