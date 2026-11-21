@@ -44,6 +44,17 @@ export const AUTH_RPC_TRANSPORT = Symbol('bkdash.gateway.auth-rpc-transport');
  */
 export const DOMAIN_RPC = Symbol('bkdash.gateway.domain-rpc');
 
+/**
+ * The gateway's cached official exchange rates (M5.6), primed over RPC and
+ * refreshed by `finance.exchange-rate.updated.v1`.
+ */
+export const EXCHANGE_RATES = Symbol('bkdash.gateway.exchange-rates');
+
+/** How far a document's rate may stray from the official one before a warning. */
+export const RATE_DEVIATION_WARN_PERCENT = Symbol(
+  'bkdash.gateway.rate-deviation-warn-percent',
+);
+
 /** An optional `DomainRpcTransport` override (tests own the channel). */
 export const DOMAIN_RPC_TRANSPORT = Symbol(
   'bkdash.gateway.domain-rpc-transport',

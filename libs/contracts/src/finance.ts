@@ -519,3 +519,221 @@ export const financeExpensesListResponseSchema = z
 export type FinanceExpensesListResponse = z.infer<
   typeof financeExpensesListResponseSchema
 >;
+
+// ---------------------------------------------------------------------------
+// Exchange rates (M5.6)
+// ---------------------------------------------------------------------------
+
+export const FINANCE_EXCHANGE_RATES_SET_RPC = 'finance.exchange-rates.set';
+export const FINANCE_EXCHANGE_RATES_CURRENT_RPC =
+  'finance.exchange-rates.current';
+
+/**
+ * Base units per one unit of `currency` (10-finance.md `exchange_rates`). The
+ * current rate is the latest row with `effectiveAt <= now`. The base currency
+ * has no row: it is worth one of itself.
+ */
+export const exchangeRateSnapshotSchema = z
+  .object({
+    currency: financeCurrencySchema,
+    rate: z.string(),
+    effectiveAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type ExchangeRateSnapshot = z.infer<typeof exchangeRateSnapshotSchema>;
+
+export const financeExchangeRateSetMessageSchema = z
+  .object({
+    currency: financeCurrencySchema,
+    rate: rateSchema,
+    /** Defaults to now: a rate entered on a screen applies from that moment. */
+    effectiveAt: z.iso.datetime().optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceExchangeRateSetMessage = z.infer<
+  typeof financeExchangeRateSetMessageSchema
+>;
+
+export function parseFinanceExchangeRateSetMessage(
+  value: unknown,
+): FinanceExchangeRateSetMessage {
+  return financeExchangeRateSetMessageSchema.parse(value);
+}
+
+export const financeExchangeRateSetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), rate: exchangeRateSnapshotSchema }).strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['base_currency']) })
+    .strict(),
+]);
+
+export type FinanceExchangeRateSetResponse = z.infer<
+  typeof financeExchangeRateSetResponseSchema
+>;
+
+export const financeExchangeRatesCurrentMessageSchema = z
+  .object({ currency: financeCurrencySchema.optional() })
+  .strict();
+
+export type FinanceExchangeRatesCurrentMessage = z.infer<
+  typeof financeExchangeRatesCurrentMessageSchema
+>;
+
+export function parseFinanceExchangeRatesCurrentMessage(
+  value: unknown,
+): FinanceExchangeRatesCurrentMessage {
+  return financeExchangeRatesCurrentMessageSchema.parse(value);
+}
+
+/** `baseCurrency` rides along so the caller never has to guess what `1` is. */
+export const financeExchangeRatesCurrentResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    baseCurrency: financeCurrencySchema,
+    rates: z.array(exchangeRateSnapshotSchema),
+  })
+  .strict();
+
+export type FinanceExchangeRatesCurrentResponse = z.infer<
+  typeof financeExchangeRatesCurrentResponseSchema
+>;
+
+// ---------------------------------------------------------------------------
+// Transfers and currency exchange (M5.6)
+// ---------------------------------------------------------------------------
+
+export const FINANCE_TRANSFERS_CREATE_RPC = 'finance.transfers.create';
+export const FINANCE_TRANSFERS_VOID_RPC = 'finance.transfers.void';
+export const FINANCE_TRANSFERS_GET_RPC = 'finance.transfers.get';
+
+export const transferStatusSchema = z.enum(['CONFIRMED', 'VOIDED']);
+
+export const accountTransferSnapshotSchema = z
+  .object({
+    transferId: z.uuid(),
+    docNo: z.string(),
+    fromAccountId: z.uuid(),
+    toAccountId: z.uuid(),
+    fromCurrency: financeCurrencySchema,
+    toCurrency: financeCurrencySchema,
+    fromAmount: z.string(),
+    toAmount: z.string(),
+    fxRate: z.string(),
+    transferDate: dateSchema,
+    status: transferStatusSchema,
+    note: z.string().nullable(),
+    voidedAt: z.iso.datetime().nullable(),
+    createdAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type AccountTransferSnapshot = z.infer<
+  typeof accountTransferSnapshotSchema
+>;
+
+/**
+ * The second amount is DERIVED, not trusted: between two currencies of which one
+ * is the base, `toAmount = fromAmount × rate` when the source is the non-base
+ * currency and `fromAmount ÷ rate` in the other direction. `fxRate` defaults to
+ * the current official rate; a transfer in one currency needs none.
+ */
+export const financeTransferCreateMessageSchema = z
+  .object({
+    fromAccountId: z.uuid(),
+    toAccountId: z.uuid(),
+    fromAmount: amountSchema,
+    /** BASE per one unit of the non-base currency; omitted ⇒ the current rate. */
+    fxRate: rateSchema.optional(),
+    transferDate: dateSchema,
+    note: z.string().trim().min(1).max(2_000).optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceTransferCreateMessage = z.infer<
+  typeof financeTransferCreateMessageSchema
+>;
+
+export function parseFinanceTransferCreateMessage(
+  value: unknown,
+): FinanceTransferCreateMessage {
+  return financeTransferCreateMessageSchema.parse(value);
+}
+
+export const financeTransferCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), transfer: accountTransferSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'unknown_account',
+        'inactive_account',
+        'same_account',
+        'unsupported_currency',
+        'missing_rate',
+      ]),
+    })
+    .strict(),
+]);
+
+export type FinanceTransferCreateResponse = z.infer<
+  typeof financeTransferCreateResponseSchema
+>;
+
+export const financeTransferVoidMessageSchema = z
+  .object({
+    transferId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceTransferVoidMessage = z.infer<
+  typeof financeTransferVoidMessageSchema
+>;
+
+export function parseFinanceTransferVoidMessage(
+  value: unknown,
+): FinanceTransferVoidMessage {
+  return financeTransferVoidMessageSchema.parse(value);
+}
+
+export const financeTransferVoidResponseSchema = z.union([
+  z.object({ ok: z.literal(true), transfer: accountTransferSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_voided']),
+    })
+    .strict(),
+]);
+
+export type FinanceTransferVoidResponse = z.infer<
+  typeof financeTransferVoidResponseSchema
+>;
+
+export const financeTransferGetMessageSchema = z
+  .object({ transferId: z.uuid() })
+  .strict();
+
+export type FinanceTransferGetMessage = z.infer<
+  typeof financeTransferGetMessageSchema
+>;
+
+export function parseFinanceTransferGetMessage(
+  value: unknown,
+): FinanceTransferGetMessage {
+  return financeTransferGetMessageSchema.parse(value);
+}
+
+export const financeTransferGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), transfer: accountTransferSnapshotSchema }).strict(),
+  z.object({ ok: z.literal(false), reason: z.enum(['not_found']) }).strict(),
+]);
+
+export type FinanceTransferGetResponse = z.infer<
+  typeof financeTransferGetResponseSchema
+>;

@@ -779,6 +779,27 @@ export type SalesReturnConfirmedData = z.infer<
   typeof salesReturnConfirmedDataSchema
 >;
 
+/**
+ * A new official exchange rate was entered (M5.6, 10-finance.md
+ * `exchange_rates`). Consumer: the gateway (M5.6 refreshes its cached current
+ * rate and warns when a document's rate deviates from it).
+ */
+export const FINANCE_EXCHANGE_RATE_UPDATED_EVENT =
+  'finance.exchange-rate.updated.v1';
+
+export const financeExchangeRateUpdatedDataSchema = z
+  .object({
+    currency: z.string().length(3),
+    /** BASE per one unit of `currency`. */
+    rate: z.string(),
+    effectiveAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type FinanceExchangeRateUpdatedData = z.infer<
+  typeof financeExchangeRateUpdatedDataSchema
+>;
+
 /** An order was cancelled (M4.4) — consumer: inventory releases the hold. */
 export const SALES_ORDER_CANCELLED_EVENT = 'sales.order.cancelled.v1';
 

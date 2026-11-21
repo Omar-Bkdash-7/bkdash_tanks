@@ -1,0 +1,139 @@
+import type {
+  ExchangeRateSnapshot,
+  FinanceExchangeRateSetMessage,
+  FinanceExchangeRateSetResponse,
+  FinanceExchangeRatesCurrentMessage,
+  FinanceExchangeRatesCurrentResponse,
+} from '@bkdash/contracts';
+import {
+  FINANCE_EXCHANGE_RATE_UPDATED_EVENT,
+  makeEventEnvelope,
+  newEventId,
+} from '@bkdash/contracts';
+import type { OutboxService } from '@bkdash/outbox';
+import type { Prisma } from '../generated/prisma/client.js';
+import type { PrismaService } from '../prisma/prisma.service.js';
+
+export interface RatesServiceOptions {
+  /** The base currency: it has no row — it is worth one of itself. */
+  baseCurrency: string;
+  outbox: OutboxService;
+  now?: () => Date;
+}
+
+/**
+ * Official exchange rates (M5.6, `exchange_rates` of 10-finance.md).
+ *
+ * A rate is `BASE per one unit of currency`, entered with an effective instant;
+ * the current rate is the latest row with `effectiveAt <= now`, so a future
+ * rate can be queued without changing today's screens. Every row publishes
+ * `finance.exchange-rate.updated.v1` from the same transaction, which is how the
+ * gateway keeps its cached current rate fresh without polling.
+ *
+ * The base currency has no row: `set` refuses it (`base_currency`) instead of
+ * storing a meaningless `1` that someone might later edit.
+ */
+export class RatesService {
+  private readonly baseCurrency: string;
+  private readonly outbox: OutboxService;
+  private readonly now: () => Date;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    options: RatesServiceOptions,
+  ) {
+    this.baseCurrency = options.baseCurrency;
+    this.outbox = options.outbox;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  async set(
+    message: FinanceExchangeRateSetMessage,
+  ): Promise<FinanceExchangeRateSetResponse> {
+    if (message.currency === this.baseCurrency) {
+      return { ok: false, reason: 'base_currency' };
+    }
+
+    const effectiveAt =
+      message.effectiveAt === undefined
+        ? this.now()
+        : new Date(message.effectiveAt);
+
+    const row = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.exchangeRate.create({
+        data: {
+          currency: message.currency,
+          rate: message.rate,
+          effectiveAt,
+          source: 'MANUAL',
+          createdBy: message.actor.userId,
+        },
+      });
+
+      await this.outbox.add(
+        tx,
+        makeEventEnvelope({
+          type: FINANCE_EXCHANGE_RATE_UPDATED_EVENT,
+          version: 1,
+          producer: 'finance',
+          occurredAt: this.now().toISOString(),
+          correlationId: newEventId(),
+          actor: { userId: message.actor.userId },
+          data: {
+            currency: created.currency,
+            rate: created.rate.toString(),
+            effectiveAt: created.effectiveAt.toISOString(),
+          },
+        }),
+        { aggregateType: 'ExchangeRate', aggregateId: created.id },
+      );
+
+      return created;
+    });
+
+    return { ok: true, rate: toSnapshot(row) };
+  }
+
+  /**
+   * One row per currency — the latest that has taken effect. Read by the
+   * gateway (`finance.exchange-rates.current`) to prime its cache and by entry
+   * screens to prefill a rate.
+   */
+  async current(
+    message: FinanceExchangeRatesCurrentMessage,
+  ): Promise<FinanceExchangeRatesCurrentResponse> {
+    const now = this.now();
+    const rows = await this.prisma.exchangeRate.findMany({
+      where: {
+        ...(message.currency === undefined
+          ? {}
+          : { currency: message.currency }),
+        effectiveAt: { lte: now },
+      },
+      orderBy: [{ currency: 'asc' }, { effectiveAt: 'desc' }],
+    });
+
+    const latest = new Map<string, ExchangeRateSnapshot>();
+    for (const row of rows) {
+      if (!latest.has(row.currency)) {
+        latest.set(row.currency, toSnapshot(row));
+      }
+    }
+
+    return {
+      ok: true,
+      baseCurrency: this.baseCurrency,
+      rates: [...latest.values()],
+    };
+  }
+}
+
+type RateRow = Prisma.ExchangeRateGetPayload<object>;
+
+function toSnapshot(row: RateRow): ExchangeRateSnapshot {
+  return {
+    currency: row.currency,
+    rate: row.rate.toString(),
+    effectiveAt: row.effectiveAt.toISOString(),
+  };
+}
