@@ -2,6 +2,14 @@
 # the Dockerfile plus the repository's loop script, pointed at the sales triple
 # of bkdash-db. Without it the sales Deployment comes up with no schema and the
 # first RPC (the returns monitor's, for one) fails on a missing table.
+#
+# The seed runs in the SAME container after the migration (the auth Job's
+# rule: a Job's containers run concurrently, so a second one would race the
+# migration). It creates the RETAIL/WHOLESALE price lists every price is
+# resolved from and the WALKIN customer direct cash sales are typed against
+# (M4.1) — without it the first catalog read and the first counter sale have
+# nothing to point at. Idempotent, `ON CONFLICT (code) DO NOTHING`, so a
+# re-run leaves an operator's edits alone.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -29,10 +37,10 @@ spec:
           image: bkdash/migrate
           imagePullPolicy: IfNotPresent
           command:
-            - node
-            - scripts/prisma-loop.mjs
-            - migrate-deploy
-            - sales
+            - /bin/sh
+            - -c
+          args:
+            - node scripts/prisma-loop.mjs migrate-deploy sales && node scripts/prisma-loop.mjs db-seed sales
           env:
             - name: SALES_DB_NAME
               valueFrom:
