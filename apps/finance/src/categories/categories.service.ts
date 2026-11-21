@@ -9,6 +9,7 @@ import type {
 } from '@bkdash/contracts';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
+import { isUniqueViolation } from '../accounts/accounts.service.js';
 import { recordAudit } from '../audit/audit-trail.js';
 
 /**
@@ -19,40 +20,46 @@ import { recordAudit } from '../audit/audit-trail.js';
 export class CategoriesService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * One insert, no read-then-check: `code` is unique in the database, and the
+   * constraint is the claim (M5.5b). Concurrent requests with the same code
+   * race on the index; every loser answers `duplicate_code` rather than a 500
+   * from a raw P2002.
+   */
   async create(
     message: ExpenseCategoryCreateMessage,
   ): Promise<ExpenseCategoryCreateResponse> {
-    const existing = await this.prisma.expenseCategory.findUnique({
-      where: { code: message.code },
-      select: { id: true },
-    });
-    if (existing !== null) {
-      return { ok: false, reason: 'duplicate_code' };
+    let row: CategoryRow;
+    try {
+      row = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.expenseCategory.create({
+          data: {
+            code: message.code,
+            name: message.name,
+            nameEn: message.nameEn ?? null,
+            sortOrder: message.sortOrder,
+            createdBy: message.actor.userId,
+            updatedBy: message.actor.userId,
+          },
+        });
+        await recordAudit(tx, {
+          entityType: 'ExpenseCategory',
+          entityId: created.id,
+          action: 'CREATE',
+          changes: {
+            code: [null, created.code],
+            name: [null, created.name],
+          },
+          actorId: message.actor.userId,
+        });
+        return created;
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        return { ok: false, reason: 'duplicate_code' };
+      }
+      throw error;
     }
-
-    const row = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.expenseCategory.create({
-        data: {
-          code: message.code,
-          name: message.name,
-          nameEn: message.nameEn ?? null,
-          sortOrder: message.sortOrder,
-          createdBy: message.actor.userId,
-          updatedBy: message.actor.userId,
-        },
-      });
-      await recordAudit(tx, {
-        entityType: 'ExpenseCategory',
-        entityId: created.id,
-        action: 'CREATE',
-        changes: {
-          code: [null, created.code],
-          name: [null, created.name],
-        },
-        actorId: message.actor.userId,
-      });
-      return created;
-    });
 
     return { ok: true, category: toSnapshot(row) };
   }
