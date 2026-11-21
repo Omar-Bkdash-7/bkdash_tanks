@@ -22,6 +22,7 @@ resources:
   - procurement-job.yaml
   - production-job.yaml
   - sales-job.yaml
+  - hr-job.yaml
 images:
   - name: bkdash/migrate
     newTag: local

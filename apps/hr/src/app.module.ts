@@ -1,0 +1,73 @@
+import {
+  MiddlewareConsumer,
+  Module,
+  NestModule,
+  type DynamicModule,
+  type Provider,
+} from '@nestjs/common';
+import type { Logger as PinoLogger } from 'pino';
+import {
+  CorrelationIdMiddleware,
+  ConfigModule,
+  HealthModule,
+  LoggingModule,
+  type AppConfig,
+} from '@bkdash/common';
+import { AppController } from './app.controller.js';
+import { AppService } from './app.service.js';
+import { PrismaModule } from './prisma/prisma.module.js';
+import { HR_RPC_RABBIT_URL, HrRpcRunner } from './rpc/hr-rpc.runner.js';
+
+/**
+ * The HR app (docs/tasks/m5.md M5.1). `main.ts` validates the environment
+ * first and shares the same validated config and logger with the framework.
+ *
+ * The database side (Prisma, the `hr.*` queues) is provided ONLY when a
+ * connection string is passed, so bare boots — the generated e2e and unit
+ * tests — keep working without one (the M1.4 opt-in pattern). A broker URL is
+ * optional even then.
+ */
+@Module({})
+export class AppModule implements NestModule {
+  static forRoot(options: {
+    config: AppConfig;
+    logger: PinoLogger;
+    /** `DATABASE_URL` in production; Testcontainers override it in tests. */
+    prismaUrl?: string;
+    /** The `hr.*` queues' broker (absent → no RPC serving). */
+    rabbitUrl?: string;
+  }): DynamicModule {
+    const imports: DynamicModule[] = [
+      ConfigModule.forRoot({ config: options.config }),
+      LoggingModule.forRoot({ logger: options.logger }),
+      // No readiness indicators registered by default
+      // (docs/design/16-libs.md): an app opts in by passing its own here.
+      HealthModule.forRoot(),
+    ];
+    const providers: Provider[] = [AppService];
+
+    const prismaUrl = options.prismaUrl ?? process.env['DATABASE_URL'];
+    if (prismaUrl) {
+      imports.push(PrismaModule.forRoot({ url: prismaUrl }));
+      providers.push(
+        {
+          provide: HR_RPC_RABBIT_URL,
+          useValue: options.rabbitUrl ?? process.env['HR_RABBITMQ_URL'],
+        },
+        HrRpcRunner,
+      );
+    }
+
+    return {
+      module: AppModule,
+      imports,
+      controllers: [AppController],
+      providers,
+    };
+  }
+
+  configure(consumer: MiddlewareConsumer): void {
+    // Every request gets a correlation id carried by AsyncLocalStorage.
+    consumer.apply(CorrelationIdMiddleware).forRoutes('*');
+  }
+}

@@ -27,6 +27,7 @@ resources:
   - ../../../base/procurement
   - ../../../base/production
   - ../../../base/sales
+  - ../../../base/hr
 patches:
   - path: gateway-replicas.yaml
 images:
@@ -43,4 +44,6 @@ images:
   - name: bkdash/production
     newTag: local
   - name: bkdash/sales
+    newTag: local
+  - name: bkdash/hr
     newTag: local
