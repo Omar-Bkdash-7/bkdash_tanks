@@ -171,7 +171,7 @@ const fuelVoidBody = fuelVoidMessageSchema.omit({ actor: true, usageId: true });
 
 @ApiTags('production')
 @ApiBearerAuth()
-@Controller('v1/equipment')
+@Controller('equipment')
 export class EquipmentController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
@@ -278,7 +278,7 @@ export class EquipmentController {
 
 @ApiTags('production')
 @ApiBearerAuth()
-@Controller('v1/boms')
+@Controller('boms')
 export class BomsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
@@ -405,7 +405,7 @@ export class BomsController {
 
 @ApiTags('production')
 @ApiBearerAuth()
-@Controller('v1/production-runs')
+@Controller('production-runs')
 export class ProductionRunsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
@@ -586,7 +586,7 @@ export class ProductionRunsController {
 
 @ApiTags('production')
 @ApiBearerAuth()
-@Controller('v1/fuel-usage')
+@Controller('fuel-usage')
 export class FuelUsageController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
