@@ -33,6 +33,8 @@ const CONFLICT = new Set([
   // advance or a wage already settled, and pay periods that overlap.
   'duplicate_record',
   'duplicate_period',
+  // finance (M5.6): a second default for one currency, different code.
+  'duplicate_default',
   'not_calculated',
   'not_approved',
   'already_paid',
