@@ -18,9 +18,13 @@ import {
   LoggingModule,
   type AppConfig,
 } from '@bkdash/common';
-import { RpcClient, setupTopology } from '@bkdash/messaging';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import {
+  MessagingSupervisor,
+  RpcClient,
+  setupTopology,
+  type MessagingSession,
+} from '@bkdash/messaging';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
@@ -48,14 +52,15 @@ export const OTP_COMMAND_RABBIT_URL = Symbol(
  * consumer (asserting its durable queue idempotently) and tears everything
  * down on shutdown. A missing RabbitMQ token makes it a no-op — brokerless
  * boots (the generated e2e, unit tests) are legitimate.
+ *
+ * The connection belongs to a {@link MessagingSupervisor} session, so a
+ * RabbitMQ restart re-asserts the queue and restarts the consumer.
  */
 @Injectable()
 export class OtpCommandRunner
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private consumer?: OtpSendCommandConsumer;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     @Optional() @Inject(OTP_COMMAND_RABBIT_URL)
@@ -70,34 +75,54 @@ export class OtpCommandRunner
     if (!this.rabbitUrl || !this.notifications) {
       return; // Brokerless boot (generated e2e, unit tests).
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'notification.otp',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
+    });
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /** Starts the OTP command consumer on one live connection. */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const notifications = this.notifications;
+    if (notifications === undefined) {
+      // Guarded at bootstrap; a reconnect must not build a consumer without
+      // the service it delivers through.
+      throw new Error('notification.otp: NotificationService is not configured');
+    }
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error(
         { err: err.message },
-        'notification.otp.connection_error',
+        'notification.otp.channel_error',
       );
     });
-    this.channel = await this.connection.createChannel();
-    this.consumer = new OtpSendCommandConsumer(
-      this.channel,
+    const consumer = new OtpSendCommandConsumer(
+      channel,
       OTP_SEND_QUEUE,
-      this.notifications,
+      notifications,
       this.logger,
     );
-    const consumerTag = await this.consumer.start();
+    const consumerTag = await consumer.start();
     this.logger?.info(
       { queue: OTP_SEND_QUEUE, consumerTag },
       'notification.otp.consumer_started',
     );
+
+    return {
+      stop: async () => {
+        await consumer.stop().catch(() => undefined);
+        await channel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    try {
-      await this.consumer?.stop();
-    } finally {
-      await this.channel?.close();
-      await this.connection?.close();
-    }
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }
 
@@ -106,17 +131,14 @@ export class OtpCommandRunner
  * the approval email; M4.4: `sales.order.requested` → the staff alert, whose
  * recipients come from `auth.users.by-permission` over the same channel).
  * Like the OTP runner, a missing broker token makes it a no-op, so
- * brokerless boots stay legitimate.
+ * brokerless boots stay legitimate, and the connection is a
+ * {@link MessagingSupervisor} session so a broker restart re-binds the queue.
  */
 @Injectable()
 export class SalesEventsRunner
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private consumer?: SalesEventsConsumer;
-  private consumerTag?: string;
-  private rpcClient?: RpcClient;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     @Optional() @Inject(OTP_COMMAND_RABBIT_URL)
@@ -131,17 +153,34 @@ export class SalesEventsRunner
     if (!this.rabbitUrl || !this.notifications) {
       return; // Brokerless boot.
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'notification.sales',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
+    });
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /** Declares the sales bindings and starts the consumer on one connection. */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const notifications = this.notifications;
+    if (notifications === undefined) {
+      throw new Error(
+        'notification.sales: NotificationService is not configured',
+      );
+    }
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error(
         { err: err.message },
-        'notification.sales.connection_error',
+        'notification.sales.channel_error',
       );
     });
-    this.channel = await this.connection.createChannel();
     // The queue, its delay queues and the sales event bindings are asserted
     // here, before the consumer starts.
-    await setupTopology(this.channel, {
+    await setupTopology(channel, {
       bindings: [
         {
           consumer: 'notification',
@@ -150,25 +189,27 @@ export class SalesEventsRunner
         },
       ],
     });
-    const rpcClient = new RpcClient(this.channel);
+    const rpcClient = new RpcClient(channel);
     await rpcClient.start();
-    this.rpcClient = rpcClient;
-    this.consumer = new SalesEventsConsumer(
-      this.channel,
-      this.notifications,
+    const consumer = new SalesEventsConsumer(
+      channel,
+      notifications,
       new AuthStaffRecipients({ client: rpcClient }),
     );
-    this.consumerTag = await this.consumer.start();
+    const consumerTag = await consumer.start();
+
+    return {
+      stop: async () => {
+        await consumer.stop(consumerTag).catch(() => undefined);
+        await rpcClient.stop().catch(() => undefined);
+        await channel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.consumerTag) {
-      await this.consumer?.stop(this.consumerTag).catch(() => undefined);
-    }
-    await this.rpcClient?.stop().catch(() => undefined);
-    this.rpcClient = undefined;
-    await this.channel?.close().catch(() => undefined);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }
 

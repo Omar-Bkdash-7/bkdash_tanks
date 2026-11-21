@@ -8,9 +8,13 @@ import {
   type OnApplicationShutdown,
 } from '@nestjs/common';
 import { LOGGER, getCorrelationId } from '@bkdash/common';
-import { RpcClient, type RpcRequestOptions } from '@bkdash/messaging';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import {
+  MessagingSupervisor,
+  RpcClient,
+  type MessagingSession,
+  type RpcRequestOptions,
+} from '@bkdash/messaging';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { DOMAIN_RPC_TRANSPORT, GATEWAY_RABBIT_URL } from '../tokens.js';
 import type { DomainRpcCall, DomainRpcPort } from './domain-rpc.port.js';
@@ -52,8 +56,7 @@ export interface DomainRpcTransport {
 export class DomainRpcClient
   implements DomainRpcPort, OnApplicationBootstrap, OnApplicationShutdown
 {
-  private connection?: ChannelModel;
-  private channel?: Channel;
+  private supervisor?: MessagingSupervisor;
   private transport?: DomainRpcTransport;
 
   constructor(
@@ -79,34 +82,54 @@ export class DomainRpcClient
       return;
     }
 
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error({ err: err.message }, 'gateway.domain.connection_error');
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'gateway.domain',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the Direct Reply-To channel on one live connection; the supervisor
+   * re-runs it after a broker restart. While disconnected the transport is
+   * undefined, so the domain routes answer 503 instead of publishing into a
+   * dead channel.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'gateway.domain.channel_error');
     });
 
-    const rpc = new RpcClient(this.channel, DOMAIN_RPC_TIMEOUT_MS);
+    const rpc = new RpcClient(channel, DOMAIN_RPC_TIMEOUT_MS);
     await rpc.start();
     this.transport = rpc;
     this.logger?.info({ routes: 'domain' }, 'gateway.domain.rpc_ready');
+
+    return {
+      stop: async () => {
+        if (this.transport === rpc) {
+          this.transport = undefined;
+        }
+        await rpc.stop().catch(() => undefined);
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
     if (this.injectedTransport) {
       return; // Not ours to stop.
     }
-    if (this.transport instanceof RpcClient) {
-      await this.transport.stop().catch(() => undefined);
-    }
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
     this.transport = undefined;
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.connection?.close().catch(() => undefined);
   }
 
   async call<T>(options: DomainRpcCall): Promise<T> {

@@ -21,8 +21,10 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  MessagingSupervisor,
   RpcServer,
   setupTopology,
+  type MessagingSession,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
 import { OutboxService, OutboxWorker } from '@bkdash/outbox';
@@ -30,8 +32,7 @@ import { PurchaseInvoiceConsumer } from '../consumers/purchase-invoice.consumer.
 import { ProductionRunConsumer } from '../consumers/production-run.consumer.js';
 import { SalesConsumer } from '../consumers/sales.consumer.js';
 import { StockEngine } from '../stock/stock-engine.js';
-import * as amqp from 'amqplib';
-import type { Channel, ChannelModel } from 'amqplib';
+import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { CategoriesService } from '../catalog/categories.service.js';
 import { ItemsService } from '../catalog/items.service.js';
@@ -59,14 +60,14 @@ export const INVENTORY_RPC_RABBIT_URL = Symbol('bkdash.inventory.rpc.rabbitUrl')
  *
  * A missing broker token makes the whole runner a no-op — bare boots (the
  * generated e2e, unit tests) stay legitimate, the M1.4 pattern.
+ *
+ * The wiring is a {@link MessagingSupervisor} session, so a broker restart
+ * rebuilds the consumers and the topology instead of leaving the queues
+ * without a reader until the pod is rolled.
  */
 @Injectable()
 export class InventoryRpcRunner {
-  private connection?: ChannelModel;
-  private channel?: Channel;
-  private eventsChannel?: amqp.ConfirmChannel;
-  private consumerTags: string[] = [];
-  private outboxWorker?: OutboxWorker;
+  private supervisor?: MessagingSupervisor;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -79,14 +80,27 @@ export class InventoryRpcRunner {
     if (!this.rabbitUrl) {
       return; // Brokerless boot.
     }
-    this.connection = await amqp.connect(this.rabbitUrl);
-    this.connection.on('error', (err: Error) => {
-      this.logger?.error({ err: err.message }, 'inventory.rpc.connection_error');
+    const supervisor = new MessagingSupervisor({
+      url: this.rabbitUrl,
+      scope: 'inventory.rpc',
+      ...(this.logger ? { logger: this.logger } : {}),
+      session: (connection) => this.open(connection),
     });
-    this.channel = await this.connection.createChannel();
-    this.channel.on('error', (err: Error) => {
+    this.supervisor = supervisor;
+    await supervisor.start();
+  }
+
+  /**
+   * Opens the queues, consumers and outbox worker on one live connection. The
+   * supervisor runs it at boot and again after every reconnect, so everything
+   * here is built fresh and must declare its topology idempotently.
+   */
+  private async open(connection: ChannelModel): Promise<MessagingSession> {
+    const channel = await connection.createChannel();
+    channel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'inventory.rpc.channel_error');
     });
+    const consumerTags: string[] = [];
 
     const outbox = new OutboxService();
     const items = new ItemsRpcHandlers(
@@ -104,7 +118,7 @@ export class InventoryRpcRunner {
 
     // Every item write carries the request's correlation id into its event;
     // the read queues ignore it.
-    const server = new RpcServer(this.channel);
+    const server = new RpcServer(channel);
     const queues: Array<
       [string, (raw: unknown, ctx: RpcHandlerContext) => Promise<unknown>]
     > = [
@@ -127,14 +141,14 @@ export class InventoryRpcRunner {
       [INVENTORY_AVAILABILITY_CHECK_RPC, (raw) => reads.handleAvailabilityCheck(raw)],
     ];
     for (const [name, handler] of queues) {
-      this.consumerTags.push(await server.serve(name, handler));
+      consumerTags.push(await server.serve(name, handler));
     }
 
     // The outbox side: assert the events exchange (idempotent), then publish
     // due rows on a CONFIRM channel — the worker resolves per row only after
     // the broker confirms.
-    this.eventsChannel = await this.connection.createConfirmChannel();
-    this.eventsChannel.on('error', (err: Error) => {
+    const eventsChannel = await connection.createConfirmChannel();
+    eventsChannel.on('error', (err: Error) => {
       this.logger?.error({ err: err.message }, 'inventory.outbox.channel_error');
     });
     // The purchase side (M2.8), the production side (M3.4) and the sales side
@@ -142,7 +156,7 @@ export class InventoryRpcRunner {
     // `inventory.procurement`, a completed run on `inventory.production`, a
     // confirmed/cancelled order and a submitted invoice on `inventory.sales`,
     // and every consumer answers on the same exchange through the outbox.
-    await setupTopology(this.eventsChannel, {
+    await setupTopology(eventsChannel, {
       bindings: [
         {
           consumer: 'inventory',
@@ -162,26 +176,26 @@ export class InventoryRpcRunner {
       ],
     });
     const engine = new StockEngine(outbox);
-    const purchaseConsumer = new PurchaseInvoiceConsumer(this.channel, {
+    const purchaseConsumer = new PurchaseInvoiceConsumer(channel, {
       client: this.prisma,
       engine,
       outbox,
     });
-    this.consumerTags.push(await purchaseConsumer.start());
-    const productionConsumer = new ProductionRunConsumer(this.channel, {
+    consumerTags.push(await purchaseConsumer.start());
+    const productionConsumer = new ProductionRunConsumer(channel, {
       client: this.prisma,
       engine,
       outbox,
     });
-    this.consumerTags.push(await productionConsumer.start());
-    const salesConsumer = new SalesConsumer(this.channel, {
+    consumerTags.push(await productionConsumer.start());
+    const salesConsumer = new SalesConsumer(channel, {
       client: this.prisma,
       outbox,
       engine,
     });
-    this.consumerTags.push(await salesConsumer.start());
-    const publisher = new EventPublisher({ channel: this.eventsChannel });
-    this.outboxWorker = new OutboxWorker({
+    consumerTags.push(await salesConsumer.start());
+    const publisher = new EventPublisher({ channel: eventsChannel });
+    const outboxWorker = new OutboxWorker({
       client: this.prisma,
       publisher,
       ...(this.logger
@@ -197,25 +211,29 @@ export class InventoryRpcRunner {
           }
         : {}),
     });
-    this.outboxWorker.start();
+    outboxWorker.start();
 
     this.logger?.info({ queues: queues.map(([name]) => name) }, 'inventory.rpc.serving');
+
+    return {
+      stop: async () => {
+        await outboxWorker.stop().catch(() => undefined);
+        for (const tag of consumerTags) {
+          await channel.cancel(tag).catch(() => undefined);
+        }
+        // A channel killed by the broker (e.g. a 404) never settles its close
+        // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
+        await Promise.race([
+          channel.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+        await eventsChannel.close().catch(() => undefined);
+      },
+    };
   }
 
   async onApplicationShutdown(): Promise<void> {
-    await this.outboxWorker?.stop().catch(() => undefined);
-    this.outboxWorker = undefined;
-    for (const tag of this.consumerTags) {
-      await this.channel?.cancel(tag).catch(() => undefined);
-    }
-    this.consumerTags = [];
-    // A channel killed by the broker (e.g. a 404) never settles its close
-    // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
-    await Promise.race([
-      this.channel?.close().catch(() => undefined),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await this.eventsChannel?.close().catch(() => undefined);
-    await this.connection?.close().catch(() => undefined);
+    await this.supervisor?.stop().catch(() => undefined);
+    this.supervisor = undefined;
   }
 }
