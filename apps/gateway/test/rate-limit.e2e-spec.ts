@@ -68,6 +68,7 @@ const config: AppConfig = {
   baseCurrency: 'SYP',
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
+  payrollOvertimeCoefficient: 1.5,
 };
 
 /** The shared runtime: 5/IP + 2/user per 2s window, 1/OTP-route per 2s. */

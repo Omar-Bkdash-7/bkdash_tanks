@@ -250,6 +250,7 @@ describe('auth OTP RPC flow, full path (e2e)', () => {
       baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
       factoryTimezone: 'Asia/Damascus',
+      payrollOvertimeCoefficient: 1.5,
     };
 
     // The OTP store wiring reads the Redis URL from the environment at

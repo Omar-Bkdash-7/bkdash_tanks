@@ -18,6 +18,7 @@ describe('loadConfig (schema-validated, fail fast)', () => {
       baseCurrency: 'SYP',
       secondaryCurrency: 'USD',
       factoryTimezone: 'Asia/Damascus',
+      payrollOvertimeCoefficient: 1.5,
     });
     expect(Object.isFrozen(config)).toBe(true);
   });
@@ -82,6 +83,7 @@ describe('loadConfig (schema-validated, fail fast)', () => {
     expect(config.port).toBe(3000);
     expect(config.logLevel).toBe('info');
     expect(config.factoryTimezone).toBe('UTC');
+    expect(config.payrollOvertimeCoefficient).toBe(1.5);
   });
 
   it('rejects a non-integer PORT', () => {

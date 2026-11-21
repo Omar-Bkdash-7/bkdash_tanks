@@ -162,6 +162,11 @@ model WageAdjustment {
 
   status AdjustmentStatus @default(ACTIVE)
 
+  /// How much of an ADVANCE a payroll already took (M5.3). The design's
+  /// "whatever the net cannot absorb stays ACTIVE" needs the remainder, and
+  /// `amount` is never rewritten. The CHECK keeps it between 0 and `amount`.
+  recoveredAmount Decimal @default(0) @map("recovered_amount") @db.Decimal(18, 2)
+
   /// Set when a payroll item recovers or applies this row.
   payrollItemId String?      @map("payroll_item_id") @db.Uuid
   payrollItem   PayrollItem? @relation(fields: [payrollItemId], references: [id], onDelete: SetNull)
