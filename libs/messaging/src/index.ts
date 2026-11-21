@@ -13,7 +13,7 @@ export {
   type TopologyBinding,
   type TopologyQueue,
 } from './topology.js';
-export { EventConsumer } from './consumer.js';
+export { EventConsumer, PoisonMessageError } from './consumer.js';
 export {
   EphemeralCommandConsumer,
   assertEphemeralQueue,

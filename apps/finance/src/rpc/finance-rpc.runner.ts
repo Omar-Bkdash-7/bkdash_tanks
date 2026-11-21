@@ -35,6 +35,15 @@ import { ExpensesService } from '../expenses/expenses.service.js';
 import { RatesService } from '../rates/rates.service.js';
 import { TransfersService } from '../transfers/transfers.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import {
+  FINANCE_HR_DLQ,
+  FINANCE_HR_QUEUE,
+  FINANCE_PROCUREMENT_DLQ,
+  FINANCE_PROCUREMENT_QUEUE,
+  FINANCE_SALES_DLQ,
+  FINANCE_SALES_QUEUE,
+  LedgerConsumer,
+} from '../ledger/ledger.consumer.js';
 import { FinanceRpcHandlers } from './finance-rpc.handlers.js';
 import { RatesTransfersRpcHandlers } from './rates-transfers-rpc.handlers.js';
 
@@ -154,6 +163,63 @@ export class FinanceRpcRunner {
     });
     outboxWorker.start();
 
+    // M5.7: one consumer per producer (a queue per pair, 12-events.md), so a
+    // backlog of payments never delays wages. The topology is asserted once;
+    // each consumer gets its own channel so its prefetch is its own.
+    const ledgerBindings = [
+      {
+        consumer: 'finance',
+        producer: 'sales',
+        patterns: ['sales.payment.*'],
+      },
+      {
+        consumer: 'finance',
+        producer: 'procurement',
+        patterns: ['procurement.supplier-payment.*'],
+      },
+      {
+        consumer: 'finance',
+        producer: 'hr',
+        patterns: ['hr.advance.*', 'hr.wage.paid.*'],
+      },
+    ];
+    const ledgerTargets = [
+      { queue: FINANCE_SALES_QUEUE, dlq: FINANCE_SALES_DLQ },
+      { queue: FINANCE_PROCUREMENT_QUEUE, dlq: FINANCE_PROCUREMENT_DLQ },
+      { queue: FINANCE_HR_QUEUE, dlq: FINANCE_HR_DLQ },
+    ];
+    const ledgerConsumers: Array<{
+      channel: Awaited<ReturnType<typeof connection.createChannel>>;
+      tag: string;
+    }> = [];
+    for (const [index, target] of ledgerTargets.entries()) {
+      const ledgerChannel = await connection.createChannel();
+      ledgerChannel.on('error', (err: Error) => {
+        this.logger?.error(
+          { err: err.message, queue: target.queue },
+          'finance.ledger.channel_error',
+        );
+      });
+      if (index === 0) {
+        await setupTopology(ledgerChannel, { bindings: ledgerBindings });
+      }
+      const ledger = new LedgerConsumer(ledgerChannel, {
+        client: this.prisma,
+        queue: target.queue,
+        dlq: target.dlq,
+        ...(this.logger ? { logger: this.logger } : {}),
+      });
+      ledgerConsumers.push({
+        channel: ledgerChannel,
+        tag: await ledger.start(),
+      });
+    }
+
+    this.logger?.info(
+      { queues: ledgerTargets.map((target) => target.queue) },
+      'finance.ledger.consuming',
+    );
+
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
       'finance.rpc.serving',
@@ -165,6 +231,13 @@ export class FinanceRpcRunner {
           await channel.cancel(tag).catch(() => undefined);
         }
         await outboxWorker.stop().catch(() => undefined);
+        for (const ledger of ledgerConsumers) {
+          await ledger.channel.cancel(ledger.tag).catch(() => undefined);
+          await Promise.race([
+            ledger.channel.close().catch(() => undefined),
+            new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+          ]);
+        }
         // A channel killed by the broker never settles its close promise — cap
         // it (the M1.3 transport lesson).
         await Promise.race([

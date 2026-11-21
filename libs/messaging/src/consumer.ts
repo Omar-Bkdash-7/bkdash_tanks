@@ -3,6 +3,24 @@ import { parseEventEnvelope, type EventEnvelope } from '@bkdash/contracts';
 import { RETRY_DELAYS_MS, delayQueueName } from './topology.js';
 
 /**
+ * An error that can NEVER succeed on retry: the message itself says something
+ * the consumer cannot honour (a currency with no account, a reference to a
+ * document that does not exist). It goes straight to the DLQ — the three delay
+ * retries would re-read the same unchanged data and only delay the alert.
+ *
+ * This is for a message the system will not accept, NOT for a dependency that
+ * is momentarily down: a database or Redis failure must keep its retries.
+ */
+export class PoisonMessageError extends Error {
+  readonly poison = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'PoisonMessageError';
+  }
+}
+
+/**
  * Abstract base class for event consumers (docs/design/12-events.md retry
  * policy): manual ack, prefetch 10, retry tracking via x-retry-count header.
  *
@@ -98,6 +116,14 @@ export abstract class EventConsumer {
   }
 
   private isPoisonMessage(error: unknown): boolean {
+    if (error instanceof PoisonMessageError) return true;
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      (error as { poison?: unknown }).poison === true
+    ) {
+      return true;
+    }
     if (error instanceof Error) {
       // JSON parse errors
       if (error instanceof SyntaxError) return true;
