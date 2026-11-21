@@ -1,0 +1,258 @@
+import type {
+  FinanceAccountCreateMessage,
+  FinanceAccountCreateResponse,
+  FinanceAccountGetMessage,
+  FinanceAccountGetResponse,
+  FinanceAccountUpdateMessage,
+  FinanceAccountUpdateResponse,
+  FinanceAccountsListMessage,
+  FinanceAccountsListResponse,
+  FinancialAccountSnapshot,
+} from '@bkdash/contracts';
+import { Decimal } from 'decimal.js';
+import type { Prisma } from '../generated/prisma/client.js';
+import type { PrismaService } from '../prisma/prisma.service.js';
+import { recordAudit } from '../audit/audit-trail.js';
+
+/** `date` columns are days, and UTC midnight is how the rest of the repo reads them. */
+export function dayValue(value: string): Date {
+  return new Date(`${value}T00:00:00.000Z`);
+}
+
+export function dayText(value: Date): string {
+  return value.toISOString().slice(0, 10);
+}
+
+/**
+ * Cashboxes and bank accounts (M5.5, `financial_accounts` of 10-finance.md).
+ *
+ * The balance is never a column: it is `openingBalance` + the sum of the
+ * account's ledger entries (rule 1). That is why an expense only has to write
+ * its entry — the balance follows, and a reversed entry reverses it without a
+ * second bookkeeping path to keep in step.
+ *
+ * One default per currency is a partial unique index in the migration. Setting
+ * an account as the default clears the currency's previous one in the same
+ * transaction, so an operator chooses a default instead of colliding with it.
+ */
+export class AccountsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async create(
+    message: FinanceAccountCreateMessage,
+  ): Promise<FinanceAccountCreateResponse> {
+    const existing = await this.prisma.financialAccount.findUnique({
+      where: { code: message.code },
+      select: { id: true },
+    });
+    if (existing !== null) {
+      return { ok: false, reason: 'duplicate_code' };
+    }
+
+    const row = await this.prisma.$transaction(async (tx) => {
+      if (message.isDefault) {
+        await tx.financialAccount.updateMany({
+          where: { currency: message.currency, isDefault: true },
+          data: { isDefault: false, updatedBy: message.actor.userId },
+        });
+      }
+
+      const created = await tx.financialAccount.create({
+        data: {
+          code: message.code,
+          name: message.name,
+          type: message.type,
+          currency: message.currency,
+          openingBalance: message.openingBalance,
+          openingDate: dayValue(message.openingDate),
+          isDefault: message.isDefault,
+          createdBy: message.actor.userId,
+          updatedBy: message.actor.userId,
+        },
+      });
+
+      await recordAudit(tx, {
+        entityType: 'FinancialAccount',
+        entityId: created.id,
+        action: 'CREATE',
+        changes: {
+          code: [null, created.code],
+          type: [null, created.type],
+          currency: [null, created.currency],
+          openingBalance: [null, created.openingBalance.toString()],
+          isDefault: [null, created.isDefault],
+        },
+        actorId: message.actor.userId,
+      });
+
+      return created;
+    });
+
+    return {
+      ok: true,
+      account: toSnapshot(row, new Decimal(row.openingBalance.toString())),
+    };
+  }
+
+  async update(
+    message: FinanceAccountUpdateMessage,
+  ): Promise<FinanceAccountUpdateResponse> {
+    const existing = await this.prisma.financialAccount.findUnique({
+      where: { id: message.accountId },
+    });
+    if (existing === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const row = await this.prisma.$transaction(async (tx) => {
+      if (message.isDefault === true) {
+        // The currency's previous default steps aside; the partial unique index
+        // then holds without the caller having to know it exists.
+        await tx.financialAccount.updateMany({
+          where: {
+            currency: existing.currency,
+            isDefault: true,
+            id: { not: existing.id },
+          },
+          data: { isDefault: false, updatedBy: message.actor.userId },
+        });
+      }
+
+      const updated = await tx.financialAccount.update({
+        where: { id: existing.id },
+        data: {
+          ...(message.name === undefined ? {} : { name: message.name }),
+          ...(message.isDefault === undefined
+            ? {}
+            : { isDefault: message.isDefault }),
+          ...(message.isActive === undefined
+            ? {}
+            : { isActive: message.isActive }),
+          updatedBy: message.actor.userId,
+        },
+      });
+
+      const changes: Record<string, [unknown, unknown]> = {};
+      if (message.name !== undefined) {
+        changes['name'] = [existing.name, updated.name];
+      }
+      if (message.isDefault !== undefined) {
+        changes['isDefault'] = [existing.isDefault, updated.isDefault];
+      }
+      if (message.isActive !== undefined) {
+        changes['isActive'] = [existing.isActive, updated.isActive];
+      }
+      if (Object.keys(changes).length > 0) {
+        await recordAudit(tx, {
+          entityType: 'FinancialAccount',
+          entityId: updated.id,
+          action: 'UPDATE',
+          changes,
+          actorId: message.actor.userId,
+        });
+      }
+
+      return updated;
+    });
+
+    return { ok: true, account: await this.snapshot(row) };
+  }
+
+  async get(message: FinanceAccountGetMessage): Promise<FinanceAccountGetResponse> {
+    const row = await this.prisma.financialAccount.findUnique({
+      where: { id: message.accountId },
+    });
+    if (row === null) {
+      return { ok: false, reason: 'not_found' };
+    }
+    return { ok: true, account: await this.snapshot(row) };
+  }
+
+  async list(
+    message: FinanceAccountsListMessage,
+  ): Promise<FinanceAccountsListResponse> {
+    const where: Prisma.FinancialAccountWhereInput = {
+      ...(message.currency === undefined ? {} : { currency: message.currency }),
+      ...(message.type === undefined ? {} : { type: message.type }),
+      ...(message.isActive === undefined ? {} : { isActive: message.isActive }),
+    };
+
+    const [rows, total, sums] = await this.prisma.$transaction([
+      this.prisma.financialAccount.findMany({
+        where,
+        orderBy: [{ currency: 'asc' }, { code: 'asc' }],
+        take: message.limit,
+        skip: message.offset,
+      }),
+      this.prisma.financialAccount.count({ where }),
+      this.prisma.ledgerEntry.groupBy({
+        by: ['accountId'],
+        where: { accountId: { in: await this.idsOf(where) } },
+        _sum: { amount: true },
+      }),
+    ]);
+
+    const sumById = new Map<string, Decimal>();
+    for (const row of sums) {
+      sumById.set(
+        row.accountId,
+        new Decimal(row._sum.amount?.toString() ?? '0'),
+      );
+    }
+
+    return {
+      ok: true,
+      accounts: rows.map((row) =>
+        toSnapshot(row, sumById.get(row.id) ?? new Decimal(0)),
+      ),
+      total,
+      limit: message.limit,
+      offset: message.offset,
+    };
+  }
+
+  /** The ids the page's filter selects, for the balance aggregate. */
+  private async idsOf(
+    where: Prisma.FinancialAccountWhereInput,
+  ): Promise<string[]> {
+    const rows = await this.prisma.financialAccount.findMany({
+      where,
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  }
+
+  private async snapshot(
+    row: Prisma.FinancialAccountGetPayload<object>,
+  ): Promise<FinancialAccountSnapshot> {
+    const sum = await this.prisma.ledgerEntry.aggregate({
+      where: { accountId: row.id },
+      _sum: { amount: true },
+    });
+    return toSnapshot(row, new Decimal(sum._sum.amount?.toString() ?? '0'));
+  }
+}
+
+type AccountRow = Prisma.FinancialAccountGetPayload<object>;
+
+/** A snapshot with its computed balance (10-finance.md rule 1). */
+export function toSnapshot(
+  row: AccountRow,
+  entrySum: Decimal,
+): FinancialAccountSnapshot {
+  const balance = new Decimal(row.openingBalance.toString()).plus(entrySum);
+  return {
+    accountId: row.id,
+    code: row.code,
+    name: row.name,
+    type: row.type,
+    currency: row.currency,
+    openingBalance: row.openingBalance.toString(),
+    openingDate: dayText(row.openingDate),
+    isDefault: row.isDefault,
+    isActive: row.isActive,
+    balance: balance.toString(),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}

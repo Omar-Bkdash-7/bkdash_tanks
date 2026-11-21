@@ -1,3 +1,4 @@
+export * from './finance.js';
 export {
   HR_ADJUSTMENTS_CREATE_RPC,
   HR_ADJUSTMENTS_LIST_RPC,
