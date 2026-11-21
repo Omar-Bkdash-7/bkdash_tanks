@@ -10,6 +10,7 @@ import {
   parseFinanceExpenseGetMessage,
   parseFinanceExpenseVoidMessage,
   parseFinanceExpensesListMessage,
+  parseFinanceMetricsRebuildMessage,
   type ExpenseCategoriesListResponse,
   type ExpenseCategoryCreateResponse,
   type ExpenseCategoryUpdateResponse,
@@ -21,10 +22,12 @@ import {
   type FinanceExpenseGetResponse,
   type FinanceExpenseVoidResponse,
   type FinanceExpensesListResponse,
+  type FinanceMetricsRebuildResponse,
 } from '@bkdash/contracts';
 import type { AccountsService } from '../accounts/accounts.service.js';
 import type { CategoriesService } from '../categories/categories.service.js';
 import type { ExpensesService } from '../expenses/expenses.service.js';
+import type { MetricsService } from '../metrics/metrics.service.js';
 
 /**
  * Parses one queue payload and delegates to its service (the hr convention).
@@ -36,7 +39,19 @@ export class FinanceRpcHandlers {
     private readonly accounts: AccountsService,
     private readonly categories: CategoriesService,
     private readonly expenses: ExpensesService,
+    private readonly metrics: MetricsService,
   ) {}
+
+  async handleMetricsRebuild(
+    raw: unknown,
+  ): Promise<FinanceMetricsRebuildResponse> {
+    const message = parseFinanceMetricsRebuildMessage(raw);
+    const result = await this.metrics.rebuild({
+      ...(message.dateFrom === undefined ? {} : { from: message.dateFrom }),
+      ...(message.dateTo === undefined ? {} : { to: message.dateTo }),
+    });
+    return { ok: true, ...result };
+  }
 
   async handleAccountCreate(raw: unknown): Promise<FinanceAccountCreateResponse> {
     return this.accounts.create(parseFinanceAccountCreateMessage(raw));

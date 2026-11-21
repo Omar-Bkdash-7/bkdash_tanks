@@ -256,3 +256,37 @@ model DailyMetric {
   @@id([date, metricKey, dimension, currency])
   @@map("daily_metrics")
 }
+
+/// The journal behind `daily_metrics` (M5.8): every fact a consumer applied,
+/// with the source document it came from. A cancellation reverses the facts of
+/// its document (the void events carry no amounts), and a rebuild re-aggregates
+/// this table — the projection itself holds no fact a rebuild could not redo.
+model DailyMetricFact {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  metricKey String  @map("metric_key") @db.VarChar(60)
+  dimension String  @default("") @db.VarChar(60)
+  currency  String  @db.Char(3)
+
+  amount     Decimal @default(0) @db.Decimal(18, 2)
+  amountBase Decimal @default(0) @map("amount_base") @db.Decimal(18, 2)
+  count      Int     @default(0)
+
+  businessDate DateTime @map("business_date") @db.Date
+
+  sourceService String @map("source_service") @db.VarChar(30)
+  sourceType    String @map("source_type") @db.VarChar(40)
+  sourceId      String @map("source_id") @db.Uuid
+
+  /// The fact this one reverses, when it is a mirror (02-conventions.md).
+  reversalOfId String? @map("reversal_of_id") @db.Uuid
+
+  /// One per (document, metric): a redelivery cannot count the fact twice.
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(160)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([businessDate])
+  @@index([sourceType, sourceId])
+  @@map("daily_metric_facts")
+}
