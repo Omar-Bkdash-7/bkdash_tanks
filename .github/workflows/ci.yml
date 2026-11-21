@@ -1,9 +1,18 @@
 # Pull-request CI for the bkdash monorepo (docs/tasks/m0.md M0.10.2,
 # docs/design/16-libs.md scripts row).
 #
-# One job, the repository's own script gate in order:
-#   npm ci → prisma:generate → lint → typecheck → test (unit) →
-#   test:int (Testcontainers) → build → prisma:validate
+# The code-quality gate is one job, the repository's own script gate in order:
+#   npm ci → prisma:generate → lint → typecheck → test (unit) → build →
+#   prisma:validate
+#
+# The integration suite is its own matrix of three shards (INT1/INT2/INT3).
+# Run as one step inside `verify` it outgrew that job's timeout and failed as
+# one block, taking the lint/typecheck/build verdict down with it; the three
+# shards now run in parallel, so one slow or flaky file fails one third of the
+# suite and the others still report. The shard boundaries are Vitest's own
+# (`--shard=<n>/3` over the `**/*.int-spec.ts` file set), and the same three
+# groups are what `npm run test:int:1|2|3` runs locally — CI has no separate
+# definition to drift from.
 #
 # - Node 24 comes from .nvmrc via setup-node (the version the whole kit
 #   targets, same as local dev and the runtime image).
@@ -33,7 +42,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify (lint, typecheck, unit, integration, build)
+    name: Verify (lint, typecheck, unit, build)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -63,14 +72,51 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      - name: Integration tests (Testcontainers over real Postgres/Redis/RabbitMQ)
-        run: npm run test:int
-
       - name: Build
         run: npm run build
 
       - name: Validate Prisma schemas
         run: npm run prisma:validate
+
+  # The integration suite, split into the three shards `npm run test:int:1|2|3`
+  # runs locally. Each shard installs its own dependencies (the runner is
+  # ephemeral) and brings its own Testcontainers; Docker is preinstalled on
+  # GitHub-hosted ubuntu runners, so no service containers or credentials are
+  # needed. `fail-fast: false` is the point of the split: one failing shard
+  # must not cancel the other two before they report.
+  integration:
+    name: Integration (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: INT1
+            shard: 1
+          - group: INT2
+            shard: 2
+          - group: INT3
+            shard: 3
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      # The integration suite imports the generated Prisma clients.
+      - name: Generate Prisma clients
+        run: npm run prisma:generate
+
+      - name: Integration tests ${{ matrix.group }}
+        run: npm run test:int:${{ matrix.shard }}
 
   # The end-to-end smoke (M2.12): the gateway, auth and the domain services
   # boot inside the test process over real Postgres/RabbitMQ/Redis
