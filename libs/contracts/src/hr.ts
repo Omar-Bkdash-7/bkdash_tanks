@@ -480,6 +480,10 @@ export const HR_PAYROLL_PERIODS_CREATE_RPC = 'hr.payroll.periods.create';
 export const HR_PAYROLL_PERIODS_CALCULATE_RPC = 'hr.payroll.periods.calculate';
 export const HR_PAYROLL_PERIODS_GET_RPC = 'hr.payroll.periods.get';
 export const HR_PAYROLL_PERIODS_LIST_RPC = 'hr.payroll.periods.list';
+/** Approval needs `payroll:approve`; paying an item needs `payroll:pay`. */
+export const HR_PAYROLL_PERIODS_APPROVE_RPC = 'hr.payroll.periods.approve';
+export const HR_PAYROLL_PERIODS_CANCEL_RPC = 'hr.payroll.periods.cancel';
+export const HR_PAYROLL_ITEMS_PAY_RPC = 'hr.payroll.items.pay';
 
 export const payrollStatusSchema = z.enum([
   'DRAFT',
@@ -679,6 +683,120 @@ export const payrollPeriodsListResponseSchema = z
 
 export type PayrollPeriodsListResponse = z.infer<
   typeof payrollPeriodsListResponseSchema
+>;
+
+/**
+ * CALCULATED → APPROVED (M5.4). Approval is what makes the snapshot final:
+ * the items are paid from it, and a period that is not DRAFT can never be
+ * recalculated, so no item changes after this call.
+ */
+export const payrollPeriodApproveMessageSchema = z
+  .object({ periodId: z.uuid(), actor: actorField })
+  .strict();
+
+export type PayrollPeriodApproveMessage = z.infer<
+  typeof payrollPeriodApproveMessageSchema
+>;
+
+export function parsePayrollPeriodApproveMessage(
+  value: unknown,
+): PayrollPeriodApproveMessage {
+  return payrollPeriodApproveMessageSchema.parse(value);
+}
+
+export const payrollPeriodApproveResponseSchema = z.union([
+  z.object({ ok: z.literal(true), period: payrollPeriodSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_calculated']),
+    })
+    .strict(),
+]);
+
+export type PayrollPeriodApproveResponse = z.infer<
+  typeof payrollPeriodApproveResponseSchema
+>;
+
+/** Cancelling an unpaid period (09-hr.md `payroll_periods`). */
+export const payrollPeriodCancelMessageSchema = z
+  .object({
+    periodId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000),
+    actor: actorField,
+  })
+  .strict();
+
+export type PayrollPeriodCancelMessage = z.infer<
+  typeof payrollPeriodCancelMessageSchema
+>;
+
+export function parsePayrollPeriodCancelMessage(
+  value: unknown,
+): PayrollPeriodCancelMessage {
+  return payrollPeriodCancelMessageSchema.parse(value);
+}
+
+export const payrollPeriodCancelResponseSchema = z.union([
+  z.object({ ok: z.literal(true), period: payrollPeriodSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_cancelled', 'already_paid']),
+    })
+    .strict(),
+]);
+
+export type PayrollPeriodCancelResponse = z.infer<
+  typeof payrollPeriodCancelResponseSchema
+>;
+
+/**
+ * One item, one payment (09-hr.md rule 4). Wages may be paid on different days,
+ * so the method, the account and the reference belong to the payment, and each
+ * payment publishes `hr.wage.paid.v1` once.
+ */
+export const payrollItemPayMessageSchema = z
+  .object({
+    itemId: z.uuid(),
+    method: hrPaymentMethodSchema,
+    accountId: z.uuid().optional(),
+    reference: z.string().trim().min(1).max(80).optional(),
+    /** The day the money moved; defaults to today (UTC). */
+    businessDate: z.iso.date().optional(),
+    note: z.string().max(2_000).optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type PayrollItemPayMessage = z.infer<
+  typeof payrollItemPayMessageSchema
+>;
+
+export function parsePayrollItemPayMessage(
+  value: unknown,
+): PayrollItemPayMessage {
+  return payrollItemPayMessageSchema.parse(value);
+}
+
+export const payrollItemPayResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      item: payrollItemSnapshotSchema,
+      period: payrollPeriodSnapshotSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'not_approved', 'already_paid']),
+    })
+    .strict(),
+]);
+
+export type PayrollItemPayResponse = z.infer<
+  typeof payrollItemPayResponseSchema
 >;
 
 export const wageAdjustmentSnapshotSchema = z

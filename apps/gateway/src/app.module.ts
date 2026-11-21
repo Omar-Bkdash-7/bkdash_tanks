@@ -28,12 +28,17 @@ import { AuthController } from './identity/auth.controller.js';
 import { AuthRpcClient } from './identity/auth-rpc.client.js';
 import { UsersController } from './identity/users.controller.js';
 import { DomainRpcClient } from './domain/domain-rpc.client.js';
+import type { DomainRpcTransport } from './domain/domain-rpc.client.js';
 import { ItemsController } from './inventory/items.controller.js';
 import { StockController } from './inventory/stock.controller.js';
 import { StockAdjustmentsController } from './inventory/stock-adjustments.controller.js';
 import { SuppliersController } from './procurement/suppliers.controller.js';
 import { PurchaseInvoicesController } from './procurement/purchase-invoices.controller.js';
 import { SupplierPaymentsController } from './procurement/supplier-payments.controller.js';
+import { WorkersController } from './hr/workers.controller.js';
+import { AttendanceController } from './hr/attendance.controller.js';
+import { WageAdjustmentsController } from './hr/wage-adjustments.controller.js';
+import { PayrollController } from './hr/payroll.controller.js';
 import { CustomersController } from './sales/customers.controller.js';
 import { PriceListsController } from './sales/price-lists.controller.js';
 import { OrdersController } from './sales/orders.controller.js';
@@ -59,6 +64,7 @@ import { SessionRevocationRunner } from './revocation/session-revocation.runner.
 import {
   AUTH_RPC,
   DOMAIN_RPC,
+  DOMAIN_RPC_TRANSPORT,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
   SESSION_REVOCATIONS,
@@ -102,6 +108,11 @@ export class AppModule implements NestModule {
     /** Storage overrides for hosts/tests that do not want Redis. */
     throttlerStorage?: ThrottlerStorage;
     revocationStore?: SessionRevocationStore;
+    /**
+     * A domain transport for tests that exercise the routes without a broker
+     * (the M5.4 hr route e2e). Production never passes one.
+     */
+    domainTransport?: DomainRpcTransport;
   }): DynamicModule {
     const redisUrl = process.env['GATEWAY_REDIS_URL'];
 
@@ -152,6 +163,14 @@ export class AppModule implements NestModule {
       // (one generic request/reply channel, contract schemas on both sides).
       DomainRpcClient,
       { provide: DOMAIN_RPC, useExisting: DomainRpcClient },
+      ...(options.domainTransport === undefined
+        ? []
+        : [
+            {
+              provide: DOMAIN_RPC_TRANSPORT,
+              useValue: options.domainTransport,
+            },
+          ]),
       // Global, in this order: identity first (the throttler's per-user
       // scope reads request.auth), then rate limit, then role, then
       // permission — each one narrows what the previous one let in.
@@ -197,6 +216,10 @@ export class AppModule implements NestModule {
         SalesPaymentsController,
         ReturnsController,
         MeController,
+        WorkersController,
+        AttendanceController,
+        WageAdjustmentsController,
+        PayrollController,
         EquipmentController,
         BomsController,
         ProductionRunsController,

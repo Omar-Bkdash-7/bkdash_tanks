@@ -7,7 +7,10 @@ import {
   HR_ATTENDANCE_BULK_RPC,
   HR_ATTENDANCE_LIST_RPC,
   HR_ATTENDANCE_RECORD_RPC,
+  HR_PAYROLL_ITEMS_PAY_RPC,
+  HR_PAYROLL_PERIODS_APPROVE_RPC,
   HR_PAYROLL_PERIODS_CALCULATE_RPC,
+  HR_PAYROLL_PERIODS_CANCEL_RPC,
   HR_PAYROLL_PERIODS_CREATE_RPC,
   HR_PAYROLL_PERIODS_GET_RPC,
   HR_PAYROLL_PERIODS_LIST_RPC,
@@ -47,10 +50,11 @@ export const HR_RPC_RABBIT_URL = Symbol('bkdash.hr.rpc.rabbitUrl');
  *
  * - M5.1: `hr.workers.create/update/get/list`, `hr.workers.rates.add/list`;
  * - M5.2: `hr.attendance.record/bulk/list`, `hr.adjustments.create/void/list`;
- * - M5.3: `hr.payroll.periods.create/calculate/get/list`.
+ * - M5.3: `hr.payroll.periods.create/calculate/get/list`;
+ * - M5.4: `hr.payroll.periods.approve/cancel`, `hr.payroll.items.pay`.
  *
- * M5.4 adds approval and payment — those queues join this runner the way sales
- * grew over M4.
+ * The payroll events side (`hr.wage.paid.v1`) rides the same outbox worker the
+ * advances use.
  *
  * The events side is an {@link OutboxWorker} on a confirm channel: an advance
  * writes its `hr.advance.paid.v1` row inside the business transaction, and this
@@ -113,6 +117,7 @@ export class HrRpcRunner {
       new PayrollService(this.prisma, {
         baseCurrency: this.config?.baseCurrency ?? 'SYP',
         overtimeCoefficient: this.config?.payrollOvertimeCoefficient ?? 1.5,
+        outbox,
       }),
     );
 
@@ -136,6 +141,9 @@ export class HrRpcRunner {
       [HR_PAYROLL_PERIODS_CALCULATE_RPC, (raw) => payroll.handleCalculate(raw)],
       [HR_PAYROLL_PERIODS_GET_RPC, (raw) => payroll.handleGet(raw)],
       [HR_PAYROLL_PERIODS_LIST_RPC, (raw) => payroll.handleList(raw)],
+      [HR_PAYROLL_PERIODS_APPROVE_RPC, (raw) => payroll.handleApprove(raw)],
+      [HR_PAYROLL_PERIODS_CANCEL_RPC, (raw) => payroll.handleCancel(raw)],
+      [HR_PAYROLL_ITEMS_PAY_RPC, (raw) => payroll.handlePayItem(raw)],
     ];
 
     const consumerTags: string[] = [];

@@ -1,9 +1,15 @@
 import {
+  parsePayrollItemPayMessage,
+  parsePayrollPeriodApproveMessage,
   parsePayrollPeriodCalculateMessage,
+  parsePayrollPeriodCancelMessage,
   parsePayrollPeriodCreateMessage,
   parsePayrollPeriodGetMessage,
   parsePayrollPeriodsListMessage,
+  type PayrollItemPayResponse,
+  type PayrollPeriodApproveResponse,
   type PayrollPeriodCalculateResponse,
+  type PayrollPeriodCancelResponse,
   type PayrollPeriodCreateResponse,
   type PayrollPeriodGetResponse,
   type PayrollPeriodsListResponse,
@@ -35,5 +41,17 @@ export class PayrollRpcHandlers {
 
   async handleList(raw: unknown): Promise<PayrollPeriodsListResponse> {
     return this.payroll.list(parsePayrollPeriodsListMessage(raw));
+  }
+
+  async handleApprove(raw: unknown): Promise<PayrollPeriodApproveResponse> {
+    return this.payroll.approve(parsePayrollPeriodApproveMessage(raw));
+  }
+
+  async handleCancel(raw: unknown): Promise<PayrollPeriodCancelResponse> {
+    return this.payroll.cancel(parsePayrollPeriodCancelMessage(raw));
+  }
+
+  async handlePayItem(raw: unknown): Promise<PayrollItemPayResponse> {
+    return this.payroll.payItem(parsePayrollItemPayMessage(raw));
   }
 }

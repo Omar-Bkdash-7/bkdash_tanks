@@ -668,6 +668,31 @@ export const hrAdvanceVoidedDataSchema = z
 
 export type HrAdvanceVoidedData = z.infer<typeof hrAdvanceVoidedDataSchema>;
 
+/**
+ * One wage item was paid (M5.4, 09-hr.md rule 4). Consumer: finance (M5.7 books
+ * it as WAGE_PAYMENT). Every payment carries its own method and account, so
+ * wages can be paid on different days; the period name is what a report groups
+ * them by.
+ */
+export const HR_WAGE_PAID_EVENT = 'hr.wage.paid.v1';
+
+export const hrWagePaidDataSchema = z
+  .object({
+    payrollItemId: z.uuid(),
+    workerId: z.uuid(),
+    workerName: z.string(),
+    netAmount: z.string(),
+    currency: z.string().length(3),
+    /** BASE per one unit of `currency`. */
+    fxRate: z.string(),
+    accountId: z.uuid().nullable(),
+    periodName: z.string(),
+    businessDate: z.iso.date(),
+  })
+  .strict();
+
+export type HrWagePaidData = z.infer<typeof hrWagePaidDataSchema>;
+
 /** A customer payment was voided (M4.8) — consumer: finance, by id only. */
 export const SALES_PAYMENT_VOIDED_EVENT = 'sales.payment.voided.v1';
 
