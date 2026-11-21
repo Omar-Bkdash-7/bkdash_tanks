@@ -1,0 +1,258 @@
+/// Accounts, side expenses, the money ledger, exchange rates and the daily
+/// metrics projection (docs/design/10-finance.md, M5.5).
+///
+/// finance owns no invoices and no party balances: it books the money that
+/// other services report and the side expenses an operator records. The ledger
+/// is append-only (02-conventions.md) — a correction is a reversing entry that
+/// points at the original through `reversalOfId`, never an edited row. The
+/// partial unique index that keeps ONE default account per currency, and the
+/// CHECK constraints, are hand-written in the migration SQL because Prisma
+/// cannot declare them.
+
+enum AccountType {
+  CASH
+  BANK
+}
+
+/// An expense is paid when it is recorded, so it is CONFIRMED or VOIDED; there
+/// are no expense payables in v1 (10-finance.md).
+enum ExpenseStatus {
+  CONFIRMED
+  VOIDED
+}
+
+enum LedgerEntryType {
+  OPENING
+  CUSTOMER_PAYMENT
+  SUPPLIER_PAYMENT
+  EXPENSE
+  WAGE_PAYMENT
+  ADVANCE_PAYMENT
+  TRANSFER
+  ADJUSTMENT
+}
+
+enum TransferStatus {
+  CONFIRMED
+  VOIDED
+}
+
+enum RateSource {
+  MANUAL
+  IMPORTED
+}
+
+/// Master data: retired with `isActive`, never deleted (02-conventions.md).
+model ExpenseCategory {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code    String  @unique @db.VarChar(30)
+  name    String  @db.VarChar(80)
+  nameEn  String? @map("name_en") @db.VarChar(80)
+  sortOrder Int   @default(0) @map("sort_order")
+  isActive  Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  expenses Expense[]
+
+  @@index([isActive, sortOrder])
+  @@map("expense_categories")
+}
+
+/// A cashbox or a bank account, in ONE currency. Its balance is computed, never
+/// stored: `openingBalance` + the sum of its `ledger_entries.amount`
+/// (10-finance.md rule 1). At most one default per currency, enforced by the
+/// partial unique index `financial_accounts_one_default_per_currency`.
+model FinancialAccount {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  code    String      @unique @db.VarChar(20)
+  name    String      @db.VarChar(80)
+  type    AccountType
+  currency String     @db.Char(3)
+
+  openingBalance Decimal @default(0) @map("opening_balance") @db.Decimal(18, 2)
+  openingDate    DateTime @map("opening_date") @db.Date
+
+  isDefault Boolean @default(false) @map("is_default")
+  isActive  Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  expenses        Expense[]
+  ledgerEntries   LedgerEntry[]
+  transfersOut    AccountTransfer[] @relation("transferFrom")
+  transfersIn     AccountTransfer[] @relation("transferTo")
+
+  @@index([currency, isActive])
+  @@map("financial_accounts")
+}
+
+/// A side expense, paid when recorded (M5.5). `currency` must equal the
+/// account's currency; `amountBase = amount * fxRate` in the base currency.
+model Expense {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  docNo String @unique @map("doc_no") @db.VarChar(30)
+
+  categoryId String          @map("category_id") @db.Uuid
+  category   ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  accountId String           @map("account_id") @db.Uuid
+  account   FinancialAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  description String  @db.Text
+  payee       String? @db.VarChar(120)
+
+  amount     Decimal @db.Decimal(18, 2)
+  currency   String  @db.Char(3)
+  fxRate     Decimal @map("fx_rate") @db.Decimal(18, 6)
+  amountBase Decimal @map("amount_base") @db.Decimal(18, 2)
+
+  expenseDate DateTime @map("expense_date") @db.Date
+  reference   String?  @db.VarChar(60)
+
+  /// Soft reference to production's equipment (maintenance costs).
+  equipmentId String? @map("equipment_id") @db.Uuid
+
+  status ExpenseStatus @default(CONFIRMED)
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  @@index([categoryId, expenseDate])
+  @@index([expenseDate])
+  @@index([accountId])
+  @@map("expenses")
+}
+
+/// The money ledger: append-only and signed in the account's currency
+/// (positive = money in). Written by expenses here; the event consumers of
+/// M5.7 add the payments that other services report.
+model LedgerEntry {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  accountId String           @map("account_id") @db.Uuid
+  account   FinancialAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  /// Signed, in `currency`.
+  amount     Decimal @db.Decimal(18, 2)
+  currency   String  @db.Char(3)
+  fxRate     Decimal @map("fx_rate") @db.Decimal(18, 6)
+  /// Signed, in the base currency.
+  amountBase Decimal @map("amount_base") @db.Decimal(18, 2)
+
+  entryType LedgerEntryType @map("entry_type")
+
+  sourceService String @map("source_service") @db.VarChar(30)
+  sourceType    String @map("source_type") @db.VarChar(40)
+  sourceId      String @map("source_id") @db.Uuid
+
+  counterpartyType String? @map("counterparty_type") @db.VarChar(20)
+  counterpartyId   String? @map("counterparty_id") @db.Uuid
+  counterpartyName String? @map("counterparty_name") @db.VarChar(160)
+
+  /// The entry this one reverses (02-conventions.md).
+  reversalOfId String? @map("reversal_of_id") @db.Uuid
+
+  /// One per business fact: a retried write cannot book the money twice.
+  idempotencyKey String @unique @map("idempotency_key") @db.VarChar(160)
+
+  businessDate DateTime @map("business_date") @db.Date
+  occurredAt   DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  description String? @db.Text
+  createdBy   String? @map("created_by") @db.Uuid
+
+  @@index([accountId, occurredAt])
+  @@index([businessDate])
+  @@index([sourceType, sourceId])
+  @@map("ledger_entries")
+}
+
+/// A transfer between two accounts; when the currencies differ it is a
+/// currency exchange and carries both amounts (M5.6).
+model AccountTransfer {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  docNo String @unique @map("doc_no") @db.VarChar(30)
+
+  fromAccountId String           @map("from_account_id") @db.Uuid
+  fromAccount   FinancialAccount @relation("transferFrom", fields: [fromAccountId], references: [id], onDelete: Restrict)
+
+  toAccountId String           @map("to_account_id") @db.Uuid
+  toAccount   FinancialAccount @relation("transferTo", fields: [toAccountId], references: [id], onDelete: Restrict)
+
+  fromAmount Decimal @map("from_amount") @db.Decimal(18, 2)
+  toAmount   Decimal @map("to_amount") @db.Decimal(18, 2)
+
+  /// Base value of the non-base currency at transfer time.
+  fxRate Decimal @map("fx_rate") @db.Decimal(18, 6)
+
+  transferDate DateTime @map("transfer_date") @db.Date
+
+  status TransferStatus @default(CONFIRMED)
+  note   String?        @db.Text
+
+  voidedAt   DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedBy   String?   @map("voided_by") @db.Uuid
+  voidReason String?   @map("void_reason") @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy String?   @map("created_by") @db.Uuid
+  updatedBy String?   @map("updated_by") @db.Uuid
+
+  @@index([transferDate])
+  @@map("account_transfers")
+}
+
+/// Base units per one unit of `currency` (the non-base currency). The current
+/// rate is the latest row with `effectiveAt <= now` (M5.6).
+model ExchangeRate {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  currency String @db.Char(3)
+  rate     Decimal @db.Decimal(18, 6)
+
+  effectiveAt DateTime   @map("effective_at") @db.Timestamptz(6)
+  source      RateSource @default(MANUAL)
+
+  createdBy String   @map("created_by") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([currency, effectiveAt(sort: Desc)])
+  @@map("exchange_rates")
+}
+
+/// The event projection of M5.8: totals per day, metric and dimension, kept by
+/// upsert inside the consumer transaction.
+model DailyMetric {
+  date      DateTime @db.Date
+  metricKey String   @map("metric_key") @db.VarChar(60)
+  /// Expense category code or SKU; empty when the metric has no dimension.
+  dimension String   @default("") @db.VarChar(60)
+  currency  String   @db.Char(3)
+
+  amount     Decimal @default(0) @db.Decimal(18, 2)
+  amountBase Decimal @default(0) @map("amount_base") @db.Decimal(18, 2)
+  count      Int     @default(0)
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@id([date, metricKey, dimension, currency])
+  @@map("daily_metrics")
+}

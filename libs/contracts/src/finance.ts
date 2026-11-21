@@ -1,0 +1,521 @@
+import { z } from 'zod';
+
+/**
+ * The finance RPCs of docs/tasks/m5.md M5.5 (`finance.accounts.*`,
+ * `finance.categories.*`, `finance.expenses.*`) over docs/design/10-finance.md.
+ * Same conventions as the hr and sales contracts: the message name IS the queue
+ * name, payloads are plain validated objects, every schema is `.strict()`, and
+ * a business refusal is `{ ok: false, reason }` rather than a transport error.
+ *
+ * Permissions: `finance:read` and `finance:write` are JWT claims the gateway
+ * checks before a message is sent; finance has no users table, so the service
+ * records the actor on the audit columns and decides nothing about
+ * authorization itself.
+ *
+ * M5.6 adds exchange rates and transfers, M5.7 the ledger consumers; the tables
+ * exist already (10-finance.md) but their RPCs do not.
+ */
+
+export const FINANCE_ACCOUNTS_CREATE_RPC = 'finance.accounts.create';
+export const FINANCE_ACCOUNTS_UPDATE_RPC = 'finance.accounts.update';
+export const FINANCE_ACCOUNTS_GET_RPC = 'finance.accounts.get';
+export const FINANCE_ACCOUNTS_LIST_RPC = 'finance.accounts.list';
+
+export const FINANCE_CATEGORIES_CREATE_RPC = 'finance.categories.create';
+export const FINANCE_CATEGORIES_UPDATE_RPC = 'finance.categories.update';
+export const FINANCE_CATEGORIES_LIST_RPC = 'finance.categories.list';
+
+export const FINANCE_EXPENSES_CREATE_RPC = 'finance.expenses.create';
+export const FINANCE_EXPENSES_VOID_RPC = 'finance.expenses.void';
+export const FINANCE_EXPENSES_GET_RPC = 'finance.expenses.get';
+export const FINANCE_EXPENSES_LIST_RPC = 'finance.expenses.list';
+
+/** The caller, recorded as `createdBy`/`updatedBy` (02-conventions.md). */
+const actorField = z.object({ userId: z.uuid() }).strict();
+
+/** `financial_accounts.code`, `expense_categories.code`. */
+const codeSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(30)
+  .regex(/^[A-Za-z0-9._-]+$/, 'must be letters, digits, dot, dash or underscore');
+
+/** ISO 4217 as the design stores it: `CHAR(3)`. */
+export const financeCurrencySchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Z]{3}$/, 'must be a three-letter ISO 4217 code');
+
+/** dec(18,2) on the wire. */
+const amountSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,16}(\.\d{1,2})?$/, 'must be an amount with at most two decimals');
+
+/** dec(18,6) on the wire: exchange rates. */
+const rateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be a rate with at most six decimals');
+
+const dateSchema = z.iso.date();
+
+/** CASH or BANK (10-finance.md `financial_accounts.type`). */
+export const accountTypeSchema = z.enum(['CASH', 'BANK']);
+
+/** CONFIRMED, VOIDED: an expense is paid when recorded. */
+export const expenseStatusSchema = z.enum(['CONFIRMED', 'VOIDED']);
+
+// ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+/**
+ * `balance` is computed, never stored: `openingBalance` + the sum of the
+ * account's ledger entries (10-finance.md rule 1).
+ */
+export const financialAccountSnapshotSchema = z
+  .object({
+    accountId: z.uuid(),
+    code: z.string(),
+    name: z.string(),
+    type: accountTypeSchema,
+    currency: financeCurrencySchema,
+    openingBalance: z.string(),
+    openingDate: dateSchema,
+    isDefault: z.boolean(),
+    isActive: z.boolean(),
+    balance: z.string(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type FinancialAccountSnapshot = z.infer<
+  typeof financialAccountSnapshotSchema
+>;
+
+export const financeAccountCreateMessageSchema = z
+  .object({
+    code: codeSchema.max(20),
+    name: z.string().trim().min(1).max(80),
+    type: accountTypeSchema,
+    currency: financeCurrencySchema,
+    openingBalance: amountSchema.default('0'),
+    openingDate: dateSchema,
+    isDefault: z.boolean().default(false),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceAccountCreateMessage = z.infer<
+  typeof financeAccountCreateMessageSchema
+>;
+
+export function parseFinanceAccountCreateMessage(
+  value: unknown,
+): FinanceAccountCreateMessage {
+  return financeAccountCreateMessageSchema.parse(value);
+}
+
+export const financeAccountCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), account: financialAccountSnapshotSchema })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['duplicate_code']) })
+    .strict(),
+]);
+
+export type FinanceAccountCreateResponse = z.infer<
+  typeof financeAccountCreateResponseSchema
+>;
+
+/**
+ * Making an account the default clears the currency's previous default in the
+ * same transaction, so the partial unique index is never merely hit.
+ */
+export const financeAccountUpdateMessageSchema = z
+  .object({
+    accountId: z.uuid(),
+    name: z.string().trim().min(1).max(80).optional(),
+    isDefault: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceAccountUpdateMessage = z.infer<
+  typeof financeAccountUpdateMessageSchema
+>;
+
+export function parseFinanceAccountUpdateMessage(
+  value: unknown,
+): FinanceAccountUpdateMessage {
+  return financeAccountUpdateMessageSchema.parse(value);
+}
+
+export const financeAccountUpdateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), account: financialAccountSnapshotSchema })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['not_found']) })
+    .strict(),
+]);
+
+export type FinanceAccountUpdateResponse = z.infer<
+  typeof financeAccountUpdateResponseSchema
+>;
+
+export const financeAccountGetMessageSchema = z
+  .object({ accountId: z.uuid() })
+  .strict();
+
+export type FinanceAccountGetMessage = z.infer<
+  typeof financeAccountGetMessageSchema
+>;
+
+export function parseFinanceAccountGetMessage(
+  value: unknown,
+): FinanceAccountGetMessage {
+  return financeAccountGetMessageSchema.parse(value);
+}
+
+export const financeAccountGetResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), account: financialAccountSnapshotSchema })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['not_found']) })
+    .strict(),
+]);
+
+export type FinanceAccountGetResponse = z.infer<
+  typeof financeAccountGetResponseSchema
+>;
+
+export const financeAccountsListMessageSchema = z
+  .object({
+    currency: financeCurrencySchema.optional(),
+    type: accountTypeSchema.optional(),
+    isActive: z.boolean().optional(),
+    limit: z.int().min(1).max(200).default(100),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type FinanceAccountsListMessage = z.infer<
+  typeof financeAccountsListMessageSchema
+>;
+
+export function parseFinanceAccountsListMessage(
+  value: unknown,
+): FinanceAccountsListMessage {
+  return financeAccountsListMessageSchema.parse(value);
+}
+
+export const financeAccountsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    accounts: z.array(financialAccountSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int(),
+    offset: z.int(),
+  })
+  .strict();
+
+export type FinanceAccountsListResponse = z.infer<
+  typeof financeAccountsListResponseSchema
+>;
+
+// ---------------------------------------------------------------------------
+// Expense categories
+// ---------------------------------------------------------------------------
+
+export const expenseCategorySnapshotSchema = z
+  .object({
+    categoryId: z.uuid(),
+    code: z.string(),
+    name: z.string(),
+    nameEn: z.string().nullable(),
+    sortOrder: z.int(),
+    isActive: z.boolean(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type ExpenseCategorySnapshot = z.infer<
+  typeof expenseCategorySnapshotSchema
+>;
+
+export const expenseCategoryCreateMessageSchema = z
+  .object({
+    code: codeSchema,
+    name: z.string().trim().min(1).max(80),
+    nameEn: z.string().trim().min(1).max(80).optional(),
+    sortOrder: z.int().min(0).max(10_000).default(0),
+    actor: actorField,
+  })
+  .strict();
+
+export type ExpenseCategoryCreateMessage = z.infer<
+  typeof expenseCategoryCreateMessageSchema
+>;
+
+export function parseExpenseCategoryCreateMessage(
+  value: unknown,
+): ExpenseCategoryCreateMessage {
+  return expenseCategoryCreateMessageSchema.parse(value);
+}
+
+export const expenseCategoryCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), category: expenseCategorySnapshotSchema })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['duplicate_code']) })
+    .strict(),
+]);
+
+export type ExpenseCategoryCreateResponse = z.infer<
+  typeof expenseCategoryCreateResponseSchema
+>;
+
+export const expenseCategoryUpdateMessageSchema = z
+  .object({
+    categoryId: z.uuid(),
+    name: z.string().trim().min(1).max(80).optional(),
+    nameEn: z.string().trim().min(1).max(80).nullable().optional(),
+    sortOrder: z.int().min(0).max(10_000).optional(),
+    isActive: z.boolean().optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type ExpenseCategoryUpdateMessage = z.infer<
+  typeof expenseCategoryUpdateMessageSchema
+>;
+
+export function parseExpenseCategoryUpdateMessage(
+  value: unknown,
+): ExpenseCategoryUpdateMessage {
+  return expenseCategoryUpdateMessageSchema.parse(value);
+}
+
+export const expenseCategoryUpdateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), category: expenseCategorySnapshotSchema })
+    .strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['not_found']) })
+    .strict(),
+]);
+
+export type ExpenseCategoryUpdateResponse = z.infer<
+  typeof expenseCategoryUpdateResponseSchema
+>;
+
+export const expenseCategoriesListMessageSchema = z
+  .object({
+    isActive: z.boolean().optional(),
+    limit: z.int().min(1).max(200).default(100),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type ExpenseCategoriesListMessage = z.infer<
+  typeof expenseCategoriesListMessageSchema
+>;
+
+export function parseExpenseCategoriesListMessage(
+  value: unknown,
+): ExpenseCategoriesListMessage {
+  return expenseCategoriesListMessageSchema.parse(value);
+}
+
+export const expenseCategoriesListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    categories: z.array(expenseCategorySnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int(),
+    offset: z.int(),
+  })
+  .strict();
+
+export type ExpenseCategoriesListResponse = z.infer<
+  typeof expenseCategoriesListResponseSchema
+>;
+
+// ---------------------------------------------------------------------------
+// Expenses
+// ---------------------------------------------------------------------------
+
+export const expenseSnapshotSchema = z
+  .object({
+    expenseId: z.uuid(),
+    docNo: z.string(),
+    categoryId: z.uuid(),
+    accountId: z.uuid(),
+    description: z.string(),
+    payee: z.string().nullable(),
+    amount: z.string(),
+    currency: financeCurrencySchema,
+    fxRate: z.string(),
+    amountBase: z.string(),
+    expenseDate: dateSchema,
+    reference: z.string().nullable(),
+    equipmentId: z.uuid().nullable(),
+    status: expenseStatusSchema,
+    voidedAt: z.iso.datetime().nullable(),
+    createdAt: z.iso.datetime(),
+  })
+  .strict();
+
+export type ExpenseSnapshot = z.infer<typeof expenseSnapshotSchema>;
+
+/**
+ * `currency` is what the operator says the money is in; the service refuses it
+ * when the account is in another one (`currency_mismatch`) — the ledger entry
+ * has to be in the account's currency by construction.
+ */
+export const financeExpenseCreateMessageSchema = z
+  .object({
+    categoryId: z.uuid(),
+    accountId: z.uuid(),
+    description: z.string().trim().min(1).max(2_000),
+    payee: z.string().trim().min(1).max(120).optional(),
+    amount: amountSchema,
+    currency: financeCurrencySchema,
+    fxRate: rateSchema.default('1'),
+    expenseDate: dateSchema,
+    reference: z.string().trim().min(1).max(60).optional(),
+    equipmentId: z.uuid().optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceExpenseCreateMessage = z.infer<
+  typeof financeExpenseCreateMessageSchema
+>;
+
+export function parseFinanceExpenseCreateMessage(
+  value: unknown,
+): FinanceExpenseCreateMessage {
+  return financeExpenseCreateMessageSchema.parse(value);
+}
+
+export const financeExpenseCreateResponseSchema = z.union([
+  z.object({ ok: z.literal(true), expense: expenseSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum([
+        'unknown_category',
+        'unknown_account',
+        'inactive_account',
+        'currency_mismatch',
+      ]),
+    })
+    .strict(),
+]);
+
+export type FinanceExpenseCreateResponse = z.infer<
+  typeof financeExpenseCreateResponseSchema
+>;
+
+export const financeExpenseVoidMessageSchema = z
+  .object({
+    expenseId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000),
+    actor: actorField,
+  })
+  .strict();
+
+export type FinanceExpenseVoidMessage = z.infer<
+  typeof financeExpenseVoidMessageSchema
+>;
+
+export function parseFinanceExpenseVoidMessage(
+  value: unknown,
+): FinanceExpenseVoidMessage {
+  return financeExpenseVoidMessageSchema.parse(value);
+}
+
+export const financeExpenseVoidResponseSchema = z.union([
+  z.object({ ok: z.literal(true), expense: expenseSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_voided']),
+    })
+    .strict(),
+]);
+
+export type FinanceExpenseVoidResponse = z.infer<
+  typeof financeExpenseVoidResponseSchema
+>;
+
+export const financeExpenseGetMessageSchema = z
+  .object({ expenseId: z.uuid() })
+  .strict();
+
+export type FinanceExpenseGetMessage = z.infer<
+  typeof financeExpenseGetMessageSchema
+>;
+
+export function parseFinanceExpenseGetMessage(
+  value: unknown,
+): FinanceExpenseGetMessage {
+  return financeExpenseGetMessageSchema.parse(value);
+}
+
+export const financeExpenseGetResponseSchema = z.union([
+  z.object({ ok: z.literal(true), expense: expenseSnapshotSchema }).strict(),
+  z
+    .object({ ok: z.literal(false), reason: z.enum(['not_found']) })
+    .strict(),
+]);
+
+export type FinanceExpenseGetResponse = z.infer<
+  typeof financeExpenseGetResponseSchema
+>;
+
+export const financeExpensesListMessageSchema = z
+  .object({
+    categoryId: z.uuid().optional(),
+    accountId: z.uuid().optional(),
+    status: expenseStatusSchema.optional(),
+    from: dateSchema.optional(),
+    to: dateSchema.optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type FinanceExpensesListMessage = z.infer<
+  typeof financeExpensesListMessageSchema
+>;
+
+export function parseFinanceExpensesListMessage(
+  value: unknown,
+): FinanceExpensesListMessage {
+  return financeExpensesListMessageSchema.parse(value);
+}
+
+export const financeExpensesListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    expenses: z.array(expenseSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int(),
+    offset: z.int(),
+  })
+  .strict();
+
+export type FinanceExpensesListResponse = z.infer<
+  typeof financeExpensesListResponseSchema
+>;
