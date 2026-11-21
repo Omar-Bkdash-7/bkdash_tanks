@@ -48,12 +48,29 @@ spec:
               value: "USD"
             - name: FACTORY_TIMEZONE
               value: "Asia/Damascus"
-            - name: DATABASE_URL
+            # Composed from the PRODUCTION_DB_* triple of bkdash-db, as the
+            # migrate job and every other service read theirs. It used to point
+            # at a `production-db` Secret nothing ever created: with
+            # `optional: true` the pod booted WITHOUT a database, quietly
+            # skipped its Prisma module and its RPC runner, and answered 504
+            # through the gateway while looking healthy.
+            - name: PRODUCTION_DB_NAME
               valueFrom:
                 secretKeyRef:
-                  name: production-db
-                  key: url
-                  optional: true
+                  name: bkdash-db
+                  key: PRODUCTION_DB_NAME
+            - name: PRODUCTION_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: PRODUCTION_DB_USER
+            - name: PRODUCTION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bkdash-db
+                  key: PRODUCTION_DB_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql://$(PRODUCTION_DB_USER):$(PRODUCTION_DB_PASSWORD)@postgres:5432/$(PRODUCTION_DB_NAME)"
 
             # --- broker (bkdash-infra): the run-completion publisher ---
             # Completing a run writes production.run.completed.v1 through the
