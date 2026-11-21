@@ -4,7 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { HR_ADVANCE_PAID_EVENT } from '@bkdash/contracts';
+import {
+  HR_ADVANCE_PAID_EVENT,
+  HR_ADVANCE_VOIDED_EVENT,
+} from '@bkdash/contracts';
 import { OutboxService } from '@bkdash/outbox';
 import { startPostgres, type StartedPostgres } from '@bkdash/testing';
 
@@ -198,6 +201,83 @@ describe('wage adjustments (integration)', () => {
     });
     expect(trail.map((row) => row.action)).toEqual(['CREATE', 'UPDATE']);
     expect(trail[1].changes).toMatchObject({ status: ['ACTIVE', 'VOIDED'] });
+  });
+
+  it('cancels the paid event of an advance voided before it was published', async () => {
+    const workerId = await createWorker('ADV-CANCEL');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '400',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-16',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+    const adjustmentId = created.adjustment.adjustmentId;
+
+    // Still pending: finance has not heard about it yet.
+    await expect(
+      prisma.outboxEvent.count({
+        where: { aggregateId: adjustmentId, publishedAt: null },
+      }),
+    ).resolves.toBe(1);
+
+    const voided = await adjustments.void({
+      adjustmentId,
+      reason: 'wrong worker',
+      actor: { userId: actorId },
+    });
+    expect(voided.ok).toBe(true);
+
+    // Nothing left to publish, and no reversal: the money never moved.
+    await expect(
+      prisma.outboxEvent.count({ where: { aggregateId: adjustmentId } }),
+    ).resolves.toBe(0);
+  });
+
+  it('publishes hr.advance.voided.v1 when the paid event already went out', async () => {
+    const workerId = await createWorker('ADV-REVERSE');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '600',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-17',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+    const adjustmentId = created.adjustment.adjustmentId;
+
+    // The broker took the paid event: finance now holds the money out.
+    await prisma.outboxEvent.updateMany({
+      where: { type: HR_ADVANCE_PAID_EVENT, aggregateId: adjustmentId },
+      data: { publishedAt: new Date() },
+    });
+
+    const voided = await adjustments.void({
+      adjustmentId,
+      reason: 'paid twice',
+      actor: { userId: actorId },
+    });
+    expect(voided.ok).toBe(true);
+
+    const rows = await prisma.outboxEvent.findMany({
+      where: { aggregateId: adjustmentId },
+      orderBy: { occurredAt: 'asc' },
+    });
+    expect(rows.map((row) => row.type)).toEqual([
+      HR_ADVANCE_PAID_EVENT,
+      HR_ADVANCE_VOIDED_EVENT,
+    ]);
+    expect(rows[1].payload).toEqual({ adjustmentId });
+    expect(rows[1].aggregateType).toBe('WageAdjustment');
   });
 
   it('refuses to void an advance a payroll already applied', async () => {

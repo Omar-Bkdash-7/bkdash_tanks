@@ -1,5 +1,6 @@
 import {
   HR_ADVANCE_PAID_EVENT,
+  HR_ADVANCE_VOIDED_EVENT,
   makeEventEnvelope,
   newEventId,
   type WageAdjustmentCreateMessage,
@@ -32,8 +33,14 @@ import { recordAudit } from '../audit/audit-trail.js';
  * Voiding follows 09-hr.md: an ACTIVE row is reversed with who/when/why; a row
  * a payroll already APPLIED may not be voided — the payroll snapshot is the
  * record of what was paid, and correcting it is a payroll decision, not an
- * adjustment edit. An advance is "already money out" at record time; voiding it
- * marks the row VOIDED so the next payroll cannot recover it.
+ * adjustment edit.
+ *
+ * An advance is "already money out" at record time, so voiding it also settles
+ * its event: while `hr.advance.paid.v1` is still sitting unpublished in the
+ * outbox it is deleted (finance never heard of the money), and once it HAS been
+ * published the reversal travels as `hr.advance.voided.v1` in the same
+ * transaction. Either way finance's ledger and hr's rows cannot disagree about
+ * whether the advance happened.
  *
  * Every adjustment is a pay decision, so it is written to `audit_trail` in the
  * same transaction (ADR-058).
@@ -178,6 +185,39 @@ export class AdjustmentsService {
           updatedBy: message.actor.userId,
         },
       });
+
+      // The pending paid event, if any, is cancelled here: finance must not
+      // learn about an advance that was voided before the broker took it. The
+      // delete is conditional on `published_at IS NULL`, and the publisher
+      // holds the same row lock while it publishes, so either we drop the row
+      // before it goes out, or it has already gone out — never both.
+      if (existing.kind === 'ADVANCE') {
+        const cancelled = await tx.outboxEvent.deleteMany({
+          where: {
+            type: HR_ADVANCE_PAID_EVENT,
+            aggregateId: updated.id,
+            publishedAt: null,
+          },
+        });
+
+        // Already published: finance has booked the money, so the reversal has
+        // to travel the same way.
+        if (cancelled.count === 0) {
+          await this.outbox.add(
+            tx,
+            makeEventEnvelope({
+              type: HR_ADVANCE_VOIDED_EVENT,
+              version: 1,
+              producer: 'hr',
+              occurredAt: this.now().toISOString(),
+              correlationId: newEventId(),
+              actor: { userId: message.actor.userId },
+              data: { adjustmentId: updated.id },
+            }),
+            { aggregateType: 'WageAdjustment', aggregateId: updated.id },
+          );
+        }
+      }
 
       await recordAudit(tx, {
         entityType: 'WageAdjustment',
