@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Channel, ConsumeMessage } from 'amqplib';
-import { EventConsumer } from './consumer.js';
+import { EventConsumer, PoisonMessageError } from './consumer.js';
 import type { EventEnvelope } from '@bkdash/contracts';
 
 class TestConsumer extends EventConsumer {
@@ -145,6 +145,29 @@ describe('EventConsumer', () => {
           headers: {
             'x-retry-count': 0,
             'x-error-reason': expect.stringContaining(''),
+          },
+          persistent: true,
+        },
+      );
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
+
+    it('sends a poison error straight to the DLQ, with no retries', async () => {
+      consumer.handleEnvelopeMock.mockRejectedValue(
+        new PoisonMessageError('no default account for EUR'),
+      );
+      const message = createMockMessage(JSON.stringify(validEnvelope));
+
+      consumeCallback(message);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(channel.sendToQueue).toHaveBeenCalledWith(
+        'test.queue.dlq',
+        message.content,
+        {
+          headers: {
+            'x-retry-count': 0,
+            'x-error-reason': 'no default account for EUR',
           },
           persistent: true,
         },
