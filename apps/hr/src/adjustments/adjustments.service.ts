@@ -159,31 +159,34 @@ export class AdjustmentsService {
     return { ok: true, adjustment: toSnapshot(row) };
   }
 
+  /**
+   * The void is ONE conditional claim, never a read followed by a write:
+   * `status = 'ACTIVE'` and `recovered_amount = 0` are re-checked under the row
+   * lock, so a payroll that recovers the advance at the same moment wins and
+   * this answers `partially_recovered`. That is the point — a partly recovered
+   * advance is still ACTIVE, and voiding it would hide money that already left
+   * a payslip (M5.3 wrote `recovered_amount`) while that payslip keeps claiming
+   * the deduction.
+   *
+   * The transaction also re-reads the row after a lost claim to name the reason
+   * (`already_voided`, `already_applied`, `partially_recovered`).
+   */
   async void(message: WageAdjustmentVoidMessage): Promise<WageAdjustmentVoidResponse> {
-    const existing = await this.prisma.wageAdjustment.findUnique({
-      where: { id: message.adjustmentId },
-    });
-    if (existing === null) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (existing.status === 'VOIDED') {
-      return { ok: false, reason: 'already_voided' };
-    }
-    if (existing.status === 'APPLIED') {
-      return { ok: false, reason: 'already_applied' };
-    }
-    // A partly recovered advance is still ACTIVE, but part of it was already
-    // withheld from a payslip (M5.3 wrote `recovered_amount`). Voiding would
-    // hide money that left the worker's wage and leave that payslip claiming a
-    // deduction nothing explains: the recovery has to be settled first.
-    if (existing.kind === 'ADVANCE' && existing.recoveredAmount.gt(0)) {
-      return { ok: false, reason: 'partially_recovered' };
-    }
-
     const voidedAt = this.now();
-    const row = await this.prisma.$transaction(async (tx) => {
-      const updated = await tx.wageAdjustment.update({
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.wageAdjustment.findUnique({
         where: { id: message.adjustmentId },
+      });
+      if (existing === null) {
+        return { ok: false, reason: 'not_found' } as const;
+      }
+
+      const claimed = await tx.wageAdjustment.updateMany({
+        where: {
+          id: message.adjustmentId,
+          status: 'ACTIVE',
+          recoveredAmount: { lte: 0 },
+        },
         data: {
           status: 'VOIDED',
           voidedAt,
@@ -191,6 +194,23 @@ export class AdjustmentsService {
           voidReason: message.reason,
           updatedBy: message.actor.userId,
         },
+      });
+
+      if (claimed.count === 0) {
+        const current = await tx.wageAdjustment.findUniqueOrThrow({
+          where: { id: message.adjustmentId },
+        });
+        if (current.status === 'VOIDED') {
+          return { ok: false, reason: 'already_voided' } as const;
+        }
+        if (current.status === 'APPLIED') {
+          return { ok: false, reason: 'already_applied' } as const;
+        }
+        return { ok: false, reason: 'partially_recovered' } as const;
+      }
+
+      const updated = await tx.wageAdjustment.findUniqueOrThrow({
+        where: { id: message.adjustmentId },
       });
 
       // The pending paid event, if any, is cancelled here: finance must not
@@ -234,10 +254,13 @@ export class AdjustmentsService {
         actorId: message.actor.userId,
       });
 
-      return updated;
+      return { ok: true, row: updated } as const;
     });
 
-    return { ok: true, adjustment: toSnapshot(row) };
+    if (!outcome.ok) {
+      return { ok: false, reason: outcome.reason };
+    }
+    return { ok: true, adjustment: toSnapshot(outcome.row) };
   }
 
   async list(message: WageAdjustmentsListMessage): Promise<WageAdjustmentsListResponse> {

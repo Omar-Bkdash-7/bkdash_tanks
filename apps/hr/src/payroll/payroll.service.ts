@@ -222,6 +222,23 @@ export class PayrollService {
       });
       const workerIds = workers.map((worker) => worker.id);
 
+      // Lock the advances this run may recover BEFORE reading them. A void that
+      // arrives during the calculation waits on these rows and then fails its
+      // own conditional claim (`recovered_amount > 0`), and a void that already
+      // committed is no longer ACTIVE, so it is not selected here. Without the
+      // lock the recovery write could land on a row voided in between and
+      // resurrect it as ACTIVE (M5.4b).
+      await tx.$queryRawUnsafe(
+        `SELECT id
+           FROM wage_adjustments
+          WHERE status = 'ACTIVE'
+            AND business_date <= $1::date
+            AND worker_id IN (SELECT id FROM workers WHERE status = 'ACTIVE')
+          ORDER BY id
+          FOR UPDATE`,
+        dateOnly(period.endDate),
+      );
+
       const [attendanceRows, rateRows, adjustments] = await Promise.all([
         tx.attendanceRecord.findMany({
           where: {
