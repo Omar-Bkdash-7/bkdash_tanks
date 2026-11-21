@@ -1,0 +1,285 @@
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { HR_ADVANCE_PAID_EVENT } from '@bkdash/contracts';
+import { OutboxService } from '@bkdash/outbox';
+import { startPostgres, type StartedPostgres } from '@bkdash/testing';
+
+import { PrismaModule } from '../src/prisma/prisma.module.js';
+import { PrismaService } from '../src/prisma/prisma.service.js';
+import { AdjustmentsService } from '../src/adjustments/adjustments.service.js';
+
+const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
+
+/**
+ * M5.2 verification of docs/tasks/m5.md: an advance publishes
+ * `hr.advance.paid.v1` exactly once, and voiding an advance a payroll already
+ * applied is refused.
+ */
+describe('wage adjustments (integration)', () => {
+  let app: INestApplication;
+  let prisma: PrismaService;
+  let adjustments: AdjustmentsService;
+  let postgres: StartedPostgres;
+  const actorId = randomUUID();
+
+  beforeAll(async () => {
+    postgres = await startPostgres();
+    const migrated = spawnSync(
+      process.execPath,
+      ['scripts/prisma-loop.mjs', 'migrate-deploy', 'hr'],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, HR_DATABASE_URL: postgres.url },
+        encoding: 'utf8',
+      },
+    );
+    if (migrated.status !== 0) {
+      throw new Error(
+        `prisma-loop migrate-deploy failed:\n${migrated.stdout}\n${migrated.stderr}`,
+      );
+    }
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [PrismaModule.forRoot({ url: postgres.url })],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    await app.init();
+    prisma = app.get(PrismaService);
+    adjustments = new AdjustmentsService(prisma, new OutboxService());
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await postgres?.stop();
+  });
+
+  async function createWorker(code: string): Promise<string> {
+    const worker = await prisma.worker.create({
+      data: {
+        code,
+        fullName: `Worker ${code}`,
+        payType: 'DAILY',
+        payCurrency: 'SYP',
+        createdBy: actorId,
+      },
+    });
+    return worker.id;
+  }
+
+  it('publishes hr.advance.paid.v1 once when an advance is recorded', async () => {
+    const workerId = await createWorker('ADV-ONE');
+
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '50000',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-10',
+      method: 'CASH',
+      actor: { userId: actorId },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) {
+      return;
+    }
+    expect(created.adjustment).toMatchObject({
+      kind: 'ADVANCE',
+      amount: '50000',
+      currency: 'SYP',
+      status: 'ACTIVE',
+      method: 'CASH',
+      accountId: null,
+    });
+
+    const events = await prisma.outboxEvent.findMany({
+      where: { type: HR_ADVANCE_PAID_EVENT },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      aggregateType: 'WageAdjustment',
+      aggregateId: created.adjustment.adjustmentId,
+      version: 1,
+    });
+    expect(events[0].payload).toMatchObject({
+      adjustmentId: created.adjustment.adjustmentId,
+      workerId,
+      workerName: 'Worker ADV-ONE',
+      amount: '50000',
+      currency: 'SYP',
+      fxRate: '1',
+      accountId: null,
+      businessDate: '2026-11-10',
+    });
+
+    // Each advance is one event; a second advance adds its own row and no more.
+    await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '1000',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-11',
+      actor: { userId: actorId },
+    });
+    await expect(
+      prisma.outboxEvent.count({ where: { type: HR_ADVANCE_PAID_EVENT } }),
+    ).resolves.toBe(2);
+  });
+
+  it('publishes nothing for a deduction or a bonus', async () => {
+    const workerId = await createWorker('ADJ-NOEVENT');
+    const before = await prisma.outboxEvent.count();
+
+    for (const kind of ['DEDUCTION', 'BONUS'] as const) {
+      const created = await adjustments.create({
+        workerId,
+        kind,
+        amount: '100',
+        currency: 'SYP',
+        fxRate: '1',
+        businessDate: '2026-11-12',
+        reason: 'test',
+        actor: { userId: actorId },
+      });
+      expect(created.ok).toBe(true);
+    }
+
+    await expect(prisma.outboxEvent.count()).resolves.toBe(before);
+  });
+
+  it('voids an active adjustment and audits it', async () => {
+    const workerId = await createWorker('ADJ-VOID');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'DEDUCTION',
+      amount: '250',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-13',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+
+    const voided = await adjustments.void({
+      adjustmentId: created.adjustment.adjustmentId,
+      reason: 'recorded twice',
+      actor: { userId: actorId },
+    });
+    expect(voided.ok).toBe(true);
+    if (voided.ok) {
+      expect(voided.adjustment).toMatchObject({
+        status: 'VOIDED',
+        voidedBy: actorId,
+        voidReason: 'recorded twice',
+      });
+    }
+
+    await expect(
+      adjustments.void({
+        adjustmentId: created.adjustment.adjustmentId,
+        reason: 'again',
+        actor: { userId: actorId },
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'already_voided' });
+
+    const trail = await prisma.auditTrail.findMany({
+      where: {
+        entityType: 'WageAdjustment',
+        entityId: created.adjustment.adjustmentId,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(trail.map((row) => row.action)).toEqual(['CREATE', 'UPDATE']);
+    expect(trail[1].changes).toMatchObject({ status: ['ACTIVE', 'VOIDED'] });
+  });
+
+  it('refuses to void an advance a payroll already applied', async () => {
+    const workerId = await createWorker('ADJ-APPLIED');
+    const created = await adjustments.create({
+      workerId,
+      kind: 'ADVANCE',
+      amount: '3000',
+      currency: 'SYP',
+      fxRate: '1',
+      businessDate: '2026-11-14',
+      actor: { userId: actorId },
+    });
+    if (!created.ok) {
+      throw new Error('adjustment refused');
+    }
+
+    const period = await prisma.payrollPeriod.create({
+      data: {
+        docNo: 'PRL-2026-000001',
+        name: '2026-11',
+        startDate: new Date('2026-11-01T00:00:00.000Z'),
+        endDate: new Date('2026-11-30T00:00:00.000Z'),
+        createdBy: actorId,
+      },
+    });
+    const item = await prisma.payrollItem.create({
+      data: {
+        periodId: period.id,
+        workerId,
+        payType: 'DAILY',
+        rate: '100',
+        currency: 'SYP',
+        fxRate: '1',
+        daysWorked: '30',
+        grossAmount: '3000',
+        advanceRecovered: '3000',
+        netAmount: '0',
+        netBase: '0',
+      },
+    });
+    await prisma.wageAdjustment.update({
+      where: { id: created.adjustment.adjustmentId },
+      data: { status: 'APPLIED', payrollItemId: item.id },
+    });
+
+    await expect(
+      adjustments.void({
+        adjustmentId: created.adjustment.adjustmentId,
+        reason: 'too late',
+        actor: { userId: actorId },
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'already_applied' });
+
+    await expect(
+      prisma.wageAdjustment.findUniqueOrThrow({
+        where: { id: created.adjustment.adjustmentId },
+      }),
+    ).resolves.toMatchObject({ status: 'APPLIED', voidedAt: null });
+  });
+
+  it('refuses an unknown worker and lists by status', async () => {
+    await expect(
+      adjustments.create({
+        workerId: randomUUID(),
+        kind: 'BONUS',
+        amount: '10',
+        currency: 'SYP',
+        fxRate: '1',
+        businessDate: '2026-11-15',
+        actor: { userId: actorId },
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'unknown_worker' });
+
+    const active = await adjustments.list({
+      status: 'ACTIVE',
+      limit: 100,
+      offset: 0,
+    });
+    expect(active.total).toBeGreaterThan(0);
+    expect(active.adjustments.every((row) => row.status === 'ACTIVE')).toBe(
+      true,
+    );
+  });
+});

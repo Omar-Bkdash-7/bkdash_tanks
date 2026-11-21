@@ -22,6 +22,16 @@ export const HR_WORKERS_LIST_RPC = 'hr.workers.list';
 export const HR_WORKERS_RATES_ADD_RPC = 'hr.workers.rates.add';
 export const HR_WORKERS_RATES_LIST_RPC = 'hr.workers.rates.list';
 
+/** Daily attendance (M5.2): one row per worker per day, or a whole day at once. */
+export const HR_ATTENDANCE_RECORD_RPC = 'hr.attendance.record';
+export const HR_ATTENDANCE_BULK_RPC = 'hr.attendance.bulk';
+export const HR_ATTENDANCE_LIST_RPC = 'hr.attendance.list';
+
+/** Advances, deductions and bonuses (M5.2). */
+export const HR_ADJUSTMENTS_CREATE_RPC = 'hr.adjustments.create';
+export const HR_ADJUSTMENTS_VOID_RPC = 'hr.adjustments.void';
+export const HR_ADJUSTMENTS_LIST_RPC = 'hr.adjustments.list';
+
 /** The caller, recorded as `createdBy`/`updatedBy` (02-conventions.md). */
 const actorField = z.object({ userId: z.uuid() }).strict();
 
@@ -280,4 +290,332 @@ export const workerRatesListResponseSchema = z.union([
 
 export type WorkerRatesListResponse = z.infer<
   typeof workerRatesListResponseSchema
+>;
+
+// ---------------------------------------------------------------------------
+// Attendance (M5.2, 09-hr.md `attendance_records`)
+// ---------------------------------------------------------------------------
+
+export const attendanceStatusSchema = z.enum([
+  'PRESENT',
+  'ABSENT',
+  'HALF_DAY',
+  'PAID_LEAVE',
+  'UNPAID_LEAVE',
+  'HOLIDAY',
+]);
+export type AttendanceStatusContract = z.infer<
+  typeof attendanceStatusSchema
+>;
+
+/** dec(5,2) on the wire: overtime hours. */
+export const hrHoursSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,3}(\.\d{1,2})?$/, 'must be hours with at most two decimals');
+
+export const attendanceSnapshotSchema = z
+  .object({
+    attendanceId: z.uuid(),
+    workerId: z.uuid(),
+    workDate: z.iso.date(),
+    status: attendanceStatusSchema,
+    overtimeHours: z.string(),
+    note: z.string().nullable(),
+    recordedBy: z.uuid(),
+    createdAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type AttendanceSnapshot = z.infer<typeof attendanceSnapshotSchema>;
+
+/** The day's record for one worker. A second one is `duplicate_record`. */
+export const attendanceRecordMessageSchema = z
+  .object({
+    workerId: z.uuid(),
+    workDate: z.iso.date(),
+    status: attendanceStatusSchema,
+    overtimeHours: hrHoursSchema.optional(),
+    note: z.string().max(2_000).optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type AttendanceRecordMessage = z.infer<
+  typeof attendanceRecordMessageSchema
+>;
+
+export function parseAttendanceRecordMessage(
+  value: unknown,
+): AttendanceRecordMessage {
+  return attendanceRecordMessageSchema.parse(value);
+}
+
+export const attendanceRecordResponseSchema = z.union([
+  z.object({ ok: z.literal(true), record: attendanceSnapshotSchema }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['unknown_worker', 'duplicate_record']),
+    })
+    .strict(),
+]);
+
+export type AttendanceRecordResponse = z.infer<
+  typeof attendanceRecordResponseSchema
+>;
+
+/**
+ * A whole day in one call: the sheet the supervisor fills at the gate. All or
+ * nothing — one unknown worker or one row that already exists refuses the day,
+ * so a half-recorded day never happens.
+ */
+export const attendanceBulkMessageSchema = z
+  .object({
+    workDate: z.iso.date(),
+    records: z
+      .array(
+        z
+          .object({
+            workerId: z.uuid(),
+            status: attendanceStatusSchema,
+            overtimeHours: hrHoursSchema.optional(),
+            note: z.string().max(2_000).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(500),
+    actor: actorField,
+  })
+  .strict();
+
+export type AttendanceBulkMessage = z.infer<
+  typeof attendanceBulkMessageSchema
+>;
+
+export function parseAttendanceBulkMessage(
+  value: unknown,
+): AttendanceBulkMessage {
+  return attendanceBulkMessageSchema.parse(value);
+}
+
+export const attendanceBulkResponseSchema = z.union([
+  z.object({ ok: z.literal(true), recorded: z.int().min(1) }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['unknown_worker', 'duplicate_record']),
+    })
+    .strict(),
+]);
+
+export type AttendanceBulkResponse = z.infer<
+  typeof attendanceBulkResponseSchema
+>;
+
+export const attendanceListMessageSchema = z
+  .object({
+    workerId: z.uuid().optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    status: attendanceStatusSchema.optional(),
+    limit: z.int().min(1).max(500).default(100),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type AttendanceListMessage = z.infer<
+  typeof attendanceListMessageSchema
+>;
+
+export function parseAttendanceListMessage(
+  value: unknown,
+): AttendanceListMessage {
+  return attendanceListMessageSchema.parse(value);
+}
+
+export const attendanceListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    records: z.array(attendanceSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type AttendanceListResponse = z.infer<
+  typeof attendanceListResponseSchema
+>;
+
+// ---------------------------------------------------------------------------
+// Wage adjustments (M5.2, 09-hr.md `wage_adjustments`)
+// ---------------------------------------------------------------------------
+
+export const wageAdjustmentKindSchema = z.enum([
+  'ADVANCE',
+  'DEDUCTION',
+  'BONUS',
+  'OVERTIME_PAY',
+]);
+export type WageAdjustmentKindContract = z.infer<typeof wageAdjustmentKindSchema>;
+
+export const wageAdjustmentStatusSchema = z.enum(['ACTIVE', 'APPLIED', 'VOIDED']);
+export type WageAdjustmentStatusContract = z.infer<
+  typeof wageAdjustmentStatusSchema
+>;
+
+export const hrPaymentMethodSchema = z.enum(['CASH', 'BANK_TRANSFER', 'OTHER']);
+
+/** dec(18,6) on the wire: base units per one unit of the row's currency. */
+export const hrFxRateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,12}(\.\d{1,6})?$/, 'must be a rate with at most six decimals');
+
+export const wageAdjustmentSnapshotSchema = z
+  .object({
+    adjustmentId: z.uuid(),
+    workerId: z.uuid(),
+    kind: wageAdjustmentKindSchema,
+    amount: z.string(),
+    currency: z.string(),
+    fxRate: z.string(),
+    businessDate: z.iso.date(),
+    status: wageAdjustmentStatusSchema,
+    /** Set once a payroll item applied it (M5.3). */
+    payrollItemId: z.uuid().nullable(),
+    /** Advances only. */
+    method: hrPaymentMethodSchema.nullable(),
+    accountId: z.uuid().nullable(),
+    reason: z.string().nullable(),
+    voidedAt: z.iso.datetime({ offset: true }).nullable(),
+    voidedBy: z.uuid().nullable(),
+    voidReason: z.string().nullable(),
+    createdAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export type WageAdjustmentSnapshot = z.infer<
+  typeof wageAdjustmentSnapshotSchema
+>;
+
+/**
+ * An advance is money PAID when recorded (09-hr.md), so it carries how it went
+ * out; a deduction, bonus or overtime pay is an amount the payroll applies and
+ * carries no method.
+ */
+export const wageAdjustmentCreateMessageSchema = z
+  .object({
+    workerId: z.uuid(),
+    kind: wageAdjustmentKindSchema,
+    amount: hrAmountSchema,
+    currency: hrCurrencySchema,
+    fxRate: hrFxRateSchema,
+    businessDate: z.iso.date(),
+    method: hrPaymentMethodSchema.optional(),
+    accountId: z.uuid().optional(),
+    reason: z.string().max(2_000).optional(),
+    actor: actorField,
+  })
+  .strict();
+
+export type WageAdjustmentCreateMessage = z.infer<
+  typeof wageAdjustmentCreateMessageSchema
+>;
+
+export function parseWageAdjustmentCreateMessage(
+  value: unknown,
+): WageAdjustmentCreateMessage {
+  return wageAdjustmentCreateMessageSchema.parse(value);
+}
+
+export const wageAdjustmentCreateResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: wageAdjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['unknown_worker']),
+    })
+    .strict(),
+]);
+
+export type WageAdjustmentCreateResponse = z.infer<
+  typeof wageAdjustmentCreateResponseSchema
+>;
+
+/** Voiding is refused once a payroll applied it (`already_applied`). */
+export const wageAdjustmentVoidMessageSchema = z
+  .object({
+    adjustmentId: z.uuid(),
+    reason: z.string().trim().min(1).max(2_000),
+    actor: actorField,
+  })
+  .strict();
+
+export type WageAdjustmentVoidMessage = z.infer<
+  typeof wageAdjustmentVoidMessageSchema
+>;
+
+export function parseWageAdjustmentVoidMessage(
+  value: unknown,
+): WageAdjustmentVoidMessage {
+  return wageAdjustmentVoidMessageSchema.parse(value);
+}
+
+export const wageAdjustmentVoidResponseSchema = z.union([
+  z
+    .object({ ok: z.literal(true), adjustment: wageAdjustmentSnapshotSchema })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['not_found', 'already_voided', 'already_applied']),
+    })
+    .strict(),
+]);
+
+export type WageAdjustmentVoidResponse = z.infer<
+  typeof wageAdjustmentVoidResponseSchema
+>;
+
+export const wageAdjustmentsListMessageSchema = z
+  .object({
+    workerId: z.uuid().optional(),
+    kind: wageAdjustmentKindSchema.optional(),
+    status: wageAdjustmentStatusSchema.optional(),
+    from: z.iso.date().optional(),
+    to: z.iso.date().optional(),
+    limit: z.int().min(1).max(500).default(100),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type WageAdjustmentsListMessage = z.infer<
+  typeof wageAdjustmentsListMessageSchema
+>;
+
+export function parseWageAdjustmentsListMessage(
+  value: unknown,
+): WageAdjustmentsListMessage {
+  return wageAdjustmentsListMessageSchema.parse(value);
+}
+
+export const wageAdjustmentsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    adjustments: z.array(wageAdjustmentSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int().min(1),
+    offset: z.int().min(0),
+  })
+  .strict();
+
+export type WageAdjustmentsListResponse = z.infer<
+  typeof wageAdjustmentsListResponseSchema
 >;
