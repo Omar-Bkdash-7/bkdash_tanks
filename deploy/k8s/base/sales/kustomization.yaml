@@ -4,9 +4,13 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
-  # The monitors are CronJobs, not routes: M4.9.3's stuck-return monitor lives
-  # here, beside the service whose queue it calls.
+  # The monitors and the reconciliation are CronJobs, not routes, so they live
+  # here beside the service whose queue they call: the stuck-return monitor
+  # (M4.9.3), the stuck-invoice monitor (M4.7.2) and the paidAmount
+  # reconciliation sweep (M4.10).
   - returns-monitor-cronjob.yaml
+  - invoices-monitor-cronjob.yaml
+  - invoices-reconcile-cronjob.yaml
 images:
   - name: bkdash/sales
     newTag: latest

@@ -19,9 +19,10 @@
 #   4. applies the infrastructure overlay (namespace, PostgreSQL, Redis,
 #      RabbitMQ, Mailpit, and the GatewayClass/Gateway/EnvoyProxy/HTTPRoute),
 #   5. builds the service images that are missing or whose baked build-input
-#      hash (Dockerfile, lockfile, prune scripts) is stale, and loads all six
-#      into the node with `kind load docker-image` — nothing is pulled from a
-#      registry; K8S_REBUILD_IMAGES=1 forces a rebuild,
+#      hash (Dockerfile, lockfile, prune scripts) is stale, and loads them all
+#      — one per service plus the migrate image — into the node with `kind load
+#      docker-image`; nothing is pulled from a registry;
+#      K8S_REBUILD_IMAGES=1 forces a rebuild,
 #   6. applies the migration Jobs, waits for them to complete, and only then
 #      applies the Deployments, so no service ever boots against a schema that
 #      does not exist yet,
@@ -49,8 +50,16 @@ EG_VERSION="${EG_VERSION:-v1.10.0}"
 ROLLOUT_TIMEOUT="${K8S_ROLLOUT_TIMEOUT:-600s}"
 JOB_TIMEOUT="${K8S_JOB_TIMEOUT:-600s}"
 REBUILD_IMAGES="${K8S_REBUILD_IMAGES:-0}"
-SERVICES=(auth notification gateway inventory procurement)
-MIGRATED_SERVICES=(auth notification inventory procurement)
+# Every service that ships an image, in the order they are built and waited
+# on. M3 added production and M4 added sales: a service missing here is never
+# built, never loaded and never waited on, so the cluster keeps whatever stale
+# tag the node held — the exact failure that made `/v1/boms` answer 404 while
+# the Deployment looked Ready.
+SERVICES=(auth notification gateway inventory procurement production sales)
+# The services that own a schema, in the same order; `migrate-<service>`.
+# A service missing here keeps a schema from an earlier run, so a new migration
+# is never applied and the service fails at its first query.
+MIGRATED_SERVICES=(auth notification inventory procurement production sales)
 
 require() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -271,10 +280,10 @@ echo
 kubectl -n "$NAMESPACE" get pods
 echo
 cat <<'EOF'
-The platform is Ready: the infrastructure, the four migration Jobs (the auth
-one also seeds the bootstrap ADMIN), the five services (the gateway twice)
-and the Gateway API entry point. The gateway is published by the kind node
-itself:
+The platform is Ready: the infrastructure, the six migration Jobs (auth also
+seeds the bootstrap ADMIN, sales the price lists and the WALKIN customer), the
+seven services (the gateway twice) and the Gateway API entry point. The
+gateway is published by the kind node itself:
 
   http://localhost:8080            # the Gateway -> Envoy -> gateway service
   scripts/smoke-m1.sh              # the M1 walk against the same address

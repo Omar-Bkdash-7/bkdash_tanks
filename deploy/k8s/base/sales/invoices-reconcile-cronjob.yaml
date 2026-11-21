@@ -1,0 +1,92 @@
+# sales — the paidAmount reconciliation (M4.10), every hour.
+#
+# `sales.invoices.reconcile` re-derives each non-draft invoice's `paidAmount`
+# and `paymentStatus` from its ACTIVE payment allocations and repairs a row that
+# drifted — the safety net for a payment that landed while an allocation write
+# was lost, which no user would notice until the aging report disagreed with the
+# collection list. Its payload is `{}`: no `customerId`, so one run sweeps the
+# whole ledger.
+#
+# Same transport as the monitors (scripts/ops/rpc-call.mjs over the sales
+# queue): no gateway, no token, exit code 0 ok / 1 refused / 2 no answer.
+#
+# It runs at :17 rather than on the hour so it does not start on the same tick
+# as the five-minute monitors, and `Forbid` means a slow sweep skips a tick
+# instead of stacking a second full pass on top of it — a missed hour is caught
+# by the next one, the repair is idempotent.
+#
+# `SALES_RABBITMQ_URL` on the sales Deployment is what binds this queue; a
+# brokerless sales pod answers nothing and every run would exit 2.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sales-invoices-reconcile
+  labels:
+    app.kubernetes.io/name: sales-invoices-reconcile
+    app.kubernetes.io/component: reconciliation
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sales-invoices-reconcile
+        app.kubernetes.io/component: reconciliation
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sales-invoices-reconcile
+            app.kubernetes.io/component: reconciliation
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconcile
+              # The kustomization pins the tag; overlays rewrite the repository.
+              image: bkdash/sales
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/rpc-call.mjs
+                - sales.invoices.reconcile
+                - '{}'
+              env:
+                # --- broker (bkdash-infra), the same wiring the Deployment has ---
+                - name: RABBITMQ_DEFAULT_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_USER
+                - name: RABBITMQ_DEFAULT_PASS
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_PASS
+                - name: RPC_RABBITMQ_URL
+                  value: "amqp://$(RABBITMQ_DEFAULT_USER):$(RABBITMQ_DEFAULT_PASS)@rabbitmq:5672"
+                # A full ledger sweep reads every non-draft invoice, so this is
+                # the longest ceiling of the three: still short enough that a
+                # dead broker fails the Job within the hour.
+                - name: RPC_TIMEOUT_MS
+                  value: "60000"
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
