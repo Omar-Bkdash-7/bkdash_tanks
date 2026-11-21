@@ -9,7 +9,7 @@ import type {
 } from '@bkdash/contracts';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
-import { isUniqueViolation } from '../accounts/accounts.service.js';
+import { uniqueViolation } from '../accounts/accounts.service.js';
 import { recordAudit } from '../audit/audit-trail.js';
 
 /**
@@ -55,7 +55,9 @@ export class CategoriesService {
         return created;
       });
     } catch (error) {
-      if (isUniqueViolation(error)) {
+      // A category has one unique rule (`code`); anything else is not ours to
+      // translate.
+      if (uniqueViolation(error) === 'code') {
         return { ok: false, reason: 'duplicate_code' };
       }
       throw error;

@@ -124,7 +124,13 @@ export const financeAccountCreateResponseSchema = z.union([
     .object({ ok: z.literal(true), account: financialAccountSnapshotSchema })
     .strict(),
   z
-    .object({ ok: z.literal(false), reason: z.enum(['duplicate_code']) })
+    .object({
+      ok: z.literal(false),
+      // `duplicate_code`: the code exists. `duplicate_default`: this currency
+      // already got its default from a concurrent create — the code is fine,
+      // and choosing a default is `accounts.update`.
+      reason: z.enum(['duplicate_code', 'duplicate_default']),
+    })
     .strict(),
 ]);
 

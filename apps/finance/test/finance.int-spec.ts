@@ -338,6 +338,72 @@ describe('finance accounts, expenses and ledger (integration)', () => {
     ).toBe(1);
   });
 
+  it('names a default-slot clash instead of calling it a duplicate code', async () => {
+    // A concurrent create holds the currency's default slot uncommitted — the
+    // exact state a second request is in when it reaches the partial index.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.financialAccount.create({
+        data: {
+          code: 'HOLD-EUR',
+          name: 'Held default',
+          type: 'CASH',
+          currency: 'EUR',
+          openingDate: new Date('2026-11-01T00:00:00.000Z'),
+          isDefault: true,
+        },
+      });
+      locked();
+      await gate;
+    });
+
+    await lockHeld;
+    const racing = accounts.create({
+      code: 'RACE-EUR',
+      name: 'Racing default',
+      type: 'CASH',
+      currency: 'EUR',
+      openingBalance: '0',
+      openingDate: '2026-11-21',
+      isDefault: true,
+      actor,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await holder;
+
+    // The code is unique; only the default slot was taken.
+    await expect(racing).resolves.toEqual({
+      ok: false,
+      reason: 'duplicate_default',
+    });
+    expect(
+      await prisma.financialAccount.count({ where: { code: 'RACE-EUR' } }),
+    ).toBe(0);
+
+    // A real code clash still says so.
+    await expect(
+      accounts.create({
+        code: 'HOLD-EUR',
+        name: 'Same code, other slot',
+        type: 'CASH',
+        currency: 'EUR',
+        openingBalance: '0',
+        openingDate: '2026-11-21',
+        isDefault: false,
+        actor,
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'duplicate_code' });
+  });
+
   it('refuses a non-positive expense amount in the database', async () => {
     await expect(
       prisma.expense.create({

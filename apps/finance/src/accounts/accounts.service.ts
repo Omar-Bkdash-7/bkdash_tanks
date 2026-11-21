@@ -24,18 +24,81 @@ export function dayText(value: Date): string {
 }
 
 /**
- * A `P2002` from Prisma: a unique index said no. The insert is the check, so
- * two requests with the same code race on the index instead of both passing a
- * read-then-insert; the loser reports the conflict the caller can act on. The
- * shape is duck-typed because the generated client is per-service and its error
- * classes are not shared.
+ * WHICH unique index a `P2002` came from. The insert is the check, so the loser
+ * has to report the conflict the caller can act on — and an account has two
+ * unique rules: its `code`, and the partial index that keeps ONE default per
+ * currency. Reporting the default clash as `duplicate_code` would send an
+ * operator hunting for a code that is unique.
+ *
+ * The shape is duck-typed because the generated client is per-service and its
+ * error classes are not shared: Postgres names the constraint in `meta`, and
+ * Prisma also passes the offending columns as `meta.target`.
  */
-export function isUniqueViolation(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as { code?: unknown }).code === 'P2002'
-  );
+export type UniqueViolation = 'code' | 'default';
+
+export function uniqueViolation(error: unknown): UniqueViolation | null {
+  if (
+    typeof error !== 'object' ||
+    error === null ||
+    (error as { code?: unknown }).code !== 'P2002'
+  ) {
+    return null;
+  }
+
+  const meta = (error as { meta?: unknown }).meta;
+  const record =
+    typeof meta === 'object' && meta !== null
+      ? (meta as {
+          target?: unknown;
+          constraint?: unknown;
+          driverAdapterError?: {
+            cause?: {
+              constraint?: { index?: unknown };
+              originalMessage?: unknown;
+            };
+          };
+        })
+      : {};
+
+  const target = record.target;
+  const fields = Array.isArray(target)
+    ? target.map(String)
+    : typeof target === 'string'
+      ? [target]
+      : [];
+
+  // The pg driver adapter (Prisma 7) reports the violated index by name under
+  // `meta.driverAdapterError.cause`; the classic Prisma shape reports columns in
+  // `meta.target`. Read both, so the mapping survives either.
+  const cause = record.driverAdapterError?.cause;
+  const index =
+    typeof cause?.constraint?.index === 'string'
+      ? cause.constraint.index
+      : '';
+  const constraint =
+    typeof record.constraint === 'string' ? record.constraint : index;
+  const message = [
+    typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : '',
+    typeof cause?.originalMessage === 'string' ? cause.originalMessage : '',
+  ].join(' ');
+
+  if (
+    constraint.includes('one_default') ||
+    message.includes('one_default_per_currency') ||
+    (fields.includes('currency') && !fields.includes('code'))
+  ) {
+    return 'default';
+  }
+  if (
+    fields.includes('code') ||
+    constraint.includes('_code_key') ||
+    message.includes('fields: (`code`)')
+  ) {
+    return 'code';
+  }
+  return null;
 }
 
 /**
@@ -102,8 +165,14 @@ export class AccountsService {
         return created;
       });
     } catch (error) {
-      if (isUniqueViolation(error)) {
+      const violation = uniqueViolation(error);
+      if (violation === 'code') {
         return { ok: false, reason: 'duplicate_code' };
+      }
+      if (violation === 'default') {
+        // Another default for this currency won the race: the code is fine, the
+        // default slot is taken. Choosing a default is `accounts.update`.
+        return { ok: false, reason: 'duplicate_default' };
       }
       throw error;
     }
