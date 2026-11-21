@@ -14,6 +14,7 @@ import {
   FINANCE_EXPENSES_VOID_RPC,
   FINANCE_EXCHANGE_RATES_CURRENT_RPC,
   FINANCE_EXCHANGE_RATES_SET_RPC,
+  FINANCE_METRICS_REBUILD_RPC,
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
   FINANCE_TRANSFERS_VOID_RPC,
@@ -40,10 +41,13 @@ import {
   FINANCE_HR_QUEUE,
   FINANCE_PROCUREMENT_DLQ,
   FINANCE_PROCUREMENT_QUEUE,
+  FINANCE_PRODUCTION_DLQ,
+  FINANCE_PRODUCTION_QUEUE,
   FINANCE_SALES_DLQ,
   FINANCE_SALES_QUEUE,
-  LedgerConsumer,
-} from '../ledger/ledger.consumer.js';
+  FinanceEventsConsumer,
+} from '../events/finance-events.consumer.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { FinanceRpcHandlers } from './finance-rpc.handlers.js';
 import { RatesTransfersRpcHandlers } from './rates-transfers-rpc.handlers.js';
 
@@ -102,6 +106,7 @@ export class FinanceRpcRunner {
       new AccountsService(this.prisma),
       new CategoriesService(this.prisma),
       new ExpensesService(this.prisma),
+      new MetricsService(this.prisma),
     );
     const rated = new RatesTransfersRpcHandlers(
       new RatesService(this.prisma, { baseCurrency, outbox }),
@@ -128,6 +133,8 @@ export class FinanceRpcRunner {
       [FINANCE_TRANSFERS_CREATE_RPC, (raw) => rated.handleTransferCreate(raw)],
       [FINANCE_TRANSFERS_VOID_RPC, (raw) => rated.handleTransferVoid(raw)],
       [FINANCE_TRANSFERS_GET_RPC, (raw) => rated.handleTransferGet(raw)],
+      // M5.8: the projection rebuilt from its journal, for consistency checks.
+      [FINANCE_METRICS_REBUILD_RPC, (raw) => handlers.handleMetricsRebuild(raw)],
     ];
 
     const consumerTags: string[] = [];
@@ -170,23 +177,38 @@ export class FinanceRpcRunner {
       {
         consumer: 'finance',
         producer: 'sales',
-        patterns: ['sales.payment.*'],
+        patterns: [
+          'sales.payment.*',
+          'sales.invoice.confirmed.v1',
+          'sales.invoice.cancelled.v1',
+          'sales.return.confirmed.v1',
+        ],
       },
       {
         consumer: 'finance',
         producer: 'procurement',
-        patterns: ['procurement.supplier-payment.*'],
+        patterns: [
+          'procurement.supplier-payment.*',
+          'procurement.purchase-invoice.confirmed.v1',
+          'procurement.purchase-invoice.cancelled.v1',
+        ],
       },
       {
         consumer: 'finance',
         producer: 'hr',
         patterns: ['hr.advance.*', 'hr.wage.paid.*'],
       },
+      {
+        consumer: 'finance',
+        producer: 'production',
+        patterns: ['production.run.*'],
+      },
     ];
     const ledgerTargets = [
       { queue: FINANCE_SALES_QUEUE, dlq: FINANCE_SALES_DLQ },
       { queue: FINANCE_PROCUREMENT_QUEUE, dlq: FINANCE_PROCUREMENT_DLQ },
       { queue: FINANCE_HR_QUEUE, dlq: FINANCE_HR_DLQ },
+      { queue: FINANCE_PRODUCTION_QUEUE, dlq: FINANCE_PRODUCTION_DLQ },
     ];
     const ledgerConsumers: Array<{
       channel: Awaited<ReturnType<typeof connection.createChannel>>;
@@ -203,10 +225,11 @@ export class FinanceRpcRunner {
       if (index === 0) {
         await setupTopology(ledgerChannel, { bindings: ledgerBindings });
       }
-      const ledger = new LedgerConsumer(ledgerChannel, {
+      const ledger = new FinanceEventsConsumer(ledgerChannel, {
         client: this.prisma,
         queue: target.queue,
         dlq: target.dlq,
+        baseCurrency,
         ...(this.logger ? { logger: this.logger } : {}),
       });
       ledgerConsumers.push({

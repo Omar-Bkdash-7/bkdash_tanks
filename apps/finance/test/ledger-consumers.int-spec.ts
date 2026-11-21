@@ -21,15 +21,15 @@ import { AccountsService } from '../src/accounts/accounts.service.js';
 import {
   FINANCE_SALES_DLQ,
   FINANCE_SALES_QUEUE,
-  LedgerConsumer,
-} from '../src/ledger/ledger.consumer.js';
+  FinanceEventsConsumer,
+} from '../src/events/finance-events.consumer.js';
 import { PrismaModule } from '../src/prisma/prisma.module.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
 const repoRoot = path.resolve(fileURLToPath(import.meta.url), '../../../..');
 
 /** Exposes the protected pipeline (the base class owns the amqp plumbing). */
-class TestLedgerConsumer extends LedgerConsumer {
+class TestLedgerConsumer extends FinanceEventsConsumer {
   applyEnvelope(envelope: EventEnvelope): Promise<void> {
     return this.handleEnvelope(envelope);
   }
@@ -82,6 +82,7 @@ describe('finance ledger consumers (integration)', () => {
       client: prisma,
       queue: FINANCE_SALES_QUEUE,
       dlq: FINANCE_SALES_DLQ,
+      baseCurrency: 'SYP',
       logger: {
         error: () => undefined,
         info: () => undefined,
@@ -191,7 +192,7 @@ describe('finance ledger consumers (integration)', () => {
     ).toBe(1);
     expect(
       await prisma.processedMessage.count({
-        where: { consumer: 'finance-ledger', messageId: envelope.id },
+        where: { consumer: 'finance-events', messageId: envelope.id },
       }),
     ).toBe(1);
   });
@@ -404,7 +405,7 @@ describe('finance ledger consumers (integration)', () => {
     ).toBe(0);
     expect(
       await prisma.processedMessage.count({
-        where: { consumer: 'finance-ledger', messageId: envelope.id },
+        where: { consumer: 'finance-events', messageId: envelope.id },
       }),
     ).toBe(0);
   });

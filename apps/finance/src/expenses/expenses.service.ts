@@ -15,6 +15,11 @@ import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { recordAudit } from '../audit/audit-trail.js';
 import { dayText, dayValue } from '../accounts/accounts.service.js';
+import {
+  METRIC_KEYS,
+  applyFacts,
+  reverseFacts,
+} from '../metrics/metrics.service.js';
 
 /**
  * Side expenses (M5.5, `expenses` and `ledger_entries` of 10-finance.md).
@@ -42,7 +47,7 @@ export class ExpensesService {
     const [category, account] = await Promise.all([
       this.prisma.expenseCategory.findUnique({
         where: { id: message.categoryId },
-        select: { id: true, isActive: true },
+        select: { id: true, isActive: true, code: true },
       }),
       this.prisma.financialAccount.findUnique({
         where: { id: message.accountId },
@@ -116,6 +121,21 @@ export class ExpensesService {
           createdBy: message.actor.userId,
         },
       });
+
+      await applyFacts(tx, [
+        {
+          metricKey: METRIC_KEYS.expensesTotal,
+          dimension: category.code,
+          currency: created.currency,
+          amount: amount.toFixed(2),
+          amountBase: amountBase.toFixed(2),
+          count: 1,
+          businessDate: expenseDate,
+          sourceService: 'finance',
+          sourceType: 'Expense',
+          sourceId: created.id,
+        },
+      ]);
 
       await recordAudit(tx, {
         entityType: 'Expense',
@@ -194,6 +214,8 @@ export class ExpensesService {
       const updated = await tx.expense.findUniqueOrThrow({
         where: { id: existing.id },
       });
+
+      await reverseFacts(tx, 'Expense', existing.id);
 
       await recordAudit(tx, {
         entityType: 'Expense',

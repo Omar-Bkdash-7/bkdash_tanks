@@ -743,3 +743,39 @@ export const financeTransferGetResponseSchema = z.union([
 export type FinanceTransferGetResponse = z.infer<
   typeof financeTransferGetResponseSchema
 >;
+
+// ---------------------------------------------------------------------------
+// Daily metrics (M5.8)
+// ---------------------------------------------------------------------------
+
+/**
+ * Rebuilds the `daily_metrics` projection from its journal (10-finance.md), so a
+ * projection can be checked — and repaired — against the facts it came from.
+ * With no range it rebuilds everything.
+ */
+export const FINANCE_METRICS_REBUILD_RPC = 'finance.metrics.rebuild';
+
+export const financeMetricsRebuildMessageSchema = z
+  .object({
+    dateFrom: dateSchema.optional(),
+    dateTo: dateSchema.optional(),
+  })
+  .strict();
+
+export type FinanceMetricsRebuildMessage = z.infer<
+  typeof financeMetricsRebuildMessageSchema
+>;
+
+export function parseFinanceMetricsRebuildMessage(
+  value: unknown,
+): FinanceMetricsRebuildMessage {
+  return financeMetricsRebuildMessageSchema.parse(value);
+}
+
+export const financeMetricsRebuildResponseSchema = z
+  .object({ ok: z.literal(true), facts: z.int(), rows: z.int() })
+  .strict();
+
+export type FinanceMetricsRebuildResponse = z.infer<
+  typeof financeMetricsRebuildResponseSchema
+>;
