@@ -24,6 +24,9 @@ import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
 import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { configureGatewayApp } from '../src/gateway.setup.js';
 import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
+import { RATE_DEVIATION_HEADER } from '../src/finance/rate-deviation.interceptor.js';
+import { ExchangeRateCache } from '../src/finance/exchange-rates.js';
+import { EXCHANGE_RATES } from '../src/tokens.js';
 import type { DomainRpcTransport } from '../src/domain/domain-rpc.client.js';
 
 /**
@@ -89,6 +92,7 @@ describe('gateway hr routes (e2e)', () => {
   let approverToken: string;
   let payerToken: string;
   const transport = new FakeTransport();
+  const rateCache = new ExchangeRateCache();
 
   const mint = async (permissions: string[]): Promise<string> =>
     new SignJWT({ role: 'STAFF', permissions, sid: SID })
@@ -128,7 +132,10 @@ describe('gateway hr routes (e2e)', () => {
           domainTransport: transport,
         }),
       ],
-    }).compile();
+    })
+      .overrideProvider(EXCHANGE_RATES)
+      .useValue(rateCache)
+      .compile();
 
     gateway = moduleRef.createNestApplication();
     gateway.useGlobalFilters(new AllExceptionsFilter(logger));
@@ -279,6 +286,49 @@ describe('gateway hr routes (e2e)', () => {
       queue: HR_PAYROLL_PERIODS_APPROVE_RPC,
       payload: { periodId, actor: { userId: SUB } },
     });
+  });
+
+  it('warns when a document rate deviates from the official one', async () => {
+    // M5.6: the cache the finance consumer fills; the gateway only reads it.
+    rateCache.setBaseCurrency('SYP');
+    rateCache.set('USD', '14500');
+    rateCache.set('EUR', '12000');
+    transport.reply('hr.adjustments.create', () => ({
+      ok: false,
+      reason: 'unknown_worker',
+    }));
+
+    const warned = await http()
+      .post('/v1/wage-adjustments')
+      .set('Authorization', `Bearer ${writerToken}`)
+      .send({
+        workerId: '0190f0aa-0000-7000-8000-0000000000a9',
+        kind: 'BONUS',
+        amount: '10',
+        currency: 'USD',
+        // 16000 against an official 14500: 10.34%, beyond the 5% default.
+        fxRate: '16000',
+        businessDate: '2026-11-20',
+      })
+      .expect(422);
+    expect(warned.headers[RATE_DEVIATION_HEADER.toLowerCase()]).toContain(
+      '10.34% off',
+    );
+
+    // Within the 5% limit: the same route, no header.
+    const quiet = await http()
+      .post('/v1/wage-adjustments')
+      .set('Authorization', `Bearer ${writerToken}`)
+      .send({
+        workerId: '0190f0aa-0000-7000-8000-0000000000a9',
+        kind: 'BONUS',
+        amount: '10',
+        currency: 'USD',
+        fxRate: '14600',
+        businessDate: '2026-11-20',
+      })
+      .expect(422);
+    expect(quiet.headers[RATE_DEVIATION_HEADER.toLowerCase()]).toBeUndefined();
   });
 
   it('pays an item with payroll:pay and maps a repeat to 409', async () => {

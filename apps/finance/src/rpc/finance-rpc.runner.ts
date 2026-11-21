@@ -1,5 +1,5 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
-import { LOGGER } from '@bkdash/common';
+import { CONFIG, LOGGER, type AppConfig } from '@bkdash/common';
 import {
   FINANCE_ACCOUNTS_CREATE_RPC,
   FINANCE_ACCOUNTS_GET_RPC,
@@ -12,20 +12,31 @@ import {
   FINANCE_EXPENSES_GET_RPC,
   FINANCE_EXPENSES_LIST_RPC,
   FINANCE_EXPENSES_VOID_RPC,
+  FINANCE_EXCHANGE_RATES_CURRENT_RPC,
+  FINANCE_EXCHANGE_RATES_SET_RPC,
+  FINANCE_TRANSFERS_CREATE_RPC,
+  FINANCE_TRANSFERS_GET_RPC,
+  FINANCE_TRANSFERS_VOID_RPC,
 } from '@bkdash/contracts';
 import {
+  EventPublisher,
   MessagingSupervisor,
   RpcServer,
+  setupTopology,
   type MessagingSession,
   type RpcHandlerContext,
 } from '@bkdash/messaging';
+import { OutboxService, OutboxWorker } from '@bkdash/outbox';
 import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { AccountsService } from '../accounts/accounts.service.js';
 import { CategoriesService } from '../categories/categories.service.js';
 import { ExpensesService } from '../expenses/expenses.service.js';
+import { RatesService } from '../rates/rates.service.js';
+import { TransfersService } from '../transfers/transfers.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { FinanceRpcHandlers } from './finance-rpc.handlers.js';
+import { RatesTransfersRpcHandlers } from './rates-transfers-rpc.handlers.js';
 
 /** The RabbitMQ URL serving the `finance.*` queues (optional → brokerless). */
 export const FINANCE_RPC_RABBIT_URL = Symbol('bkdash.finance.rpc.rabbitUrl');
@@ -51,6 +62,7 @@ export class FinanceRpcRunner {
     @Optional() @Inject(FINANCE_RPC_RABBIT_URL)
     private readonly rabbitUrl?: string,
     @Optional() @Inject(LOGGER) private readonly logger?: PinoLogger,
+    @Optional() @Inject(CONFIG) private readonly config?: AppConfig,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -74,10 +86,17 @@ export class FinanceRpcRunner {
       this.logger?.error({ err: err.message }, 'finance.rpc.channel_error');
     });
 
+    const baseCurrency = this.config?.baseCurrency ?? 'SYP';
+    const outbox = new OutboxService();
+
     const handlers = new FinanceRpcHandlers(
       new AccountsService(this.prisma),
       new CategoriesService(this.prisma),
       new ExpensesService(this.prisma),
+    );
+    const rated = new RatesTransfersRpcHandlers(
+      new RatesService(this.prisma, { baseCurrency, outbox }),
+      new TransfersService(this.prisma, { baseCurrency }),
     );
 
     const server = new RpcServer(channel);
@@ -95,12 +114,45 @@ export class FinanceRpcRunner {
       [FINANCE_EXPENSES_VOID_RPC, (raw) => handlers.handleExpenseVoid(raw)],
       [FINANCE_EXPENSES_GET_RPC, (raw) => handlers.handleExpenseGet(raw)],
       [FINANCE_EXPENSES_LIST_RPC, (raw) => handlers.handleExpenseList(raw)],
+      [FINANCE_EXCHANGE_RATES_SET_RPC, (raw) => rated.handleRateSet(raw)],
+      [FINANCE_EXCHANGE_RATES_CURRENT_RPC, (raw) => rated.handleRatesCurrent(raw)],
+      [FINANCE_TRANSFERS_CREATE_RPC, (raw) => rated.handleTransferCreate(raw)],
+      [FINANCE_TRANSFERS_VOID_RPC, (raw) => rated.handleTransferVoid(raw)],
+      [FINANCE_TRANSFERS_GET_RPC, (raw) => rated.handleTransferGet(raw)],
     ];
 
     const consumerTags: string[] = [];
     for (const [name, handler] of queues) {
       consumerTags.push(await server.serve(name, handler));
     }
+
+    // The events side (M5.6): a new exchange rate writes its outbox row inside
+    // the business transaction, and this worker publishes it on a CONFIRM
+    // channel so the row resolves only after the broker confirms it.
+    const eventsChannel = await connection.createConfirmChannel();
+    eventsChannel.on('error', (err: Error) => {
+      this.logger?.error({ err: err.message }, 'finance.events.channel_error');
+    });
+    await setupTopology(eventsChannel, { bindings: [] });
+
+    const publisher = new EventPublisher({ channel: eventsChannel });
+    const outboxWorker = new OutboxWorker({
+      client: this.prisma,
+      publisher,
+      ...(this.logger
+        ? {
+            onError: (error: unknown) => {
+              this.logger?.error(
+                {
+                  err: error instanceof Error ? error.message : String(error),
+                },
+                'finance.outbox.worker_error',
+              );
+            },
+          }
+        : {}),
+    });
+    outboxWorker.start();
 
     this.logger?.info(
       { queues: queues.map(([name]) => name) },
@@ -112,12 +164,14 @@ export class FinanceRpcRunner {
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        await outboxWorker.stop().catch(() => undefined);
         // A channel killed by the broker never settles its close promise — cap
         // it (the M1.3 transport lesson).
         await Promise.race([
           channel.close().catch(() => undefined),
           new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
         ]);
+        await eventsChannel.close().catch(() => undefined);
       },
     };
   }

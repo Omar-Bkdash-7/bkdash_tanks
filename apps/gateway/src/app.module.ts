@@ -5,7 +5,7 @@ import {
   type DynamicModule,
   type Provider,
 } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { Reflector } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
 import type { ThrottlerStorage } from '@nestjs/throttler';
@@ -61,12 +61,17 @@ import { RedisThrottlerStorage } from './throttle/redis-throttler.storage.js';
 import type { SessionRevocationStore } from './revocation/revocation.store.js';
 import { RedisRevocationStore } from './revocation/redis-revocation.store.js';
 import { SessionRevocationRunner } from './revocation/session-revocation.runner.js';
+import { ExchangeRateCache } from './finance/exchange-rates.js';
+import { ExchangeRateRunner } from './finance/exchange-rate.runner.js';
+import { RateDeviationInterceptor } from './finance/rate-deviation.interceptor.js';
 import {
   AUTH_RPC,
   DOMAIN_RPC,
   DOMAIN_RPC_TRANSPORT,
+  EXCHANGE_RATES,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
+  RATE_DEVIATION_WARN_PERCENT,
   SESSION_REVOCATIONS,
   THROTTLER_STORAGE_INSTANCE,
 } from './tokens.js';
@@ -139,6 +144,10 @@ export class AppModule implements NestModule {
       );
     }
 
+    // The cached official rates (M5.6): one per app, primed at boot and
+    // refreshed by the finance consumer (tests override the token).
+    const exchangeRates = new ExchangeRateCache();
+
     const providers: Provider[] = [
       { provide: JwtVerifier, useValue: new JwtVerifier(options.auth) },
       // Registered for the shutdown hook (the Redis connections close).
@@ -163,6 +172,13 @@ export class AppModule implements NestModule {
       // (one generic request/reply channel, contract schemas on both sides).
       DomainRpcClient,
       { provide: DOMAIN_RPC, useExisting: DomainRpcClient },
+      { provide: EXCHANGE_RATES, useValue: exchangeRates },
+      {
+        provide: RATE_DEVIATION_WARN_PERCENT,
+        useValue: options.runtime.rateDeviationWarnPercent,
+      },
+      ExchangeRateRunner,
+      { provide: APP_INTERCEPTOR, useClass: RateDeviationInterceptor },
       ...(options.domainTransport === undefined
         ? []
         : [

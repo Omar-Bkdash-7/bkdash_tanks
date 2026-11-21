@@ -25,6 +25,11 @@ export interface GatewayRuntimeConfig {
   readonly accessTokenTtlSeconds: number;
   /** The rate limits, keyed per scope (`rl:{scope}:{key}`). */
   readonly rateLimit: GatewayRateLimitConfig;
+  /**
+   * The percentage beyond which a document's exchange rate is flagged against
+   * the official one (M5.6's warning header). Zero flags every difference.
+   */
+  readonly rateDeviationWarnPercent: number;
 }
 
 export interface GatewayRateLimitConfig {
@@ -103,6 +108,15 @@ const gatewayRuntimeSchema = z.object({
     .max(86_400)
     .default(60)
     .describe('Window of the OTP limit'),
+  GATEWAY_RATE_DEVIATION_WARN_PERCENT: z.coerce
+    .number()
+    .min(0)
+    .max(1_000)
+    .default(5)
+    .describe(
+      'Deviation from the official exchange rate that triggers the warning ' +
+        'header (M5.6)',
+    ),
 });
 
 /**
@@ -141,5 +155,6 @@ export function loadGatewayRuntimeConfig(
       otpLimit: variables.GATEWAY_RATE_LIMIT_OTP,
       otpWindowSeconds: variables.GATEWAY_RATE_LIMIT_OTP_WINDOW_SECONDS,
     } satisfies GatewayRateLimitConfig),
+    rateDeviationWarnPercent: variables.GATEWAY_RATE_DEVIATION_WARN_PERCENT,
   } satisfies GatewayRuntimeConfig);
 }
