@@ -55,6 +55,12 @@ export const RATE_DEVIATION_WARN_PERCENT = Symbol(
   'bkdash.gateway.rate-deviation-warn-percent',
 );
 
+/**
+ * The reports cache (M5.9.1): Redis in a host that has it, the in-process map
+ * in the tests, which never talk to Redis.
+ */
+export const REPORT_CACHE = Symbol('bkdash.gateway.report-cache');
+
 /** An optional `DomainRpcTransport` override (tests own the channel). */
 export const DOMAIN_RPC_TRANSPORT = Symbol(
   'bkdash.gateway.domain-rpc-transport',

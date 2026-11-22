@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { movementTypeSchema } from './inventory.js';
 
 /**
  * The auth events of the catalog (docs/design/12-events.md), typed here so
@@ -241,6 +242,14 @@ export const inventoryMovementsAppliedDataSchema = z
   .object({
     sourceType: stockSourceTypeEventSchema,
     sourceId: z.uuid(),
+    /**
+     * The document's business date (M5.9.1, additive). The applied movements
+     * of a production run and of a fuel log price the period they belong to,
+     * which is the document's day and not necessarily the day inventory
+     * answered. Producers that answer a retry from the ledger may omit it; a
+     * consumer then falls back to the envelope's `occurredAt`.
+     */
+    businessDate: z.iso.date().optional(),
     lines: z
       .array(
         z
@@ -250,6 +259,13 @@ export const inventoryMovementsAppliedDataSchema = z
             quantity: z.string(),
             unitCostBase: z.string(),
             valueBase: z.string(),
+            /**
+             * The movement's type (M5.9.1, additive). finance needs it to tell
+             * a run's costed outputs (`PRODUCTION_OUTPUT`) from the materials
+             * it consumed — the quantity's sign alone cannot, because a
+             * reversal is the negation of its original.
+             */
+            type: movementTypeSchema.optional(),
           })
           .strict(),
       )

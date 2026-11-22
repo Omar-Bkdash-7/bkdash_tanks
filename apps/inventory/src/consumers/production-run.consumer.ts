@@ -133,6 +133,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       data.runId,
       applied,
       total,
+      data.businessDate,
       envelope,
     );
   }
@@ -198,6 +199,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       data.runId,
       result.applied,
       net,
+      today(),
       envelope,
     );
   }
@@ -314,6 +316,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       data.usageId,
       result.applied,
       value,
+      data.businessDate,
       envelope,
     );
   }
@@ -382,6 +385,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       data.usageId,
       result.applied,
       value,
+      today(),
       envelope,
     );
   }
@@ -392,6 +396,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
     sourceId: string,
     applied: readonly AppliedMovement[],
     totalValueBase: Decimal,
+    businessDate: string,
     envelope: EventEnvelope,
   ): Promise<void> {
     const lines = applied.map((movement) => ({
@@ -402,6 +407,9 @@ export class ProductionRunConsumer extends IdempotentConsumer {
       quantity: movement.quantity,
       unitCostBase: movement.unitCostBase,
       valueBase: movement.valueBase,
+      // M5.9.1: finance projects the run's cost from its OUTPUT lines, and
+      // the sign alone cannot tell them from the consumed materials.
+      type: movement.type,
     }));
     await this.outbox.add(
       tx,
@@ -416,6 +424,7 @@ export class ProductionRunConsumer extends IdempotentConsumer {
         data: {
           sourceType,
           sourceId,
+          businessDate,
           lines,
           totalValueBase: totalValueBase.toString(),
         },
@@ -473,4 +482,12 @@ export class ProductionRunConsumer extends IdempotentConsumer {
     PRODUCTION_FUEL_USAGE_RECORDED_EVENT,
     PRODUCTION_FUEL_USAGE_VOIDED_EVENT,
   ] as const;
+}
+
+/**
+ * The business date of a reversal: it undoes a document whose own date is gone
+ * from the event, so the day it was undone is the honest answer.
+ */
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
 }

@@ -15,6 +15,10 @@ import {
   FINANCE_EXCHANGE_RATES_CURRENT_RPC,
   FINANCE_EXCHANGE_RATES_SET_RPC,
   FINANCE_METRICS_REBUILD_RPC,
+  FINANCE_REPORTS_CASH_FLOW_RPC,
+  FINANCE_REPORTS_EXPENSES_RPC,
+  FINANCE_REPORTS_PROFIT_LOSS_RPC,
+  FINANCE_REPORTS_TANK_COST_RPC,
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
   FINANCE_TRANSFERS_VOID_RPC,
@@ -34,11 +38,14 @@ import { AccountsService } from '../accounts/accounts.service.js';
 import { CategoriesService } from '../categories/categories.service.js';
 import { ExpensesService } from '../expenses/expenses.service.js';
 import { RatesService } from '../rates/rates.service.js';
+import { ReportsService } from '../reports/reports.service.js';
 import { TransfersService } from '../transfers/transfers.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   FINANCE_HR_DLQ,
   FINANCE_HR_QUEUE,
+  FINANCE_INVENTORY_DLQ,
+  FINANCE_INVENTORY_QUEUE,
   FINANCE_PROCUREMENT_DLQ,
   FINANCE_PROCUREMENT_QUEUE,
   FINANCE_PRODUCTION_DLQ,
@@ -107,6 +114,7 @@ export class FinanceRpcRunner {
       new CategoriesService(this.prisma),
       new ExpensesService(this.prisma),
       new MetricsService(this.prisma),
+      new ReportsService(this.prisma, { baseCurrency }),
     );
     const rated = new RatesTransfersRpcHandlers(
       new RatesService(this.prisma, { baseCurrency, outbox }),
@@ -135,6 +143,14 @@ export class FinanceRpcRunner {
       [FINANCE_TRANSFERS_GET_RPC, (raw) => rated.handleTransferGet(raw)],
       // M5.8: the projection rebuilt from its journal, for consistency checks.
       [FINANCE_METRICS_REBUILD_RPC, (raw) => handlers.handleMetricsRebuild(raw)],
+      // M5.9.1: the period reports.
+      [FINANCE_REPORTS_PROFIT_LOSS_RPC, (raw) => handlers.handleProfitLoss(raw)],
+      [FINANCE_REPORTS_CASH_FLOW_RPC, (raw) => handlers.handleCashFlow(raw)],
+      [
+        FINANCE_REPORTS_EXPENSES_RPC,
+        (raw) => handlers.handleExpenseReport(raw),
+      ],
+      [FINANCE_REPORTS_TANK_COST_RPC, (raw) => handlers.handleTankCost(raw)],
     ];
 
     const consumerTags: string[] = [];
@@ -201,7 +217,13 @@ export class FinanceRpcRunner {
       {
         consumer: 'finance',
         producer: 'production',
-        patterns: ['production.run.*'],
+        patterns: ['production.run.*', 'production.fuel-usage.voided.v1'],
+      },
+      {
+        consumer: 'finance',
+        producer: 'inventory',
+        // M5.9.1: the cost inventory put on a run's outputs and on a fuel log.
+        patterns: ['inventory.movements-applied.v1'],
       },
     ];
     const ledgerTargets = [
@@ -209,6 +231,7 @@ export class FinanceRpcRunner {
       { queue: FINANCE_PROCUREMENT_QUEUE, dlq: FINANCE_PROCUREMENT_DLQ },
       { queue: FINANCE_HR_QUEUE, dlq: FINANCE_HR_DLQ },
       { queue: FINANCE_PRODUCTION_QUEUE, dlq: FINANCE_PRODUCTION_DLQ },
+      { queue: FINANCE_INVENTORY_QUEUE, dlq: FINANCE_INVENTORY_DLQ },
     ];
     const ledgerConsumers: Array<{
       channel: Awaited<ReturnType<typeof connection.createChannel>>;

@@ -17,6 +17,13 @@ export const METRIC_KEYS = {
   wagesPaid: 'wages.paid',
   productionGoodUnits: 'production.good-units',
   productionRejectUnits: 'production.reject-units',
+  /**
+   * M5.9.1: the cost side of production, for the tank-cost report. Materials
+   * are inventory's costed outputs (dimension = produced item); fuel is the
+   * period's consumption value, spread over the units produced.
+   */
+  productionMaterialCost: 'production.material-cost',
+  productionFuelCost: 'production.fuel-cost',
 } as const;
 
 export type MetricKey = (typeof METRIC_KEYS)[keyof typeof METRIC_KEYS];

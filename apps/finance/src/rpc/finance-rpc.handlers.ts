@@ -1,4 +1,5 @@
 import {
+  parseFinanceReportPeriodMessage,
   parseExpenseCategoriesListMessage,
   parseExpenseCategoryCreateMessage,
   parseExpenseCategoryUpdateMessage,
@@ -23,11 +24,16 @@ import {
   type FinanceExpenseVoidResponse,
   type FinanceExpensesListResponse,
   type FinanceMetricsRebuildResponse,
+  type FinanceCashFlowReport,
+  type FinanceExpenseReport,
+  type FinanceProfitLossReport,
+  type FinanceTankCostReport,
 } from '@bkdash/contracts';
 import type { AccountsService } from '../accounts/accounts.service.js';
 import type { CategoriesService } from '../categories/categories.service.js';
 import type { ExpensesService } from '../expenses/expenses.service.js';
 import type { MetricsService } from '../metrics/metrics.service.js';
+import type { ReportsService } from '../reports/reports.service.js';
 
 /**
  * Parses one queue payload and delegates to its service (the hr convention).
@@ -40,6 +46,7 @@ export class FinanceRpcHandlers {
     private readonly categories: CategoriesService,
     private readonly expenses: ExpensesService,
     private readonly metrics: MetricsService,
+    private readonly reports: ReportsService,
   ) {}
 
   async handleMetricsRebuild(
@@ -51,6 +58,23 @@ export class FinanceRpcHandlers {
       ...(message.dateTo === undefined ? {} : { to: message.dateTo }),
     });
     return { ok: true, ...result };
+  }
+
+  /** M5.9.1: the four period reports, all over one inclusive date range. */
+  async handleProfitLoss(raw: unknown): Promise<FinanceProfitLossReport> {
+    return this.reports.profitLoss(parseFinanceReportPeriodMessage(raw));
+  }
+
+  async handleCashFlow(raw: unknown): Promise<FinanceCashFlowReport> {
+    return this.reports.cashFlow(parseFinanceReportPeriodMessage(raw));
+  }
+
+  async handleExpenseReport(raw: unknown): Promise<FinanceExpenseReport> {
+    return this.reports.expensesByCategory(parseFinanceReportPeriodMessage(raw));
+  }
+
+  async handleTankCost(raw: unknown): Promise<FinanceTankCostReport> {
+    return this.reports.tankCost(parseFinanceReportPeriodMessage(raw));
   }
 
   async handleAccountCreate(raw: unknown): Promise<FinanceAccountCreateResponse> {
