@@ -64,6 +64,12 @@ import { SessionRevocationRunner } from './revocation/session-revocation.runner.
 import { ExchangeRateCache } from './finance/exchange-rates.js';
 import { ExchangeRateRunner } from './finance/exchange-rate.runner.js';
 import { RateDeviationInterceptor } from './finance/rate-deviation.interceptor.js';
+import { ReportsController } from './finance/reports.controller.js';
+import {
+  MemoryReportCache,
+  RedisReportCache,
+  type ReportCachePort,
+} from './finance/report-cache.js';
 import {
   AUTH_RPC,
   DOMAIN_RPC,
@@ -72,6 +78,7 @@ import {
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
   RATE_DEVIATION_WARN_PERCENT,
+  REPORT_CACHE,
   SESSION_REVOCATIONS,
   THROTTLER_STORAGE_INSTANCE,
 } from './tokens.js';
@@ -148,6 +155,14 @@ export class AppModule implements NestModule {
     // refreshed by the finance consumer (tests override the token).
     const exchangeRates = new ExchangeRateCache();
 
+    // The reports cache (M5.9.1): Redis wherever the host has it; a test (or a
+    // bare local boot without Redis) is served from memory instead, exactly as
+    // the throttler and revocation stores are.
+    const reportCache: ReportCachePort =
+      options.throttlerStorage === undefined && redisUrl
+        ? new RedisReportCache({ url: redisUrl }, options.logger)
+        : new MemoryReportCache();
+
     const providers: Provider[] = [
       { provide: JwtVerifier, useValue: new JwtVerifier(options.auth) },
       // Registered for the shutdown hook (the Redis connections close).
@@ -173,6 +188,7 @@ export class AppModule implements NestModule {
       DomainRpcClient,
       { provide: DOMAIN_RPC, useExisting: DomainRpcClient },
       { provide: EXCHANGE_RATES, useValue: exchangeRates },
+      { provide: REPORT_CACHE, useValue: reportCache },
       {
         provide: RATE_DEVIATION_WARN_PERCENT,
         useValue: options.runtime.rateDeviationWarnPercent,
@@ -241,6 +257,7 @@ export class AppModule implements NestModule {
         ProductionRunsController,
         FuelUsageController,
         ProductionReportsController,
+        ReportsController,
       ],
       providers,
     };

@@ -264,6 +264,7 @@ describe('production run consumption (integration)', () => {
     const payload = applied[0].payload as {
       sourceType: string;
       sourceId: string;
+      businessDate: string;
       totalValueBase: string;
       lines: Array<{
         lineId: string;
@@ -271,18 +272,23 @@ describe('production run consumption (integration)', () => {
         quantity: string;
         unitCostBase: string;
         valueBase: string;
+        type: string;
       }>;
     };
     expect(payload.sourceType).toBe('PRODUCTION_RUN');
     expect(payload.sourceId).toBe(runId);
+    // The document's day, so finance prices the period the run belongs to.
+    expect(payload.businessDate).toBe('2026-05-02');
     expect(payload.totalValueBase).toBe('1020');
     expect(payload.lines).toHaveLength(4);
+    // The type travels too (M5.9.1): finance projects the OUTPUT lines' cost.
     expect(payload.lines).toContainEqual({
       lineId: OUT_A,
       itemId: OUT_A,
       quantity: '5',
       unitCostBase: '153',
       valueBase: '765',
+      type: 'PRODUCTION_OUTPUT',
     });
   });
 

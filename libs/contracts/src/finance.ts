@@ -779,3 +779,185 @@ export const financeMetricsRebuildResponseSchema = z
 export type FinanceMetricsRebuildResponse = z.infer<
   typeof financeMetricsRebuildResponseSchema
 >;
+
+// ---------------------------------------------------------------------------
+// Reports (M5.9.1)
+// ---------------------------------------------------------------------------
+
+/**
+ * The period reports of 10-finance.md rule 2: profit and loss, cash flow,
+ * expenses by category and tank cost. Every one of them is computed from
+ * `daily_metrics` and `ledger_entries` — the projections and the ledger are the
+ * only sources, so a report never asks another service for a number.
+ *
+ * All money is a decimal string in the base currency unless the field says
+ * otherwise; the gateway caches the answers for a few seconds.
+ */
+export const FINANCE_REPORTS_PROFIT_LOSS_RPC = 'finance.reports.profit-loss';
+export const FINANCE_REPORTS_CASH_FLOW_RPC = 'finance.reports.cash-flow';
+export const FINANCE_REPORTS_EXPENSES_RPC = 'finance.reports.expenses';
+export const FINANCE_REPORTS_TANK_COST_RPC = 'finance.reports.tank-cost';
+
+/** Inclusive business-date period; every report takes exactly this. */
+export const financeReportPeriodMessageSchema = z
+  .object({ from: dateSchema, to: dateSchema })
+  .strict();
+
+export type FinanceReportPeriodMessage = z.infer<
+  typeof financeReportPeriodMessageSchema
+>;
+
+export function parseFinanceReportPeriodMessage(
+  value: unknown,
+): FinanceReportPeriodMessage {
+  return financeReportPeriodMessageSchema.parse(value);
+}
+
+/** A signed amount with two decimals (10-finance.md's dec(18,2)). */
+const reportAmountSchema = z
+  .string()
+  .regex(/^-?\d{1,16}(\.\d{1,2})?$/, 'must be an amount with at most two decimals');
+
+/** A quantity (up to three decimals) or a unit cost (up to six). */
+const reportQuantitySchema = z
+  .string()
+  .regex(/^-?\d{1,16}(\.\d{1,3})?$/, 'must be a quantity with at most three decimals');
+
+const reportUnitCostSchema = z
+  .string()
+  .regex(/^-?\d{1,16}(\.\d{1,6})?$/, 'must be a cost with at most six decimals');
+
+const reportPeriodFields = {
+  from: z.string(),
+  to: z.string(),
+  baseCurrency: financeCurrencySchema,
+};
+
+/**
+ * Gross profit = revenue - returns - cost of goods sold; net profit also
+ * subtracts the period's expenses and wages (rule 3). `returns` is positive.
+ */
+export const financeProfitLossReportSchema = z
+  .object({
+    ok: z.literal(true),
+    ...reportPeriodFields,
+    revenue: reportAmountSchema,
+    returns: reportAmountSchema,
+    costOfGoodsSold: reportAmountSchema,
+    grossProfit: reportAmountSchema,
+    expenses: reportAmountSchema,
+    wages: reportAmountSchema,
+    netProfit: reportAmountSchema,
+  })
+  .strict();
+
+export type FinanceProfitLossReport = z.infer<
+  typeof financeProfitLossReportSchema
+>;
+
+/**
+ * One row per account, in the account's currency: `inflow` and `outflow` are
+ * the period's positive and negative sides, `closingBalance` is the opening
+ * balance plus everything booked up to `to` (rule 1). `currencies` totals the
+ * same flows per currency.
+ */
+export const financeCashFlowReportSchema = z
+  .object({
+    ok: z.literal(true),
+    ...reportPeriodFields,
+    accounts: z.array(
+      z
+        .object({
+          accountId: z.uuid(),
+          code: z.string(),
+          name: z.string(),
+          type: accountTypeSchema,
+          currency: financeCurrencySchema,
+          openingBalance: reportAmountSchema,
+          inflow: reportAmountSchema,
+          outflow: reportAmountSchema,
+          net: reportAmountSchema,
+          netBase: reportAmountSchema,
+          closingBalance: reportAmountSchema,
+        })
+        .strict(),
+    ),
+    currencies: z.array(
+      z
+        .object({
+          currency: financeCurrencySchema,
+          inflow: reportAmountSchema,
+          outflow: reportAmountSchema,
+          net: reportAmountSchema,
+        })
+        .strict(),
+    ),
+    /** The period's net flow over every account, in the base currency. */
+    netBase: reportAmountSchema,
+  })
+  .strict();
+
+export type FinanceCashFlowReport = z.infer<
+  typeof financeCashFlowReportSchema
+>;
+
+/** Expenses of the period per category code (the `expenses.total` dimension). */
+export const financeExpenseReportSchema = z
+  .object({
+    ok: z.literal(true),
+    ...reportPeriodFields,
+    rows: z.array(
+      z
+        .object({
+          code: z.string(),
+          name: z.string(),
+          /** Null when the category no longer exists: the code still sums. */
+          categoryId: z.uuid().nullable(),
+          amountBase: reportAmountSchema,
+        })
+        .strict(),
+    ),
+    totalBase: reportAmountSchema,
+  })
+  .strict();
+
+export type FinanceExpenseReport = z.infer<typeof financeExpenseReportSchema>;
+
+/**
+ * Tank cost per produced item (M5.9.1): the costed value inventory put on the
+ * run's outputs (materials at their average, plus the run's extra cost), plus
+ * the period's fuel and wages distributed by the item's share of the units
+ * produced. `unitCostBase` is `totalBase / goodUnits`.
+ */
+export const financeTankCostReportSchema = z
+  .object({
+    ok: z.literal(true),
+    ...reportPeriodFields,
+    rows: z.array(
+      z
+        .object({
+          itemId: z.uuid(),
+          goodUnits: reportQuantitySchema,
+          materialsBase: reportAmountSchema,
+          fuelBase: reportAmountSchema,
+          wagesBase: reportAmountSchema,
+          totalBase: reportAmountSchema,
+          unitCostBase: reportUnitCostSchema,
+        })
+        .strict(),
+    ),
+    totals: z
+      .object({
+        goodUnits: reportQuantitySchema,
+        materialsBase: reportAmountSchema,
+        fuelBase: reportAmountSchema,
+        wagesBase: reportAmountSchema,
+        totalBase: reportAmountSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+export type FinanceTankCostReport = z.infer<
+  typeof financeTankCostReportSchema
+>;

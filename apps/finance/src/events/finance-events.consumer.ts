@@ -2,10 +2,12 @@ import {
   HR_ADVANCE_PAID_EVENT,
   HR_ADVANCE_VOIDED_EVENT,
   HR_WAGE_PAID_EVENT,
+  INVENTORY_MOVEMENTS_APPLIED_EVENT,
   PROCUREMENT_PURCHASE_INVOICE_CANCELLED_EVENT,
   PROCUREMENT_PURCHASE_INVOICE_CONFIRMED_EVENT,
   PROCUREMENT_SUPPLIER_PAYMENT_RECORDED_EVENT,
   PROCUREMENT_SUPPLIER_PAYMENT_VOIDED_EVENT,
+  PRODUCTION_FUEL_USAGE_VOIDED_EVENT,
   PRODUCTION_RUN_COMPLETED_EVENT,
   PRODUCTION_RUN_REVERSED_EVENT,
   SALES_INVOICE_CANCELLED_EVENT,
@@ -16,10 +18,12 @@ import {
   hrAdvancePaidDataSchema,
   hrAdvanceVoidedDataSchema,
   hrWagePaidDataSchema,
+  inventoryMovementsAppliedDataSchema,
   procurementPurchaseInvoiceCancelledDataSchema,
   procurementPurchaseInvoiceConfirmedDataSchema,
   procurementSupplierPaymentRecordedDataSchema,
   procurementSupplierPaymentVoidedDataSchema,
+  productionFuelUsageVoidedDataSchema,
   productionRunCompletedDataSchema,
   productionRunReversedDataSchema,
   salesInvoiceCancelledDataSchema,
@@ -53,6 +57,8 @@ export const FINANCE_HR_QUEUE = 'finance.hr';
 export const FINANCE_HR_DLQ = 'finance.hr.dlq';
 export const FINANCE_PRODUCTION_QUEUE = 'finance.production';
 export const FINANCE_PRODUCTION_DLQ = 'finance.production.dlq';
+export const FINANCE_INVENTORY_QUEUE = 'finance.inventory';
+export const FINANCE_INVENTORY_DLQ = 'finance.inventory.dlq';
 
 /** The ledger entry types the payment events book. */
 type MoneyIn = 'CUSTOMER_PAYMENT';
@@ -116,6 +122,10 @@ interface FinanceEventsConsumerOptions {
  * `purchases.invoiced` from the invoices, and `production.good-units` /
  * `production.reject-units` per output item. Cancellations and reversals
  * mirror the facts of their document — the events carry ids, not amounts.
+ *
+ * Costs (M5.9.1): inventory's `movements-applied` adds the two facts the
+ * tank-cost report needs — `production.material-cost` per produced item and
+ * `production.fuel-cost` for the period.
  *
  * **The account** (rule 4) is the event's `accountId` when it names one, else
  * the currency's default. Accounts are never created here: a payment that
@@ -374,12 +384,87 @@ export class FinanceEventsConsumer extends IdempotentConsumer {
       return;
     }
 
+    if (envelope.type === PRODUCTION_FUEL_USAGE_VOIDED_EVENT) {
+      const data = productionFuelUsageVoidedDataSchema.parse(envelope.data);
+      await reverseFacts(client, 'FuelUsage', data.usageId);
+      return;
+    }
+
+    if (envelope.type === INVENTORY_MOVEMENTS_APPLIED_EVENT) {
+      await this.projectAppliedCost(client, envelope);
+      return;
+    }
+
     // The queue is bound to its producer's patterns; anything else is a
     // topology mistake — ack it rather than spinning on it.
     this.logger?.warn(
       { type: envelope.type, queue: this.queue },
       'finance.events.unexpected_event',
     );
+  }
+
+  /**
+   * The cost side of production (M5.9.1): inventory answers a completed run
+   * with its costed outputs and a fuel log with what the fuel cost at the
+   * current average. Both facts are keyed by the run or the log, so the mirror
+   * `movements-applied` that follows a reversal inserts nothing — a run's and
+   * a log's cost are reversed by their own events (`reverseFacts` above).
+   */
+  private async projectAppliedCost(
+    tx: Prisma.TransactionClient,
+    envelope: EventEnvelope,
+  ): Promise<void> {
+    const data = inventoryMovementsAppliedDataSchema.parse(envelope.data);
+    // The document's day; a producer that answered from its ledger may omit it.
+    const businessDate = day(
+      data.businessDate ?? envelope.occurredAt.slice(0, 10),
+    );
+
+    if (data.sourceType === 'PRODUCTION_RUN') {
+      // Only the OUTPUT lines: they are the run's cost (materials plus the
+      // run's extra cost) per produced item. A reversal reports every line as
+      // a consumption, so it contributes nothing here.
+      const outputs = data.lines.filter(
+        (line) =>
+          line.type === 'PRODUCTION_OUTPUT' &&
+          new Decimal(line.quantity).gt(0),
+      );
+      await applyFacts(
+        tx,
+        outputs.map((line) => ({
+          metricKey: METRIC_KEYS.productionMaterialCost,
+          dimension: line.itemId,
+          currency: this.baseCurrency,
+          amount: line.valueBase,
+          amountBase: line.valueBase,
+          businessDate,
+          sourceService: 'inventory',
+          sourceType: 'ProductionRun',
+          sourceId: data.sourceId,
+        })),
+      );
+      return;
+    }
+
+    if (data.sourceType === 'FUEL_USAGE') {
+      const cost = data.lines
+        .reduce((sum, line) => sum.plus(new Decimal(line.valueBase)), new Decimal(0))
+        .abs()
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      if (cost.isZero()) return;
+      await applyFacts(tx, [
+        {
+          metricKey: METRIC_KEYS.productionFuelCost,
+          currency: this.baseCurrency,
+          amount: cost.toFixed(2),
+          amountBase: cost.toFixed(2),
+          businessDate,
+          sourceService: 'inventory',
+          sourceType: 'FuelUsage',
+          sourceId: data.sourceId,
+        },
+      ]);
+    }
   }
 
   /**
