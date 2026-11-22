@@ -1,5 +1,6 @@
 # dev/apps — the services in the local kind cluster (M1.12.1, extended in
-# M2.12 with inventory and procurement), with the one environment-specific
+# M2.12 with inventory and procurement, in M3 with production, in M4 with
+# sales and in M5.10 with hr and finance), with the one environment-specific
 # tuning the platform needs (M1.12.2): TWO gateway replicas, because the
 # task's verify item deletes a gateway pod while the service must keep
 # answering. The other services stay at one replica: the gateway is the only
@@ -28,6 +29,7 @@ resources:
   - ../../../base/production
   - ../../../base/sales
   - ../../../base/hr
+  - ../../../base/finance
 patches:
   - path: gateway-replicas.yaml
 images:
@@ -46,4 +48,6 @@ images:
   - name: bkdash/sales
     newTag: local
   - name: bkdash/hr
+    newTag: local
+  - name: bkdash/finance
     newTag: local

@@ -65,6 +65,10 @@ import { ExchangeRateCache } from './finance/exchange-rates.js';
 import { ExchangeRateRunner } from './finance/exchange-rate.runner.js';
 import { RateDeviationInterceptor } from './finance/rate-deviation.interceptor.js';
 import { ReportsController } from './finance/reports.controller.js';
+import { AccountsController } from './finance/accounts.controller.js';
+import { ExpensesController } from './finance/expenses.controller.js';
+import { ExpenseCategoriesController } from './finance/expense-categories.controller.js';
+import { TransfersController } from './finance/transfers.controller.js';
 import { DashboardController } from './dashboard/dashboard.controller.js';
 import { DashboardService } from './dashboard/dashboard.service.js';
 import {
@@ -261,6 +265,10 @@ export class AppModule implements NestModule {
         ProductionRunsController,
         FuelUsageController,
         ProductionReportsController,
+        AccountsController,
+        ExpenseCategoriesController,
+        ExpensesController,
+        TransfersController,
         ReportsController,
         DashboardController,
       ],

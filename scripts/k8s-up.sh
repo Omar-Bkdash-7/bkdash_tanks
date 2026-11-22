@@ -51,15 +51,15 @@ ROLLOUT_TIMEOUT="${K8S_ROLLOUT_TIMEOUT:-600s}"
 JOB_TIMEOUT="${K8S_JOB_TIMEOUT:-600s}"
 REBUILD_IMAGES="${K8S_REBUILD_IMAGES:-0}"
 # Every service that ships an image, in the order they are built and waited
-# on. M3 added production and M4 added sales: a service missing here is never
-# built, never loaded and never waited on, so the cluster keeps whatever stale
-# tag the node held — the exact failure that made `/v1/boms` answer 404 while
-# the Deployment looked Ready.
-SERVICES=(auth notification gateway inventory procurement production sales hr)
+# on. M3 added production, M4 added sales and M5.10 added finance (hr arrived
+# with M5.1): a service missing here is never built, never loaded and never
+# waited on, so the cluster keeps whatever stale tag the node held — the exact
+# failure that made `/v1/boms` answer 404 while the Deployment looked Ready.
+SERVICES=(auth notification gateway inventory procurement production sales hr finance)
 # The services that own a schema, in the same order; `migrate-<service>`.
 # A service missing here keeps a schema from an earlier run, so a new migration
 # is never applied and the service fails at its first query.
-MIGRATED_SERVICES=(auth notification inventory procurement production sales hr)
+MIGRATED_SERVICES=(auth notification inventory procurement production sales hr finance)
 
 require() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -280,14 +280,16 @@ echo
 kubectl -n "$NAMESPACE" get pods
 echo
 cat <<'EOF'
-The platform is Ready: the infrastructure, the six migration Jobs (auth also
-seeds the bootstrap ADMIN, sales the price lists and the WALKIN customer), the
-seven services (the gateway twice) and the Gateway API entry point. The
-gateway is published by the kind node itself:
+The platform is Ready: the infrastructure, the eight migration Jobs (auth also
+seeds the bootstrap ADMIN, sales the price lists and the WALKIN customer,
+finance the expense categories and the default cashboxes), the nine services
+(the gateway twice) and the Gateway API entry point. The gateway is published
+by the kind node itself:
 
   http://localhost:8080            # the Gateway -> Envoy -> gateway service
   scripts/smoke-m1.sh              # the M1 walk against the same address
   scripts/smoke-m2.sh              # the M2 walk: login, stock, invoice, restart
+  scripts/smoke-m5.sh              # the M5 walk: M4 plus wages, expense, exchange and reports
 
 The UIs are not published by the cluster -- reach them with a port-forward:
 

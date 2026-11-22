@@ -1,9 +1,10 @@
 # migrations — the schema jobs of the ledger services (M1.12.1, extended in
-# M2.12 with inventory and procurement).
+# M2.12 with inventory and procurement, in M4 with sales and in M5.10 with hr
+# and finance).
 #
 # One Job per service that owns a schema: auth, notification, inventory,
-# procurement, production and sales. The gateway has no database (M1.7), so it
-# has no migration.
+# procurement, production, sales, hr and finance. The gateway has no database
+# (M1.7), so it has no migration.
 #
 # These are NOT part of `base/` (the infrastructure layer of M1.11): the
 # entry point applies them BEFORE the application overlay, waits for them to
@@ -23,6 +24,7 @@ resources:
   - production-job.yaml
   - sales-job.yaml
   - hr-job.yaml
+  - finance-job.yaml
 images:
   - name: bkdash/migrate
     newTag: local

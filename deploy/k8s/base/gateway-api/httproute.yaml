@@ -15,6 +15,15 @@
 # the routes — proven through this route (401 from `/v1/returns`, the sales paths
 # in `/docs-json`), not around it.
 #
+# M5.10 adds the people-and-money surface (`/v1/workers`, `/v1/attendance`,
+# `/v1/wage-adjustments`, `/v1/payroll`, `/v1/accounts`,
+# `/v1/expense-categories`, `/v1/expenses`, `/v1/transfers`, `/v1/reports/*`,
+# `/v1/dashboard`) and again needs no rule here: the gateway serves or refuses
+# each path itself, and the manifests of hr and finance in this base are what
+# the migration Jobs and the Deployments carry. The route was proven through
+# this address (401 from `/v1/payroll`, the new paths in `/docs-json`), not
+# around it.
+#
 # With two gateway replicas (overlays/dev/apps), Envoy load-balances across
 # them — which is what the M1.12.2 verify item ("deleting one gateway pod
 # does not interrupt service") exercises.

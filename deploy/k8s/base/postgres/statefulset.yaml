@@ -39,7 +39,10 @@ spec:
         fsGroup: 999 # the postgres group of the official image, so the PVC is writable
       containers:
         - name: postgres
-          image: postgres:18-alpine
+          # The registry is spelled out: the node resolves a bare name itself,
+          # and a copy preloaded into it (kind load, an offline machine) is
+          # then found under the name this manifest asks for.
+          image: docker.io/library/postgres:18-alpine
           imagePullPolicy: IfNotPresent
           ports:
             - name: postgres
