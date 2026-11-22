@@ -447,17 +447,17 @@ export class FinanceEventsConsumer extends IdempotentConsumer {
     }
 
     if (data.sourceType === 'FUEL_USAGE') {
-      const cost = data.lines
-        .reduce((sum, line) => sum.plus(new Decimal(line.valueBase)), new Decimal(0))
+      // Inventory answers a fuel log with the negative of what it took out, and
+      // its total is that sum: the cost is the magnitude.
+      const cost = new Decimal(data.totalValueBase)
         .abs()
-        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      if (cost.isZero()) return;
+        .toFixed(2);
       await applyFacts(tx, [
         {
           metricKey: METRIC_KEYS.productionFuelCost,
           currency: this.baseCurrency,
-          amount: cost.toFixed(2),
-          amountBase: cost.toFixed(2),
+          amount: cost,
+          amountBase: cost,
           businessDate,
           sourceService: 'inventory',
           sourceType: 'FuelUsage',

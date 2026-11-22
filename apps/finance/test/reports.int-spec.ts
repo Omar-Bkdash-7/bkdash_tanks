@@ -26,6 +26,7 @@ import {
   FinanceEventsConsumer,
 } from '../src/events/finance-events.consumer.js';
 import { ExpensesService } from '../src/expenses/expenses.service.js';
+import { METRIC_KEYS } from '../src/metrics/metrics.service.js';
 import { PrismaModule } from '../src/prisma/prisma.module.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 import { ReportsService } from '../src/reports/reports.service.js';
@@ -493,7 +494,9 @@ describe('finance reports (integration)', () => {
         },
       }),
     );
-    await consumer.applyEnvelope(otherRunApplied(otherRun));
+    await consumer.applyEnvelope(
+      mirroredRunApplied(otherRun, '2026-12-02', false),
+    );
     await consumer.applyEnvelope(fuelApplied(otherFuel, '2026-12-03'));
 
     const before = await reports.tankCost(DECEMBER);
@@ -533,38 +536,150 @@ describe('finance reports (integration)', () => {
     expect(november.totals.totalBase).toBe('1350000.00');
   });
 
-  /** A December run's inventory answer: 100,000 for ten tanks. */
-  function otherRunApplied(id: string): EventEnvelope {
+  it('adds nothing when inventory mirrors its own reversal', async () => {
+    const runId = randomUUID();
+    const usageId = randomUUID();
+
+    // The same three steps as above, kept apart so the journal can be read:
+    // the document, its reversal and the mirrored `movements-applied` answer.
+    await consumer.applyEnvelope(
+      makeEventEnvelope({
+        type: PRODUCTION_RUN_COMPLETED_EVENT,
+        version: 1,
+        producer: 'production',
+        occurredAt: '2026-12-10T09:00:00.000Z',
+        correlationId: randomUUID(),
+        actor,
+        data: {
+          runId,
+          businessDate: '2026-12-10',
+          materials: [{ materialItemId: randomUUID(), actualQty: '10' }],
+          outputs: [
+            { itemId: tankId, goodQty: '10', rejectQty: '0', allocationWeight: '1' },
+          ],
+          extraCostBase: '0',
+        },
+      }),
+    );
+    await consumer.applyEnvelope(mirroredRunApplied(runId, '2026-12-10', false));
+    await consumer.applyEnvelope(fuelApplied(usageId, '2026-12-12'));
+
+    for (const [type, data] of [
+      [PRODUCTION_RUN_REVERSED_EVENT, { runId }],
+      [PRODUCTION_FUEL_USAGE_VOIDED_EVENT, { usageId }],
+    ] as const) {
+      await consumer.applyEnvelope(
+        makeEventEnvelope({
+          type,
+          version: 1,
+          producer: 'production',
+          occurredAt: '2026-12-13T09:00:00.000Z',
+          correlationId: randomUUID(),
+          actor,
+          data,
+        }),
+      );
+    }
+
+    // Finance's own reversals already mirrored both facts; inventory's mirrored
+    // answer describes the same documents and must insert nothing new.
+    await consumer.applyEnvelope(mirroredRunApplied(runId, '2026-12-13', true));
+    await consumer.applyEnvelope(mirroredFuelApplied(usageId, '2026-12-13'));
+
+    const material = await prisma.dailyMetricFact.findMany({
+      where: { metricKey: METRIC_KEYS.productionMaterialCost, sourceId: runId },
+    });
+    expect(material).toHaveLength(2);
+    expect(material.filter((fact) => fact.reversalOfId === null)).toHaveLength(1);
+    expect(material.map((fact) => fact.amount.toString()).sort()).toEqual([
+      '-100000',
+      '100000',
+    ]);
+
+    const fuel = await prisma.dailyMetricFact.findMany({
+      where: { metricKey: METRIC_KEYS.productionFuelCost, sourceId: usageId },
+    });
+    expect(fuel).toHaveLength(2);
+    expect(fuel.map((fact) => fact.amount.toString()).sort()).toEqual([
+      '-150000',
+      '150000',
+    ]);
+
+    // The December report therefore still shows nothing: the mirror added no
+    // fact, and the earlier test's documents were reversed too.
+    const december = await reports.tankCost(DECEMBER);
+    expect(december.totals.totalBase).toBe('0.00');
+  });
+
+  /**
+   * A December run's inventory answer (100,000 for ten tanks), and the answer
+   * it sends when the run is reversed: every line mirrored, all of them
+   * reported as a consumption, the total back to zero.
+   */
+  function mirroredRunApplied(
+    id: string,
+    businessDate: string,
+    mirrored: boolean,
+  ): EventEnvelope {
+    const direction = mirrored ? -1 : 1;
     return makeEventEnvelope({
       type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
       version: 1,
       producer: 'inventory',
-      occurredAt: '2026-12-02T10:00:00.000Z',
+      occurredAt: `${businessDate}T10:00:00.000Z`,
       correlationId: randomUUID(),
       actor: {},
       data: {
         sourceType: 'PRODUCTION_RUN',
         sourceId: id,
-        businessDate: '2026-12-02',
+        businessDate,
         lines: [
           {
             lineId: randomUUID(),
             itemId: randomUUID(),
-            quantity: '-12',
+            quantity: String(-12 * direction),
             unitCostBase: '8333.333333',
-            valueBase: '-100000',
+            valueBase: String(-100000 * direction),
             type: 'PRODUCTION_CONSUME',
           },
           {
             lineId: tankId,
             itemId: tankId,
-            quantity: '10',
+            quantity: String(10 * direction),
             unitCostBase: '10000',
-            valueBase: '100000',
-            type: 'PRODUCTION_OUTPUT',
+            valueBase: String(100000 * direction),
+            type: mirrored ? 'PRODUCTION_CONSUME' : 'PRODUCTION_OUTPUT',
           },
         ],
-        totalValueBase: '100000',
+        totalValueBase: mirrored ? '0' : '100000',
+      },
+    });
+  }
+
+  /** The fuel log's mirrored answer: what it took out comes back. */
+  function mirroredFuelApplied(id: string, businessDate: string): EventEnvelope {
+    return makeEventEnvelope({
+      type: INVENTORY_MOVEMENTS_APPLIED_EVENT,
+      version: 1,
+      producer: 'inventory',
+      occurredAt: `${businessDate}T10:00:00.000Z`,
+      correlationId: randomUUID(),
+      actor: {},
+      data: {
+        sourceType: 'FUEL_USAGE',
+        sourceId: id,
+        businessDate,
+        lines: [
+          {
+            lineId: randomUUID(),
+            itemId: randomUUID(),
+            quantity: '10',
+            unitCostBase: '15000',
+            valueBase: '150000',
+            type: 'FUEL_CONSUMPTION',
+          },
+        ],
+        totalValueBase: '150000',
       },
     });
   }
