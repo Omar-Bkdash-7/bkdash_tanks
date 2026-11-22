@@ -11,6 +11,3 @@ resources:
   - returns-monitor-cronjob.yaml
   - invoices-monitor-cronjob.yaml
   - invoices-reconcile-cronjob.yaml
-images:
-  - name: bkdash/sales
-    newTag: latest

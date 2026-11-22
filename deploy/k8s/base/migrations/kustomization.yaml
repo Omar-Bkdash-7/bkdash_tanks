@@ -25,6 +25,3 @@ resources:
   - sales-job.yaml
   - hr-job.yaml
   - finance-job.yaml
-images:
-  - name: bkdash/migrate
-    newTag: local

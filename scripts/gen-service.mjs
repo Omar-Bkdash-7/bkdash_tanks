@@ -145,8 +145,8 @@ spec:
     spec:
       containers:
         - name: ${name}
-          # The kustomization pins the tag; the cluster's registry decides
-          # the repository (overlays rewrite both).
+          # The base names the repository only; the stage overlays pin the tag
+          # (and, when a registry is involved, rewrite both) — M6.1.
           image: bkdash/${name}
           imagePullPolicy: IfNotPresent
           ports:
@@ -224,9 +224,6 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
-images:
-  - name: bkdash/${name}
-    newTag: latest
 `;
 
 for (const [file, content] of [

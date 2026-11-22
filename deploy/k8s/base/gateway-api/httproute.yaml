@@ -24,7 +24,7 @@
 # this address (401 from `/v1/payroll`, the new paths in `/docs-json`), not
 # around it.
 #
-# With two gateway replicas (overlays/dev/apps), Envoy load-balances across
+# With two gateway replicas (overlays/dev), Envoy load-balances across
 # them — which is what the M1.12.2 verify item ("deleting one gateway pod
 # does not interrupt service") exercises.
 apiVersion: gateway.networking.k8s.io/v1

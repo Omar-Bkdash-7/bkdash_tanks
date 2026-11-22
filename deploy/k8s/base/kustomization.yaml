@@ -1,18 +1,37 @@
-# base — the supporting infrastructure of the platform (M1.11), the
-# applications (M1.12.1) and the Gateway API entry point (M1.12.2).
+# base — the whole platform, stage-neutral (M1.11, M1.12.1, M1.12.2;
+# gathered into one tree by M6.1).
 #
-# Everything here is the same set the compose stack brings up, plus the
-# Kubernetes-native ingress path: PostgreSQL, RabbitMQ, Redis, Mailpit, the
-# three services and their migration jobs, and the GatewayClass/Gateway/
-# HTTPRoute served by Envoy Gateway. The manifests are stage-neutral (no
-# secrets, no replicas tuning, no resource budgets) — the environment-
-# specific parts live in overlays/<stage>, the same split the service bases
-# of M0.10.1 use.
+# One folder per piece: the four supporting services (PostgreSQL, Redis,
+# RabbitMQ, Mailpit), the Gateway API entry point, the schema Jobs and the nine
+# application services. Nothing here is stage-specific — no image tags (the
+# overlays pin them), no replica tuning, no resource budgets, no credentials.
+# A stage is `overlays/<stage>`, which adds exactly those things and nothing
+# else.
 #
-#   kubectl apply -k deploy/k8s/overlays/dev     # the entry point (needs the dev secrets)
+#   kubectl kustomize deploy/k8s/overlays/dev     # render a stage
+#   npm run k8s:apply -- dev                      # apply it, schema first
 #
+# The folders are listed in no meaningful order: kustomize renders a set. The
+# migration Jobs still run before the Deployments, but that is
+# scripts/k8s-apply.sh's job (kustomize has no ordering), not a property of
+# this list.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+
+# Every namespaced object lands in `bkdash`, declared once. The transformer
+# leaves cluster-scoped resources (the Namespace itself, the GatewayClass)
+# alone.
+namespace: bkdash
+
+# One label transformer instead of repeating the pair in every manifest. It
+# does not touch selectors (`includeSelectors: false` in effect): a
+# Deployment's `matchLabels` and a Service's `selector` are contracts with
+# running pods and must not change because a stage was rendered.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: bkdash
+    includeSelectors: false
+
 resources:
   - namespace.yaml
   - postgres
@@ -20,3 +39,13 @@ resources:
   - rabbitmq
   - mailpit
   - gateway-api
+  - migrations
+  - auth
+  - notification
+  - gateway
+  - inventory
+  - procurement
+  - production
+  - sales
+  - hr
+  - finance

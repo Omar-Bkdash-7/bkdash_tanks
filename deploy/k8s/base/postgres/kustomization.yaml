@@ -1,7 +1,26 @@
 # postgres — base kustomization.
+#
+# The bootstrap script is a *generated* ConfigMap (M6.1), not a literal one:
+# `init-databases.sh` is the source and kustomize builds the object from the
+# file, so there is one copy of the script and no YAML block to keep indented.
+#
+# The hash suffix is deliberately off. A hashed name would change on every edit
+# and the StatefulSet's volume reference with it, rolling PostgreSQL for a
+# script that only runs on the FIRST boot of an empty data directory — a
+# restart that cannot change what the existing data directory contains. With a
+# stable name an edit updates the ConfigMap in place and the next fresh cluster
+# reads it.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+
 resources:
   - statefulset.yaml
   - service.yaml
-  - configmap-init.yaml
+
+generatorOptions:
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: postgres-init
+    files:
+      - init-databases.sh

@@ -1,0 +1,57 @@
+# prod-like — the production shape, rendered from the same base (M6.1).
+#
+# This overlay is not applied to the laptop cluster: it exists so the manifests
+# a production stage would receive are built and validated in CI, and so the
+# differences between stages are three files (images, patches, labels) instead
+# of a fork of the base.
+#
+#   replicas and budgets   patches/replicas-and-limits.yaml
+#   release tags           `images:` below — `kustomize edit set image` (or CI)
+#                          moves one without editing a file
+#   no secrets             the stage's secret store supplies bkdash-db,
+#                          bkdash-infra and bkdash-auth; nothing in this tree
+#                          contains a credential
+#
+#   kubectl kustomize deploy/k8s/overlays/prod-like
+#
+# The tag `1.0.0` is a placeholder for the release the image workflow publishes
+# (`ghcr.io/<owner>/bkdash-<service>:sha-<commit>`); a deployment step rewrites
+# it with `kustomize edit set image`, which is exactly the property M6.1 asks
+# for — a stage's image moves without touching the other stage or the base.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bkdash
+
+labels:
+  - pairs:
+      bkdash.io/stage: prod-like
+    includeSelectors: false
+
+resources:
+  - ../../base
+
+patches:
+  - path: patches/replicas-and-limits.yaml
+
+images:
+  - name: bkdash/auth
+    newTag: "1.0.0"
+  - name: bkdash/notification
+    newTag: "1.0.0"
+  - name: bkdash/gateway
+    newTag: "1.0.0"
+  - name: bkdash/inventory
+    newTag: "1.0.0"
+  - name: bkdash/procurement
+    newTag: "1.0.0"
+  - name: bkdash/production
+    newTag: "1.0.0"
+  - name: bkdash/sales
+    newTag: "1.0.0"
+  - name: bkdash/hr
+    newTag: "1.0.0"
+  - name: bkdash/finance
+    newTag: "1.0.0"
+  - name: bkdash/migrate
+    newTag: "1.0.0"

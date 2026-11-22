@@ -1,0 +1,171 @@
+# prod-like — replicas and resource budgets for every Deployment (M6.1).
+#
+# The base keeps one replica and a 50m/128Mi request so a laptop cluster comes
+# up light. A stage meant to look like production pays for headroom instead:
+# two replicas per service (three for the gateway, the only stateless edge the
+# route points at) and a budget that can absorb one pod restarting.
+#
+# These are deliberate placeholders, not measurements. M6.3 measures real
+# usage under load, replaces them, and records the chosen numbers in an ADR;
+# until then the values are round on purpose so nobody mistakes them for data.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: auth
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: notification
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: gateway
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: inventory
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: procurement
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: procurement
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: production
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: production
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sales
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: sales
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hr
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: hr
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: finance
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi

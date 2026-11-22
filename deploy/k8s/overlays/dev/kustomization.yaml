@@ -1,17 +1,58 @@
-# dev — the local kind environment (M1.11).
+# dev — the local kind environment (M1.11; one overlay since M6.1).
 #
-# The base is stage-neutral; this overlay adds the two development Secrets
-# and pins the namespace. `npm run k8s:up` generates secrets.yaml from
-# secrets.example.yaml when it is missing (the generated file is gitignored,
-# the same rule the compose stack applies to deploy/compose/.env).
+# Everything stage-specific about a laptop cluster lives here, and only here:
 #
-#   npm run k8s:up
+#   images       the `:local` tags scripts/k8s-up.sh builds and loads into the
+#                node with `kind load docker-image`; nothing is pulled.
+#   patches      two gateway replicas (M1.12.2: delete one pod, keep serving).
+#   labels       the stage marker every object carries.
+#   secrets.yaml the three development Secrets (gitignored, generated from
+#                secrets.example.yaml on the first `npm run k8s:up`).
 #
-# There is no images/ or replicas/ tuning here yet: the applications join in
-# M1.12.1, and their overlay carries the image tags loaded into kind.
+#   npm run k8s:apply -- dev
+#
+# `kubectl kustomize deploy/k8s/overlays/dev` renders exactly what the cluster
+# receives, which is what the CI check validates — it copies the example to
+# secrets.yaml first, because the real file is deliberately not in git.
+#
+# The migrations are not a separate overlay any more (M6.1):
+# scripts/k8s-apply.sh renders this one file and applies its Jobs before its
+# Deployments, because kustomize itself has no ordering.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+
 namespace: bkdash
+
+labels:
+  - pairs:
+      bkdash.io/stage: development
+    includeSelectors: false
+
 resources:
   - ../../base
   - secrets.yaml
+
+patches:
+  - path: patches/gateway-replicas.yaml
+
+images:
+  - name: bkdash/auth
+    newTag: local
+  - name: bkdash/notification
+    newTag: local
+  - name: bkdash/gateway
+    newTag: local
+  - name: bkdash/inventory
+    newTag: local
+  - name: bkdash/procurement
+    newTag: local
+  - name: bkdash/production
+    newTag: local
+  - name: bkdash/sales
+    newTag: local
+  - name: bkdash/hr
+    newTag: local
+  - name: bkdash/finance
+    newTag: local
+  - name: bkdash/migrate
+    newTag: local
