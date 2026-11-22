@@ -28,6 +28,8 @@
     "infra:logs": "cd deploy/compose && docker compose logs -f",
     "k8s:up": "bash scripts/k8s-up.sh",
     "k8s:down": "bash scripts/k8s-down.sh",
+    "k8s:apply": "bash scripts/k8s-apply.sh",
+    "k8s:diff": "bash scripts/k8s-diff.sh",
     "test:int": "vitest run --config ./vitest.config.int.ts",
     "test:int:1": "vitest run --config ./vitest.config.int.ts --shard=1/3",
     "test:int:2": "vitest run --config ./vitest.config.int.ts --shard=2/3",
