@@ -25,7 +25,7 @@ spec:
     spec:
       containers:
         - name: redis
-          image: redis:8-alpine
+          image: docker.io/library/redis:8-alpine
           imagePullPolicy: IfNotPresent
           # The password is a Secret, so the flags are expanded by a shell
           # rather than written into the manifest.

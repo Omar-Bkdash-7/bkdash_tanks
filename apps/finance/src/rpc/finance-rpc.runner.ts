@@ -54,6 +54,7 @@ import {
   FINANCE_SALES_QUEUE,
   FinanceEventsConsumer,
 } from '../events/finance-events.consumer.js';
+import { FINANCE_LEDGER_BINDINGS } from '../events/finance-bindings.js';
 import { MetricsService } from '../metrics/metrics.service.js';
 import { FinanceRpcHandlers } from './finance-rpc.handlers.js';
 import { RatesTransfersRpcHandlers } from './rates-transfers-rpc.handlers.js';
@@ -189,43 +190,7 @@ export class FinanceRpcRunner {
     // M5.7: one consumer per producer (a queue per pair, 12-events.md), so a
     // backlog of payments never delays wages. The topology is asserted once;
     // each consumer gets its own channel so its prefetch is its own.
-    const ledgerBindings = [
-      {
-        consumer: 'finance',
-        producer: 'sales',
-        patterns: [
-          'sales.payment.*',
-          'sales.invoice.confirmed.v1',
-          'sales.invoice.cancelled.v1',
-          'sales.return.confirmed.v1',
-        ],
-      },
-      {
-        consumer: 'finance',
-        producer: 'procurement',
-        patterns: [
-          'procurement.supplier-payment.*',
-          'procurement.purchase-invoice.confirmed.v1',
-          'procurement.purchase-invoice.cancelled.v1',
-        ],
-      },
-      {
-        consumer: 'finance',
-        producer: 'hr',
-        patterns: ['hr.advance.*', 'hr.wage.paid.*'],
-      },
-      {
-        consumer: 'finance',
-        producer: 'production',
-        patterns: ['production.run.*', 'production.fuel-usage.voided.v1'],
-      },
-      {
-        consumer: 'finance',
-        producer: 'inventory',
-        // M5.9.1: the cost inventory put on a run's outputs and on a fuel log.
-        patterns: ['inventory.movements-applied.v1'],
-      },
-    ];
+    const ledgerBindings = FINANCE_LEDGER_BINDINGS;
     const ledgerTargets = [
       { queue: FINANCE_SALES_QUEUE, dlq: FINANCE_SALES_DLQ },
       { queue: FINANCE_PROCUREMENT_QUEUE, dlq: FINANCE_PROCUREMENT_DLQ },

@@ -85,6 +85,20 @@ expect_number() {
   fi
 }
 
+# The balances list is paged and filters by `search`, not by item id (its
+# contract). The first flat object carrying "<field>":"<value>" is the row.
+# `object_with` returns it and `field_of` reads one field from it, so the walk
+# depends on neither the key order nor the page size.
+object_with() {
+  printf '%s' "$1" |
+    grep -o "{[^{}]*\"$2\":\"$3\"[^{}]*}" | head -1 || true
+}
+
+field_of() {
+  printf '%s' "$1" |
+    grep -o "\"$2\":[^,}]*" | head -1 | cut -d: -f2- | tr -d '"' || true
+}
+
 request() {
   local method=$1 path=$2 data=${3:-} key=${4:-}
   local args=(-sS -o "$BODY_FILE" -w '%{http_code}' -X "$method")
@@ -239,14 +253,18 @@ expect_status 200 "complete the run"
 poll_json_field "/v1/production-runs/$RUN_ID" inventoryStatus APPLIED "the production's stock movement"
 
 say "8/14 stock after production: raw 0, product 10 at 100"
-request GET "/v1/stock/balances?itemId=$RAW_ID"
+request GET "/v1/stock/balances?search=$RAW_SKU"
 expect_status 200 "raw balance"
-expect_number "$(json_number "$BODY" onHand)" 0 "the raw material's onHand"
-request GET "/v1/stock/balances?itemId=$PRODUCT_ID"
+RAW_ROW="$(object_with "$BODY" itemId "$RAW_ID")"
+if [ -z "$RAW_ROW" ]; then die "the raw material is not in its balance page — $BODY"; fi
+expect_number "$(field_of "$RAW_ROW" onHand)" 0 "the raw material's onHand"
+request GET "/v1/stock/balances?search=$PRODUCT_SKU"
 expect_status 200 "product balance"
-expect_number "$(json_number "$BODY" onHand)" 10 "the product's onHand"
-expect_number "$(json_number "$BODY" avgCostBase)" 100 "the product's average cost"
-expect_number "$(json_number "$BODY" valueBase)" 1000 "the product's stock value"
+PRODUCT_ROW="$(object_with "$BODY" itemId "$PRODUCT_ID")"
+if [ -z "$PRODUCT_ROW" ]; then die "the product is not in its balance page — $BODY"; fi
+expect_number "$(field_of "$PRODUCT_ROW" onHand)" 10 "the product's onHand"
+expect_number "$(field_of "$PRODUCT_ROW" avgCostBase)" 100 "the product's average cost"
+expect_number "$(field_of "$PRODUCT_ROW" valueBase)" 1000 "the product's stock value"
 
 say "9/14 price list (250 SYP) and the wholesale customer"
 request POST /v1/price-lists \
@@ -320,15 +338,19 @@ expect_number "$(json_string "$BODY" totalBase)" 250 "the return base (fx 1)"
 poll_json_field "/v1/returns/$RETURN_ID" inventoryStatus APPLIED "the return's restock"
 
 say "14/14 the table: stock, receivable and the statement"
-request GET "/v1/stock/balances?itemId=$PRODUCT_ID"
+request GET "/v1/stock/balances?search=$PRODUCT_SKU"
 expect_status 200 "product balance after the return"
-expect_number "$(json_number "$BODY" onHand)" 7 "the product's onHand (10 − 4 + 1)"
-expect_number "$(json_number "$BODY" avgCostBase)" 100 "the product's average cost (a return comes back at cost)"
-expect_number "$(json_number "$BODY" valueBase)" 700 "the product's stock value (7 × 100)"
+PRODUCT_ROW="$(object_with "$BODY" itemId "$PRODUCT_ID")"
+if [ -z "$PRODUCT_ROW" ]; then die "the product is not in its balance page — $BODY"; fi
+expect_number "$(field_of "$PRODUCT_ROW" onHand)" 7 "the product's onHand (10 − 4 + 1)"
+expect_number "$(field_of "$PRODUCT_ROW" avgCostBase)" 100 "the product's average cost (a return comes back at cost)"
+expect_number "$(field_of "$PRODUCT_ROW" valueBase)" 700 "the product's stock value (7 × 100)"
 
-request GET "/v1/stock/balances?itemId=$RAW_ID"
+request GET "/v1/stock/balances?search=$RAW_SKU"
 expect_status 200 "raw balance after production"
-expect_number "$(json_number "$BODY" onHand)" 0 "the raw material's onHand (all consumed)"
+RAW_ROW="$(object_with "$BODY" itemId "$RAW_ID")"
+if [ -z "$RAW_ROW" ]; then die "the raw material is not in its balance page — $BODY"; fi
+expect_number "$(field_of "$RAW_ROW" onHand)" 0 "the raw material's onHand (all consumed)"
 
 request GET "/v1/invoices/$INVOICE_ID"
 expect_status 200 "read the closed invoice"
