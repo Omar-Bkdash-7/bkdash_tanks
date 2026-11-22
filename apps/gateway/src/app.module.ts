@@ -65,6 +65,8 @@ import { ExchangeRateCache } from './finance/exchange-rates.js';
 import { ExchangeRateRunner } from './finance/exchange-rate.runner.js';
 import { RateDeviationInterceptor } from './finance/rate-deviation.interceptor.js';
 import { ReportsController } from './finance/reports.controller.js';
+import { DashboardController } from './dashboard/dashboard.controller.js';
+import { DashboardService } from './dashboard/dashboard.service.js';
 import {
   MemoryReportCache,
   RedisReportCache,
@@ -189,6 +191,8 @@ export class AppModule implements NestModule {
       { provide: DOMAIN_RPC, useExisting: DomainRpcClient },
       { provide: EXCHANGE_RATES, useValue: exchangeRates },
       { provide: REPORT_CACHE, useValue: reportCache },
+      // M5.9.2: the live dashboard, composed from the services that own it.
+      DashboardService,
       {
         provide: RATE_DEVIATION_WARN_PERCENT,
         useValue: options.runtime.rateDeviationWarnPercent,
@@ -258,6 +262,7 @@ export class AppModule implements NestModule {
         FuelUsageController,
         ProductionReportsController,
         ReportsController,
+        DashboardController,
       ],
       providers,
     };

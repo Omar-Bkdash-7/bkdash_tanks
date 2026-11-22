@@ -1,3 +1,4 @@
+import { BadGatewayException } from '@nestjs/common';
 import type { ZodType } from 'zod';
 
 /** One request/reply round trip: the contract schemas guard BOTH sides. */
@@ -6,6 +7,23 @@ export interface DomainRpcCall {
   request: ZodType;
   payload: unknown;
   response: ZodType;
+  /**
+   * How long this call may take; the client's default when omitted. The
+   * dashboard (M5.9.2) gives each service a short one so a slow part cannot
+   * hold the screen.
+   */
+  timeoutMs?: number;
+}
+
+/**
+ * A domain call that missed its deadline. It stays a 502, the client-facing
+ * contract every route already had, but its own class lets the dashboard name
+ * the missing part a timeout instead of a failure (M5.9.2).
+ */
+export class DomainRpcTimeoutException extends BadGatewayException {
+  constructor(message = 'Domain request timed out') {
+    super(message);
+  }
 }
 
 /**

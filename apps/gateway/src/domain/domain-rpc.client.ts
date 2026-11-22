@@ -17,7 +17,11 @@ import {
 import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { DOMAIN_RPC_TRANSPORT, GATEWAY_RABBIT_URL } from '../tokens.js';
-import type { DomainRpcCall, DomainRpcPort } from './domain-rpc.port.js';
+import {
+  DomainRpcTimeoutException,
+  type DomainRpcCall,
+  type DomainRpcPort,
+} from './domain-rpc.port.js';
 
 /**
  * A purchase invoice's create/confirm crosses into inventory
@@ -141,20 +145,25 @@ export class DomainRpcClient
     const payload = options.request.parse(options.payload);
     const correlationId = getCorrelationId();
 
+    const timeoutMs = options.timeoutMs ?? DOMAIN_RPC_TIMEOUT_MS;
     let reply: unknown;
     try {
       reply = await transport.request('', options.queue, payload, {
         ...(correlationId ? { correlationId } : {}),
-        timeoutMs: DOMAIN_RPC_TIMEOUT_MS,
+        timeoutMs,
       });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       this.logger?.warn(
-        {
-          queue: options.queue,
-          err: error instanceof Error ? error.message : String(error),
-        },
+        { queue: options.queue, err: message },
         'gateway.domain.rpc_failed',
       );
+      // The RpcClient rejects a missed reply with that message (rpc-client.ts);
+      // keeping it apart lets the dashboard name a slow service a timeout
+      // instead of lumping it in with a broken one (M5.9.2).
+      if (/timeout/i.test(message)) {
+        throw new DomainRpcTimeoutException();
+      }
       throw new BadGatewayException('Domain request failed');
     }
 
