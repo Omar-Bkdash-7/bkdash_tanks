@@ -14,6 +14,7 @@ export * from './db/next-doc-no.js';
 export * from './permissions.js';
 
 export * from './health/readiness.js';
+export * from './health/shutdown.js';
 export * from './health/health.controller.js';
 export * from './health/health.module.js';
 export * from './health/indicators/postgres.health-indicator.js';

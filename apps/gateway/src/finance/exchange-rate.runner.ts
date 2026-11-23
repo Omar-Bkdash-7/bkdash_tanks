@@ -111,7 +111,7 @@ export class ExchangeRateRunner {
     });
 
     const consumer = new ExchangeRateConsumer(channel, this.cache, this.logger);
-    const consumerTag = await consumer.start();
+    await consumer.start();
 
     this.logger?.info(
       { queue: 'gateway.finance', event: 'finance.exchange-rate.updated.*' },
@@ -120,7 +120,9 @@ export class ExchangeRateRunner {
 
     return {
       stop: async () => {
-        await channel.cancel(consumerTag).catch(() => undefined);
+        // Cancel, then let the event already delivered finish its write
+        // before the channel closes (M6.2).
+        await consumer.stop().catch(() => undefined);
         // A channel killed by the broker never settles its close promise — cap
         // it (the M1.3 transport lesson).
         await Promise.race([

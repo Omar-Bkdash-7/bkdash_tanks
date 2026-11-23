@@ -56,12 +56,20 @@ export class AppModule implements NestModule {
     /** Storage override for the M1.8 rate limiter (tests without a Redis). */
     rateLimitStore?: AuthRateLimitStore;
   }): DynamicModule {
+    const redisUrl = process.env['AUTH_REDIS_URL'];
     const imports: DynamicModule[] = [
       ConfigModule.forRoot({ config: options.config }),
       LoggingModule.forRoot({ logger: options.logger }),
-      // No readiness indicators registered by default
-      // (docs/design/16-libs.md): an app opts in by passing its own here.
-      HealthModule.forRoot(),
+      // Readiness follows the dependencies the pod actually serves from
+      // (M6.2): a stopped database, broker or Redis turns /health/ready into
+      // a 503 — auth cannot mint, verify or limit a login without them.
+      HealthModule.forRoot({
+        ...(options.prismaUrl ? { postgres: options.prismaUrl } : {}),
+        ...(options.auth?.rabbitUrl
+          ? { rabbitmq: options.auth.rabbitUrl }
+          : {}),
+        ...(redisUrl ? { redis: redisUrl } : {}),
+      }),
     ];
     const providers: Provider[] = [AppService];
 
@@ -80,7 +88,6 @@ export class AppModule implements NestModule {
       // mandatory AUTH_REDIS_URL backs it; with neither (a test boot that
       // overrides the OTP store only) the limiter stays OFF — the runner
       // injects it optionally and the flows run unlimited.
-      const redisUrl = process.env['AUTH_REDIS_URL'];
       const rateLimitStore: AuthRateLimitStore | undefined =
         options.rateLimitStore ??
         (redisUrl ? new RedisRateLimitStore({ url: redisUrl }) : undefined);

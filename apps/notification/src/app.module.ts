@@ -232,12 +232,17 @@ export class AppModule implements NestModule {
     /** When set, the app consumes the ephemeral `notification.otp.send`. */
     rabbitUrl?: string;
   }): DynamicModule {
+    const databaseUrl =
+      options.prismaUrl ?? options.notification?.databaseUrl;
     const imports: DynamicModule[] = [
       ConfigModule.forRoot({ config: options.config }),
       LoggingModule.forRoot({ logger: options.logger }),
-      // No readiness indicators registered by default
-      // (docs/design/16-libs.md): an app opts in by passing its own here.
-      HealthModule.forRoot(),
+      // Readiness follows the dependencies the pod actually serves from
+      // (M6.2): a stopped database or broker turns /health/ready into a 503.
+      HealthModule.forRoot({
+        ...(databaseUrl ? { postgres: databaseUrl } : {}),
+        ...(options.rabbitUrl ? { rabbitmq: options.rabbitUrl } : {}),
+      }),
     ];
     const providers: Provider[] = [AppService];
 

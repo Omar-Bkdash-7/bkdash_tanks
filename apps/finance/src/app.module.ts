@@ -40,22 +40,26 @@ export class AppModule implements NestModule {
     /** The `finance.*` queues' broker (absent → no RPC serving). */
     rabbitUrl?: string;
   }): DynamicModule {
+    const prismaUrl = options.prismaUrl ?? process.env['DATABASE_URL'];
+    const rabbitUrl =
+      options.rabbitUrl ?? process.env['FINANCE_RABBITMQ_URL'];
     const imports: DynamicModule[] = [
       ConfigModule.forRoot({ config: options.config }),
       LoggingModule.forRoot({ logger: options.logger }),
-      // No readiness indicators registered by default
-      // (docs/design/16-libs.md): an app opts in by passing its own here.
-      HealthModule.forRoot(),
+      // Readiness follows the dependencies the pod actually serves from
+      // (M6.2): a stopped database or broker turns /health/ready into a 503.
+      HealthModule.forRoot({
+        ...(prismaUrl ? { postgres: prismaUrl } : {}),
+        ...(rabbitUrl ? { rabbitmq: rabbitUrl } : {}),
+      }),
     ];
     const providers: Provider[] = [AppService];
-
-    const prismaUrl = options.prismaUrl ?? process.env['DATABASE_URL'];
     if (prismaUrl) {
       imports.push(PrismaModule.forRoot({ url: prismaUrl }));
       providers.push(
         {
           provide: FINANCE_RPC_RABBIT_URL,
-          useValue: options.rabbitUrl ?? process.env['FINANCE_RABBITMQ_URL'],
+          useValue: rabbitUrl,
         },
         FinanceRpcRunner,
       );

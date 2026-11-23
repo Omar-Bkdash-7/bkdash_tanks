@@ -92,7 +92,7 @@ export class SessionRevocationRunner {
       this.accessTokenTtlSeconds ?? 900,
       this.logger,
     );
-    const consumerTag = await consumer.start();
+    await consumer.start();
 
     this.logger?.info(
       { queue, event: 'auth.session.revoked.*' },
@@ -101,7 +101,9 @@ export class SessionRevocationRunner {
 
     return {
       stop: async () => {
-        await channel.cancel(consumerTag).catch(() => undefined);
+        // Cancel, then let the revocation already delivered finish its write
+        // before the channel closes (M6.2).
+        await consumer.stop().catch(() => undefined);
         // A channel killed by the broker never settles its close promise —
         // cap it (the M1.3 transport lesson, ephemeral.ts).
         await Promise.race([

@@ -226,9 +226,14 @@ export class AppModule implements NestModule {
       imports: [
         ConfigModule.forRoot({ config: options.config }),
         LoggingModule.forRoot({ logger: options.logger }),
-        // No readiness indicators registered — the gateway owns no
-        // database (docs/design/16-libs.md).
-        HealthModule.forRoot(),
+        // No database: the gateway is ready when the broker and the shared
+        // Redis store are reachable (M6.2).
+        HealthModule.forRoot({
+          ...(options.runtime.rabbitUrl
+            ? { rabbitmq: options.runtime.rabbitUrl }
+            : {}),
+          ...(redisUrl ? { redis: redisUrl } : {}),
+        }),
         // The rate limiter: TWO named throttlers (the general one per IP
         // and user, the stricter OTP one on @OtpRoute routes) over the
         // SHARED Redis store, keys `rl:{scope}:{key}` verbatim.

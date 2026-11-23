@@ -1,5 +1,6 @@
 import type { Channel, ConsumeMessage } from 'amqplib';
 import { parseEventEnvelope, type EventEnvelope } from '@bkdash/contracts';
+import { InFlight } from './drain.js';
 import { RETRY_DELAYS_MS, delayQueueName } from './topology.js';
 
 /**
@@ -38,6 +39,8 @@ export abstract class EventConsumer {
   protected readonly dlq: string;
   protected readonly retryDelaysMs: readonly number[];
   protected readonly delayQueues: string[];
+  private consumerTag?: string;
+  private readonly inFlight = new InFlight();
 
   constructor(
     channel: Channel,
@@ -64,17 +67,30 @@ export abstract class EventConsumer {
       this.queue,
       (message) => {
         if (message !== null) {
-          void this.processMessage(message);
+          this.inFlight.add(this.processMessage(message));
         }
       },
       { noAck: false },
     );
+    this.consumerTag = consumerTag;
     return consumerTag;
   }
 
-  /** Cancels the consumer by tag. */
-  async stop(consumerTag: string): Promise<void> {
-    await this.channel.cancel(consumerTag);
+  /**
+   * Cancels the consumer and lets the handlers already delivered finish
+   * (M6.2). A handler cancelled mid-transaction would lose its ack and be
+   * redelivered; a bounded wait keeps a dead dependency from holding the pod
+   * past its termination grace period.
+   */
+  async stop(
+    consumerTag: string | undefined = this.consumerTag,
+    drainTimeoutMs?: number,
+  ): Promise<void> {
+    this.consumerTag = undefined;
+    if (consumerTag !== undefined) {
+      await this.channel.cancel(consumerTag).catch(() => undefined);
+    }
+    await this.inFlight.drain(drainTimeoutMs);
   }
 
   private async processMessage(message: ConsumeMessage): Promise<void> {

@@ -77,6 +77,9 @@ development inbox should do.
       <service>/                       deployment.yaml, service.yaml,
                                        kustomization.yaml (sales adds its three
                                        CronJobs)
+      patches/pod-lifecycle.yaml       the rolling-update budget, the preStop
+                                       and the grace period all nine services
+                                       share (M6.2)
       migrations/                      one Job per schema-owning service
       postgres/                        StatefulSet, Service, and the bootstrap
                                        script as a configMapGenerator source
@@ -223,8 +226,19 @@ before the port-forward (`docker stop bkdash-mailpit`) or the
 `kubectl port-forward` fails to bind and the smoke reads the wrong inbox —
 compose's.
 
+## Shutdown and readiness
+
+Every Deployment takes `maxUnavailable: 0` with `maxSurge: 1`, a 45-second
+`terminationGracePeriodSeconds` and a `preStop` of 5 seconds
+(`base/patches/pod-lifecycle.yaml`). On SIGTERM a service cancels its RabbitMQ
+consumers, lets the handlers already delivered finish (bounded at 5 s), stops
+the outbox worker and only then closes its channels. `/health/ready` runs the
+dependencies that service serves from — PostgreSQL, RabbitMQ, and Redis for the
+gateway and auth — and turns 503 while the pod is draining, so a stopped
+database or broker removes the pod from the Service endpoints. The rollout
+check is `scripts/k6/gateway-read.js` (see the M6.2 verification note).
+
 ## Not here yet
 
-Graceful shutdown and rolling-update budgets are M6.2; HPAs, PDBs and measured
-resource budgets are M6.3; NetworkPolicies and digest pinning are M6.6;
-observability is M6.9.
+HPAs, PDBs and measured resource budgets are M6.3; NetworkPolicies and digest
+pinning are M6.6; observability is M6.9.
