@@ -1,13 +1,15 @@
-# prod-like — replicas and resource budgets for every Deployment (M6.1).
+# prod-like — replicas and resource budgets for every Deployment (M6.1, values
+# measured in M6.3).
 #
-# The base keeps one replica and a 50m/128Mi request so a laptop cluster comes
-# up light. A stage meant to look like production pays for headroom instead:
-# two replicas per service (three for the gateway, the only stateless edge the
-# route points at) and a budget that can absorb one pod restarting.
+# The base keeps one replica and the dev request so a laptop cluster comes up
+# light. A stage meant to look like production pays for headroom instead: two
+# replicas per service (three for the gateway, the only stateless edge the
+# route points at) and a budget sized from the M6.3 measurements rather than
+# round numbers — the walk's per-service peaks, doubled, rounded up.
 #
-# These are deliberate placeholders, not measurements. M6.3 measures real
-# usage under load, replaces them, and records the chosen numbers in an ADR;
-# until then the values are round on purpose so nobody mistakes them for data.
+# The measurement table and the reasoning are in
+# docs/adr/071-m6-hpa-pdb-and-budgets.md; the numbers here are that table
+# applied to a two-replica stage, not a second guess.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,10 +23,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 500m
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -38,11 +40,11 @@ spec:
         - name: notification
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 50m
+              memory: 192Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 300m
+              memory: 384Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -56,11 +58,11 @@ spec:
         - name: gateway
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 200m
+              memory: 192Mi
             limits:
               cpu: "1"
-              memory: 768Mi
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -74,11 +76,11 @@ spec:
         - name: inventory
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 150m
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 800m
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -93,10 +95,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 500m
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -110,11 +112,11 @@ spec:
         - name: production
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 150m
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 600m
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -128,11 +130,11 @@ spec:
         - name: sales
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 200m
+              memory: 224Mi
             limits:
               cpu: "1"
-              memory: 768Mi
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -146,11 +148,11 @@ spec:
         - name: hr
           resources:
             requests:
-              cpu: 100m
-              memory: 256Mi
+              cpu: 150m
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 600m
+              memory: 512Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -165,7 +167,7 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 224Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 500m
+              memory: 512Mi

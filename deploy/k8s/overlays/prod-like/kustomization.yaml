@@ -6,6 +6,7 @@
 # of a fork of the base.
 #
 #   replicas and budgets   patches/replicas-and-limits.yaml
+#   autoscaling, PDBs      autoscaling.yaml (M6.3: measured budgets)
 #   release tags           `images:` below — `kustomize edit set image` (or CI)
 #                          moves one without editing a file
 #   no secrets             the stage's secret store supplies bkdash-db,
@@ -30,6 +31,7 @@ labels:
 
 resources:
   - ../../base
+  - autoscaling.yaml
 
 patches:
   - path: patches/replicas-and-limits.yaml

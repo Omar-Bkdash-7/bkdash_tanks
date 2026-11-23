@@ -87,10 +87,13 @@ development inbox should do.
                                        two gateway replicas, the stage label and
                                        the three development Secrets
     overlays/dev/patches/              the gateway replica patch
+    overlays/dev/autoscaling.yaml      three HPAs and the gateway PDB (M6.3)
     overlays/dev/secrets.example.yaml  the values the dev overlay reads (versioned)
     overlays/dev/secrets.yaml          the generated copy (gitignored)
     overlays/prod-like/                the production shape: release tags, two
-                                       replicas, higher budgets, no secrets
+                                       replicas, measured budgets, no secrets
+    overlays/prod-like/autoscaling.yaml
+                                       three HPAs and a PDB per service (M6.3)
 
 A stage is one directory and three kinds of statement — `images`, `labels`,
 `patches` — on top of the same base. Nothing in `base/` is stage-specific: no
@@ -226,6 +229,20 @@ before the port-forward (`docker stop bkdash-mailpit`) or the
 `kubectl port-forward` fails to bind and the smoke reads the wrong inbox —
 compose's.
 
+## Autoscaling and disruption budgets
+
+`k8s:up` installs metrics-server (v0.9.1, pinned official manifest) because a
+CPU HPA needs the Metrics API; on kind the server also needs
+`--kubelet-insecure-tls`, and the script adds it once. Dev scales the gateway
+2→4 at 70% of its CPU request and keeps its PDB at `minAvailable: 1`; prod-like
+also scales sales and inventory and gives every service a budget. The resource
+requests and limits are measured values, recorded with their measurement table
+in `docs/adr/071-m6-hpa-pdb-and-budgets.md`.
+
+A PDB is consulted by **evictions** (a node drain), not by
+`kubectl delete pod`: the verification note shows the eviction API refusing the
+second pod with `429 TooManyRequests` while the first terminates.
+
 ## Shutdown and readiness
 
 Every Deployment takes `maxUnavailable: 0` with `maxSurge: 1`, a 45-second
@@ -240,5 +257,4 @@ check is `scripts/k6/gateway-read.js` (see the M6.2 verification note).
 
 ## Not here yet
 
-HPAs, PDBs and measured resource budgets are M6.3; NetworkPolicies and digest
-pinning are M6.6; observability is M6.9.
+NetworkPolicies and digest pinning are M6.6; observability is M6.9.

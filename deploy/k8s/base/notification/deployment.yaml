@@ -108,12 +108,15 @@ spec:
               port: http
             periodSeconds: 15
             timeoutSeconds: 3
+          # Measured (M6.3): 2m idle, 8m and 92Mi during the walk (OTP mail
+          # and the staff alert).
           resources:
             requests:
-              cpu: 50m
+              cpu: 25m
               memory: 128Mi
             limits:
-              memory: 512Mi
+              cpu: 150m
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
