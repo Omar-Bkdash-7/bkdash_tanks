@@ -85,6 +85,10 @@ and rate-limit counters are all it holds.
                                        infrastructure pieces, the Gateway API
                                        resources, the schema Jobs and one folder
                                        per service
+      network-policies.yaml            default deny, then the paths the
+                                       platform uses (M6.6)
+      service-accounts.yaml            one account per service, no token
+                                       mounted (M6.6)
       <service>/                       deployment.yaml, service.yaml,
                                        kustomization.yaml (sales adds its three
                                        CronJobs, notification the daily summary,
@@ -106,7 +110,7 @@ and rate-limit counters are all it holds.
     overlays/dev/autoscaling.yaml      three HPAs and the gateway PDB (M6.3)
     overlays/dev/secrets.example.yaml  the values the dev overlay reads (versioned)
     overlays/dev/secrets.yaml          the generated copy (gitignored)
-    overlays/prod-like/                the production shape: release tags, two
+    overlays/prod-like/                the production shape: image digests, two
                                        replicas, measured budgets, no secrets
     overlays/prod-like/autoscaling.yaml
                                        three HPAs and a PDB per service (M6.3)

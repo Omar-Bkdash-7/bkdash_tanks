@@ -32,6 +32,7 @@ spec:
         app.kubernetes.io/name: inventory
         app.kubernetes.io/part-of: bkdash
     spec:
+      serviceAccountName: inventory
       # The runtime image's appuser (Dockerfile: uid/gid 10001).
       securityContext:
         runAsNonRoot: true

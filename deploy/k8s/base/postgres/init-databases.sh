@@ -57,6 +57,12 @@ create_database() {
         WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$db_name')\gexec
 
         GRANT ALL PRIVILEGES ON DATABASE $db_name TO $db_user;
+
+        -- M6.6: PostgreSQL grants CONNECT to PUBLIC by default, so a role of
+        -- one service could open a session on another service's database.
+        -- The owner keeps CONNECT; everyone else needs an explicit grant.
+        REVOKE CONNECT ON DATABASE $db_name FROM PUBLIC;
+        GRANT CONNECT ON DATABASE $db_name TO $db_user;
 EOSQL
 }
 

@@ -15,10 +15,12 @@
 #
 #   kubectl kustomize deploy/k8s/overlays/prod-like
 #
-# The tag `1.0.0` is a placeholder for the release the image workflow publishes
-# (`ghcr.io/<owner>/bkdash-<service>:sha-<commit>`); a deployment step rewrites
-# it with `kustomize edit set image`, which is exactly the property M6.1 asks
-# for — a stage's image moves without touching the other stage or the base.
+# Images are pinned by DIGEST, not by tag (M6.6): a tag is mutable, so
+# `:1.0.0` today and a different `:1.0.0` tomorrow are the same manifest with two
+# different runtimes. The digest below is the placeholder the release workflow
+# replaces — `kustomize edit set image bkdash/auth=bkdash/auth@sha256:<published>`
+# — because the real digests exist only once the images are built. A stage's
+# image therefore moves without touching the other stage or the base (M6.1).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -38,22 +40,22 @@ patches:
 
 images:
   - name: bkdash/auth
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/notification
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/gateway
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/inventory
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/procurement
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/production
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/sales
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/hr
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/finance
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: bkdash/migrate
-    newTag: "1.0.0"
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
