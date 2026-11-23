@@ -21,6 +21,7 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  type EventConsumer,
   MessagingSupervisor,
   RpcServer,
   setupTopology,
@@ -101,6 +102,7 @@ export class InventoryRpcRunner {
       this.logger?.error({ err: err.message }, 'inventory.rpc.channel_error');
     });
     const consumerTags: string[] = [];
+    const eventConsumers: EventConsumer[] = [];
 
     const outbox = new OutboxService();
     const items = new ItemsRpcHandlers(
@@ -181,19 +183,22 @@ export class InventoryRpcRunner {
       engine,
       outbox,
     });
-    consumerTags.push(await purchaseConsumer.start());
+    eventConsumers.push(purchaseConsumer);
+    await purchaseConsumer.start();
     const productionConsumer = new ProductionRunConsumer(channel, {
       client: this.prisma,
       engine,
       outbox,
     });
-    consumerTags.push(await productionConsumer.start());
+    eventConsumers.push(productionConsumer);
+    await productionConsumer.start();
     const salesConsumer = new SalesConsumer(channel, {
       client: this.prisma,
       outbox,
       engine,
     });
-    consumerTags.push(await salesConsumer.start());
+    eventConsumers.push(salesConsumer);
+    await salesConsumer.start();
     const publisher = new EventPublisher({ channel: eventsChannel });
     const outboxWorker = new OutboxWorker({
       client: this.prisma,
@@ -217,10 +222,15 @@ export class InventoryRpcRunner {
 
     return {
       stop: async () => {
-        await outboxWorker.stop().catch(() => undefined);
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        // Cancel first, then let the requests and the events already
+        // delivered finish their transactions — before the outbox stops and
+        // the channels close (M6.2).
+        await server.drain().catch(() => undefined);
+        await Promise.all(eventConsumers.map((consumer) => consumer.stop()));
+        await outboxWorker.stop().catch(() => undefined);
         // A channel killed by the broker (e.g. a 404) never settles its close
         // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
         await Promise.race([

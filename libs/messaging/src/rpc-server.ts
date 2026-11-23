@@ -1,4 +1,5 @@
 import type { Channel, ConsumeMessage } from 'amqplib';
+import { InFlight } from './drain.js';
 
 /**
  * RPC server helper (docs/design/16-libs.md): consumes a request queue,
@@ -13,6 +14,7 @@ import type { Channel, ConsumeMessage } from 'amqplib';
  */
 export class RpcServer {
   private readonly channel: Channel;
+  private readonly inFlight = new InFlight();
 
   constructor(channel: Channel) {
     this.channel = channel;
@@ -37,7 +39,7 @@ export class RpcServer {
       queue,
       (message) => {
         if (message !== null) {
-          void this.processRequest(message, handler);
+          this.inFlight.add(this.processRequest(message, handler));
         }
       },
       { noAck: false },
@@ -49,6 +51,15 @@ export class RpcServer {
   /** Cancels the consumer by tag. */
   async stop(consumerTag: string): Promise<void> {
     await this.channel.cancel(consumerTag);
+  }
+
+  /**
+   * Waits for the requests already delivered to finish (M6.2), bounded: a
+   * write cut off between the transaction and the reply is retried by the
+   * caller, so a stuck handler must not outlive the grace period.
+   */
+  async drain(timeoutMs?: number): Promise<void> {
+    await this.inFlight.drain(timeoutMs);
   }
 
   private async processRequest<Req, Res>(

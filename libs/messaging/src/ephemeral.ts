@@ -1,4 +1,5 @@
 import type { Channel, ConsumeMessage, Options } from 'amqplib';
+import { InFlight } from './drain.js';
 
 /**
  * The transport of the catalog's one ephemeral command
@@ -100,6 +101,7 @@ export abstract class EphemeralCommandConsumer<T> {
   protected readonly channel: Channel;
   protected readonly queue: string;
   private consumerTag: string | null = null;
+  private readonly inFlight = new InFlight();
 
   constructor(channel: Channel, queue: string) {
     this.channel = channel;
@@ -132,7 +134,7 @@ export abstract class EphemeralCommandConsumer<T> {
       this.queue,
       (message) => {
         if (message) {
-          void this.processMessage(message);
+          this.inFlight.add(this.processMessage(message));
         }
       },
       // Manual ack mode.
@@ -142,11 +144,18 @@ export abstract class EphemeralCommandConsumer<T> {
     return this.consumerTag;
   }
 
-  /** Cancels the registration made by {@link start}. */
-  async stop(): Promise<void> {
-    if (this.consumerTag) {
-      await this.channel.cancel(this.consumerTag);
+  /**
+   * Cancels the registration made by {@link start} and lets an in-flight
+   * command finish (M6.2): an OTP already being delivered must not be cut
+   * mid-send, and a stuck handler is bounded by the grace period.
+   */
+  async stop(drainTimeoutMs?: number): Promise<void> {
+    const consumerTag = this.consumerTag;
+    this.consumerTag = null;
+    if (consumerTag) {
+      await this.channel.cancel(consumerTag).catch(() => undefined);
     }
+    await this.inFlight.drain(drainTimeoutMs);
   }
 
   /**

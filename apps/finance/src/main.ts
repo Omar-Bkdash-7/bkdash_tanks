@@ -17,6 +17,10 @@ async function bootstrap(): Promise<void> {
     { logger: new PinoLoggerService(logger) },
   );
   app.useGlobalFilters(new AllExceptionsFilter(logger));
+  // Clean shutdown: SIGTERM cancels the finance consumers, drains the
+  // in-flight handlers and the outbox worker, then closes the broker and the
+  // database (M6.2).
+  app.enableShutdownHooks();
   await app.listen(config.port);
 }
 

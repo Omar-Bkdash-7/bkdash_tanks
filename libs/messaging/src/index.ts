@@ -14,6 +14,7 @@ export {
   type TopologyQueue,
 } from './topology.js';
 export { EventConsumer, PoisonMessageError } from './consumer.js';
+export { DEFAULT_DRAIN_MS, InFlight } from './drain.js';
 export {
   EphemeralCommandConsumer,
   assertEphemeralQueue,

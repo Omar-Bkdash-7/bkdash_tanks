@@ -90,6 +90,28 @@ describe('EventConsumer', () => {
 
       expect(channel.cancel).toHaveBeenCalledWith('test-consumer-tag');
     });
+
+    it('lets an in-flight handler finish before it resolves (M6.2)', async () => {
+      await consumer.start();
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      consumer.handleEnvelopeMock.mockImplementation(async () => {
+        await gate;
+      });
+      const message = createMockMessage(JSON.stringify(validEnvelope));
+
+      consumeCallback(message);
+      const stopped = consumer.stop();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(channel.ack).not.toHaveBeenCalled();
+
+      release();
+      await stopped;
+
+      expect(channel.ack).toHaveBeenCalledWith(message);
+    });
   });
 
   describe('message processing', () => {

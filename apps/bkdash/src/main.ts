@@ -17,6 +17,8 @@ async function bootstrap(): Promise<void> {
     { logger: new PinoLoggerService(logger) },
   );
   app.useGlobalFilters(new AllExceptionsFilter(logger));
+  // The generated services keep this: SIGTERM gets a clean close (M6.2).
+  app.enableShutdownHooks();
   await app.listen(config.port);
 }
 

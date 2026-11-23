@@ -24,6 +24,7 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  type EventConsumer,
   MessagingSupervisor,
   RpcClient,
   RpcServer,
@@ -110,6 +111,7 @@ export class ProcurementRpcRunner {
       this.logger?.error({ err: err.message }, 'procurement.rpc.channel_error');
     });
     const consumerTags: string[] = [];
+    const eventConsumers: EventConsumer[] = [];
 
     const outbox = new OutboxService();
     const rpcClient = new RpcClient(channel);
@@ -204,7 +206,8 @@ export class ProcurementRpcRunner {
     const movementsConsumer = new InventoryMovementsConsumer(channel, {
       client: this.prisma,
     });
-    consumerTags.push(await movementsConsumer.start());
+    eventConsumers.push(movementsConsumer);
+    await movementsConsumer.start();
     const publisher = new EventPublisher({ channel: eventsChannel });
     const outboxWorker = new OutboxWorker({
       client: this.prisma,
@@ -254,11 +257,16 @@ export class ProcurementRpcRunner {
         if (reconcileTimer !== undefined) {
           clearInterval(reconcileTimer);
         }
-        await outboxWorker.stop().catch(() => undefined);
-        await rpcClient.stop().catch(() => undefined);
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        // Cancel first, then let the requests and the events already
+        // delivered finish their transactions — before the outbox stops and
+        // the channels close (M6.2).
+        await server.drain().catch(() => undefined);
+        await Promise.all(eventConsumers.map((consumer) => consumer.stop()));
+        await outboxWorker.stop().catch(() => undefined);
+        await rpcClient.stop().catch(() => undefined);
         // A channel killed by the broker never settles its close promise —
         // cap it (the M1.3 transport lesson).
         await Promise.race([

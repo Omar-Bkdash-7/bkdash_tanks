@@ -1,0 +1,200 @@
+# M6.2 — the pod lifecycle every application service shares.
+#
+# One patch instead of the same eleven lines in nine Deployments; kustomize
+# merges containers by name, so the preStop lands on the existing container.
+#
+# - `maxUnavailable: 0`: a rolling update starts the replacement and waits
+#   for its readiness before the old pod is removed, so a one-replica service
+#   never has a gap (with `maxSurge: 1` the two overlap briefly).
+# - `terminationGracePeriodSeconds: 45`: 5 s of preStop plus enough room for
+#   the broker drain (a cancelled consumer gets 5 s, the outbox transaction up
+#   to 30 s) and the connection close, inside the 30 s Kubernetes default
+#   would cut. The app's own drains are bounded, so this is a ceiling, not a
+#   wait.
+# - `preStop: sleep 5`: SIGTERM and the endpoint removal race each other;
+#   sleeping first lets kube-proxy and the Gateway API stop sending new
+#   requests before the process stops accepting them. The app is still ready
+#   during the sleep (its readiness turns 503 only on SIGTERM), which is what
+#   makes the drain observable rather than a guess.
+#
+# `startupProbe` (already in each Deployment) stays the slow-boot gate; this
+# patch only covers shutdown.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: auth
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: notification
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: gateway
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: inventory
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: procurement
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: procurement
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: production
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: production
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sales
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: sales
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hr
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: hr
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: finance
+          lifecycle:
+            preStop:
+              exec:
+                command: ['sh', '-c', 'sleep 5']

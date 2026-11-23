@@ -47,6 +47,7 @@ import {
 } from '@bkdash/contracts';
 import {
   EventPublisher,
+  type EventConsumer,
   MessagingSupervisor,
   RpcClient,
   RpcServer,
@@ -177,6 +178,7 @@ export class SalesRpcRunner {
       this.logger?.error({ err: err.message }, 'sales.rpc.channel_error');
     });
     const consumerTags: string[] = [];
+    const eventConsumers: EventConsumer[] = [];
 
     const rpcClient = new RpcClient(channel);
     await rpcClient.start();
@@ -322,8 +324,10 @@ export class SalesRpcRunner {
     const authEvents = new AuthEventsConsumer(channel, {
       client: this.prisma,
     });
-    consumerTags.push(await inventoryEvents.start());
-    consumerTags.push(await authEvents.start());
+    eventConsumers.push(inventoryEvents);
+    await inventoryEvents.start();
+    eventConsumers.push(authEvents);
+    await authEvents.start();
 
     const publisher = new EventPublisher({ channel: eventsChannel });
     const outboxWorker = new OutboxWorker({
@@ -354,6 +358,11 @@ export class SalesRpcRunner {
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        // Cancel first, then let the requests and the events already
+        // delivered finish their transactions — before the outbox stops and
+        // the channels close (M6.2).
+        await server.drain().catch(() => undefined);
+        await Promise.all(eventConsumers.map((consumer) => consumer.stop()));
         await outboxWorker.stop().catch(() => undefined);
         await rpcClient.stop().catch(() => undefined);
         // A channel killed by the broker never settles its close promise —

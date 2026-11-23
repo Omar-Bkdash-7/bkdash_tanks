@@ -200,7 +200,7 @@ export class FinanceRpcRunner {
     ];
     const ledgerConsumers: Array<{
       channel: Awaited<ReturnType<typeof connection.createChannel>>;
-      tag: string;
+      consumer: FinanceEventsConsumer;
     }> = [];
     for (const [index, target] of ledgerTargets.entries()) {
       const ledgerChannel = await connection.createChannel();
@@ -220,10 +220,8 @@ export class FinanceRpcRunner {
         baseCurrency,
         ...(this.logger ? { logger: this.logger } : {}),
       });
-      ledgerConsumers.push({
-        channel: ledgerChannel,
-        tag: await ledger.start(),
-      });
+      ledgerConsumers.push({ channel: ledgerChannel, consumer: ledger });
+      await ledger.start();
     }
 
     this.logger?.info(
@@ -241,9 +239,15 @@ export class FinanceRpcRunner {
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        // Cancel first, then let the requests and the ledger events already
+        // delivered finish their transactions — before the outbox stops and
+        // the channels close (M6.2).
+        await server.drain().catch(() => undefined);
+        for (const ledger of ledgerConsumers) {
+          await ledger.consumer.stop().catch(() => undefined);
+        }
         await outboxWorker.stop().catch(() => undefined);
         for (const ledger of ledgerConsumers) {
-          await ledger.channel.cancel(ledger.tag).catch(() => undefined);
           await Promise.race([
             ledger.channel.close().catch(() => undefined),
             new Promise<void>((resolve) => setTimeout(resolve, 1_000)),

@@ -252,10 +252,14 @@ export class AuthRpcRunner {
 
     return {
       stop: async () => {
-        await outboxWorker.stop().catch(() => undefined);
         for (const tag of consumerTags) {
           await channel.cancel(tag).catch(() => undefined);
         }
+        // Cancel first, then let the requests already delivered finish their
+        // transactions — before the outbox stops and the channels close
+        // (M6.2).
+        await server.drain().catch(() => undefined);
+        await outboxWorker.stop().catch(() => undefined);
         // A channel killed by the broker (e.g. a 404) never settles its close
         // promise — cap it (the M1.3 transport lesson, ephemeral.ts).
         await Promise.race([

@@ -219,7 +219,7 @@ if kubectl -n "$NAMESPACE" get deployment/auth >/dev/null 2>&1; then
   apps_were_running=1
 fi
 
-bash "$ROOT_DIR/scripts/k8s-apply.sh" -- dev
+bash "$ROOT_DIR/scripts/k8s-apply.sh" dev
 
 # --- 6. the rebuilt images -------------------------------------------------
 # A Deployment's pod template still names `:local`; rebuilding the tag does not

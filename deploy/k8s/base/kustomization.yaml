@@ -32,6 +32,12 @@ labels:
       app.kubernetes.io/part-of: bkdash
     includeSelectors: false
 
+# The pod lifecycle every application service shares (M6.2): a zero-downtime
+# rolling update, a preStop that lets the endpoints converge, and a grace
+# period longer than the app's own drain. One file instead of nine copies.
+patches:
+  - path: patches/pod-lifecycle.yaml
+
 resources:
   - namespace.yaml
   - postgres
