@@ -1,32 +1,24 @@
-# The HTTPRoute of the platform (M1.12.2): everything arriving at the
-# Gateway is forwarded to the gateway Service of M1.12.1 (ClusterIP, port 80
-# → the pods' 3000). No hostname restriction and no path match: the gateway
-# app is the single backend of this development platform, and its routes
-# (`/v1/auth/*`, `/v1/users/*`, `/docs`, the health probes) are the
-# gateway's own business — the same rule the compose stack applies when it
-# publishes the whole container port.
+# The HTTPRoute of the platform (M1.12.2; split into read/write in M6.7).
 #
-# M4.12 brings the whole sales surface (`/v1/customers`, `/v1/price-lists`,
-# `/v1/orders`, `/v1/invoices`, `/v1/payments`, `/v1/returns`) and the customer
-# app (`/v1/me/*`) online WITHOUT changing a rule here, and that is deliberate:
-# a rule per domain would move the routing table into two places and require an
-# edit every milestone, while the gateway already refuses or serves each path
-# itself. What M4.12 did need was a gateway image built from the same source as
-# the routes — proven through this route (401 from `/v1/returns`, the sales paths
-# in `/docs-json`), not around it.
+# Everything arriving at the Gateway is forwarded to the `gateway` Service
+# (ClusterIP, port 80 → the pods' 3000). The gateway app is the single backend
+# and its routes (`/v1/auth/*`, `/v1/users/*`, `/docs`, the health probes) are
+# its own business — the rule M4.12 and M5.10 relied on to add whole surfaces
+# without touching this file.
 #
-# M5.10 adds the people-and-money surface (`/v1/workers`, `/v1/attendance`,
-# `/v1/wage-adjustments`, `/v1/payroll`, `/v1/accounts`,
-# `/v1/expense-categories`, `/v1/expenses`, `/v1/transfers`, `/v1/reports/*`,
-# `/v1/dashboard`) and again needs no rule here: the gateway serves or refuses
-# each path itself, and the manifests of hr and finance in this base are what
-# the migration Jobs and the Deployments carry. The route was proven through
-# this address (401 from `/v1/payroll`, the new paths in `/docs-json`), not
-# around it.
+# M6.7 splits the rules by method, and the split is the whole retry design:
+#   read   GET and HEAD   gets a retry policy (policies.yaml targets this rule
+#                         by name), because a repeated read is safe.
+#   write  everything else, POST included   has no retry policy at all, so a
+#                         failed write is returned to the client, never
+#                         replayed by the proxy. Envoy has no "retry unless the
+#                         method is POST" knob; this is the honest expression of
+#                         the rule.
 #
-# With two gateway replicas (overlays/dev), Envoy load-balances across
-# them — which is what the M1.12.2 verify item ("deleting one gateway pod
-# does not interrupt service") exercises.
+# Both rules set the security headers the platform always wants (HSTS,
+# nosniff, frame denial, no referrer). The route attaches to both listeners:
+# the HTTPS one serves the API, the HTTP one keeps `localhost:8080` working for
+# the scripts; the local name is redirected by httproute-redirect.yaml.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -36,11 +28,52 @@ metadata:
 spec:
   parentRefs:
     - name: bkdash
+      sectionName: http
+    - name: bkdash
+      sectionName: https
   rules:
-    - matches:
+    - name: read
+      matches:
+        - method: GET
+          path:
+            type: PathPrefix
+            value: /
+        - method: HEAD
+          path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - name: Strict-Transport-Security
+                value: "max-age=31536000; includeSubDomains"
+              - name: X-Content-Type-Options
+                value: "nosniff"
+              - name: X-Frame-Options
+                value: "DENY"
+              - name: Referrer-Policy
+                value: "no-referrer"
+      backendRefs:
+        - name: gateway
+          port: 80
+    - name: write
+      matches:
         - path:
             type: PathPrefix
             value: /
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - name: Strict-Transport-Security
+                value: "max-age=31536000; includeSubDomains"
+              - name: X-Content-Type-Options
+                value: "nosniff"
+              - name: X-Frame-Options
+                value: "DENY"
+              - name: Referrer-Policy
+                value: "no-referrer"
       backendRefs:
         - name: gateway
           port: 80

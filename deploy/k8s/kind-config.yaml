@@ -30,6 +30,12 @@ nodes:
       - containerPort: 80
         hostPort: 8080
         protocol: TCP
+      # HTTPS (M6.7): the Gateway's TLS listener pins node port 8443, and this
+      # mapping publishes it on the laptop, so https://bkdash.localtest.me:8443
+      # reaches Envoy.
+      - containerPort: 8443
+        hostPort: 8443
+        protocol: TCP
 kubeadmConfigPatches:
   - |
     apiVersion: kubeadm.k8s.io/v1beta4
