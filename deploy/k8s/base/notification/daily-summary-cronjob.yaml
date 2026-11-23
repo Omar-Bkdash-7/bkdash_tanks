@@ -1,0 +1,111 @@
+# notification — the owner's daily summary (M6.4), every morning at 07:00.
+#
+# The job reads the two databases that own the facts — sales for today's
+# confirmed invoices and the overdue receivables, inventory for balances below
+# `items.min_stock_level` — and sends one message through the Mailpit the
+# notification service uses. It runs in the notification image because that is
+# the image that already owns SMTP; it never goes through the gateway, so no
+# token is needed and the Job's exit code is the result.
+#
+# The recipient is the bootstrap ADMIN's address from bkdash-auth: the owner is
+# the person the platform was seeded for, and the Secret is already the place
+# that address lives.
+#
+# A failure here is visible as a failed Job rather than as a missing email:
+# `backoffLimit: 1` retries once, then the Job stays Failed for the history.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: notification-daily-summary
+  labels:
+    app.kubernetes.io/name: notification-daily-summary
+    app.kubernetes.io/component: summary
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "0 7 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: notification-daily-summary
+        app.kubernetes.io/component: summary
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: notification-daily-summary
+            app.kubernetes.io/component: summary
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: summary
+              image: bkdash/notification
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/daily-summary.mjs
+              env:
+                - name: SALES_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_USER
+                - name: SALES_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_PASSWORD
+                - name: SALES_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_NAME
+                - name: INVENTORY_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_USER
+                - name: INVENTORY_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_PASSWORD
+                - name: INVENTORY_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_NAME
+                - name: SALES_DATABASE_URL
+                  value: "postgresql://$(SALES_DB_USER):$(SALES_DB_PASSWORD)@postgres:5432/$(SALES_DB_NAME)"
+                - name: INVENTORY_DATABASE_URL
+                  value: "postgresql://$(INVENTORY_DB_USER):$(INVENTORY_DB_PASSWORD)@postgres:5432/$(INVENTORY_DB_NAME)"
+                # --- SMTP: the Mailpit Service of this namespace ---
+                - name: NOTIFICATION_SMTP_HOST
+                  value: "mailpit"
+                - name: NOTIFICATION_SMTP_PORT
+                  value: "1025"
+                - name: NOTIFICATION_SMTP_FROM
+                  value: "no-reply@bkdash.local"
+                - name: OWNER_EMAIL
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-auth
+                      key: BOOTSTRAP_ADMIN_EMAIL
+                - name: BASE_CURRENCY
+                  value: "SYP"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 256Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }

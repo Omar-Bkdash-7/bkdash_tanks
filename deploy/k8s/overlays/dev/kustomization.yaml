@@ -4,8 +4,9 @@
 #
 #   images       the `:local` tags scripts/k8s-up.sh builds and loads into the
 #                node with `kind load docker-image`; nothing is pulled.
-#   patches      two gateway replicas (M1.12.2: delete one pod, keep serving).
-#   autoscaling  the three HPAs and the gateway PDB (M6.3).
+#   autoscaling  the three HPAs and the gateway PDB (M6.3). The gateway's
+#                two replicas come from its HPA (minReplicas 2), not from a
+#                replica patch: one owner for the count.
 #   labels       the stage marker every object carries.
 #   secrets.yaml the three development Secrets (gitignored, generated from
 #                secrets.example.yaml on the first `npm run k8s:up`).
@@ -33,9 +34,6 @@ resources:
   - ../../base
   - secrets.yaml
   - autoscaling.yaml
-
-patches:
-  - path: patches/gateway-replicas.yaml
 
 images:
   - name: bkdash/auth

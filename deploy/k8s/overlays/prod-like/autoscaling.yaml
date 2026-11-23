@@ -14,7 +14,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: gateway
-  minReplicas: 2
+  # Three is this stage's floor for the edge; the HPA owns the count.
+  minReplicas: 3
   maxReplicas: 6
   metrics:
     - type: Resource

@@ -13,7 +13,8 @@ metadata:
     app.kubernetes.io/name: gateway
     app.kubernetes.io/part-of: bkdash
 spec:
-  replicas: 1
+  # No fixed replica count: the stage's HPA owns it (M6.3). Writing one here
+  # would reset the autoscaler's count on every apply.
   selector:
     matchLabels:
       app.kubernetes.io/name: gateway

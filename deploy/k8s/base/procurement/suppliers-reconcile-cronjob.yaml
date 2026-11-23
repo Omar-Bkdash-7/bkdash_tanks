@@ -1,0 +1,76 @@
+# procurement — the supplier `paidAmount` reconciliation (M6.4, 08-sales rule 8
+# applied to the purchasing side).
+#
+# `procurement.suppliers.reconcile` repairs the cached `paid_amount` /
+# `payment_status` of supplier invoices from their ACTIVE allocations, the way
+# `sales.invoices.reconcile` repairs the customer side. It is idempotent: a
+# second run reports zero repairs. Same transport as the sales jobs
+# (scripts/ops/rpc-call.mjs over the procurement queue), same exit code
+# contract (0 ok, 1 refused, 2 no answer).
+#
+# Hourly at :27 — the sales sweep is at :17, so the two do not start together
+# even though they touch different databases.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: procurement-suppliers-reconcile
+  labels:
+    app.kubernetes.io/name: procurement-suppliers-reconcile
+    app.kubernetes.io/component: reconcile
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "27 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: procurement-suppliers-reconcile
+        app.kubernetes.io/component: reconcile
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: procurement-suppliers-reconcile
+            app.kubernetes.io/component: reconcile
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconcile
+              image: bkdash/procurement
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/rpc-call.mjs
+                - procurement.suppliers.reconcile
+                - '{}'
+              env:
+                - name: RABBITMQ_DEFAULT_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_USER
+                - name: RABBITMQ_DEFAULT_PASS
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_PASS
+                - name: RPC_RABBITMQ_URL
+                  value: "amqp://$(RABBITMQ_DEFAULT_USER):$(RABBITMQ_DEFAULT_PASS)@rabbitmq:5672"
+                - name: RPC_TIMEOUT_MS
+                  value: "30000"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 256Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
