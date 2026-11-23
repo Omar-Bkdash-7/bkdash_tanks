@@ -19,6 +19,8 @@ resources:
   # The backup volume and daily dump (M6.5).
   - backup-pvc.yaml
   - postgres-backup-cronjob.yaml
+  # The CONNECT grants that keep each database to its own role (M6.6).
+  - grants-job.yaml
 
 generatorOptions:
   disableNameSuffixHash: true

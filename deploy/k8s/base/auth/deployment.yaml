@@ -30,6 +30,7 @@ spec:
         app.kubernetes.io/name: auth
         app.kubernetes.io/part-of: bkdash
     spec:
+      serviceAccountName: auth
       # The runtime image's appuser (Dockerfile: uid/gid 10001).
       securityContext:
         runAsNonRoot: true

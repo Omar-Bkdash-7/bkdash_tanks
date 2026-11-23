@@ -24,6 +24,7 @@ spec:
         app.kubernetes.io/name: notification
         app.kubernetes.io/part-of: bkdash
     spec:
+      serviceAccountName: notification
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

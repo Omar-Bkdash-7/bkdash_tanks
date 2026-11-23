@@ -48,6 +48,12 @@ psql -h "$PGHOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
   -c "DROP DATABASE IF EXISTS \"$INTO\""
 psql -h "$PGHOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE \"$INTO\" OWNER \"$role\""
+# The restored copy gets the same isolation as the databases it came from
+# (M6.6): CONNECT for the owning role only.
+psql -h "$PGHOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -c "REVOKE CONNECT ON DATABASE \"$INTO\" FROM PUBLIC"
+psql -h "$PGHOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -c "GRANT CONNECT ON DATABASE \"$INTO\" TO \"$role\""
 
 pg_restore -h "$PGHOST" -U postgres -d "$INTO" "$dump"
 

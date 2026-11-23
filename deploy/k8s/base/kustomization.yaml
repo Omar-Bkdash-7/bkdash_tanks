@@ -40,6 +40,9 @@ patches:
 
 resources:
   - namespace.yaml
+  # The isolation rules and the accounts the pods run as (M6.6).
+  - service-accounts.yaml
+  - network-policies.yaml
   - postgres
   - redis
   - rabbitmq

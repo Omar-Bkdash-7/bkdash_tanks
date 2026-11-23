@@ -116,14 +116,16 @@ if [ "$rendered_count" != "$split_count" ]; then
 fi
 
 if grep -q '^kind: Job$' "$jobs_file"; then
-  echo "== applying the migration jobs"
+  echo "== applying the preparation jobs"
+  # The pre-rollout Jobs: the schema migrations and the database grants (M6.6)
+  # that must be in place before a Deployment can serve.
   kubectl -n "$NAMESPACE" delete job \
-    --selector=app.kubernetes.io/component=migrate --ignore-not-found
+    --selector='app.kubernetes.io/component in (migrate,grants)' --ignore-not-found
   kubectl apply -f "$jobs_file"
 
-  echo "== waiting for the migration jobs (timeout $JOB_TIMEOUT)"
+  echo "== waiting for the preparation jobs (timeout $JOB_TIMEOUT)"
   kubectl -n "$NAMESPACE" wait --for=condition=complete \
-    --selector=app.kubernetes.io/component=migrate \
+    --selector='app.kubernetes.io/component in (migrate,grants)' \
     job --timeout "$JOB_TIMEOUT"
 else
   echo "== the overlay renders no migration jobs"

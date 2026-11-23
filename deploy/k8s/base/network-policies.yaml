@@ -1,0 +1,306 @@
+# Network policies (M6.6) — default deny, then the paths the platform needs.
+#
+# Threat model this answers: a compromised or misconfigured pod should not be
+# able to reach a service's HTTP port, the broker's management API, or SMTP,
+# and nothing should reach the internet. Every rule below is a path some
+# component actually uses; anything absent is denied.
+#
+# What NetworkPolicy cannot express: "this service may reach only its own
+# database". PostgreSQL is one pod and one port, so the network sees one
+# destination. Database isolation is the credential layer — each service has
+# its own role and password and no grant on another service's database — and
+# the M6.6 verification proves it by connecting from an hr pod as the hr role.
+#
+# The Gateway API data plane lives in `envoy-gateway-system`, so the ingress to
+# `gateway` names that namespace; everything else is namespace-local.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  # Every pod in the namespace, both directions, until a policy allows more.
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# The Envoy proxy is the only thing allowed to reach the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+# The gateway is the only client of the services' HTTP port. Selecting every
+# pod and relying on the port is deliberate: a service pod answers on 3000 and
+# nothing else, and the ingress side of each service is already restricted to
+# the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-to-services
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+# Services answer the gateway and nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-services-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - auth
+          - notification
+          - inventory
+          - procurement
+          - production
+          - sales
+          - hr
+          - finance
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+# The three stores every service talks to: PostgreSQL, Redis and the broker's
+# AMQP port. This is the egress side; the ingress side is the next policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-app-egress-stores
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rabbitmq
+      ports:
+        - protocol: TCP
+          port: 5672
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-stores-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - postgres
+          - redis
+          - rabbitmq
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 5672
+---
+# SMTP: notification sends the owner's summary, and the summary CronJob sends
+# the daily email. Nothing else speaks to Mailpit.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smtp-notification
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: notification
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mailpit
+      ports:
+        - protocol: TCP
+          port: 1025
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-smtp-summary
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: summary
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mailpit
+      ports:
+        - protocol: TCP
+          port: 1025
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-mailpit-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mailpit
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: notification
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: summary
+      ports:
+        - protocol: TCP
+          port: 1025
+---
+# The broker's management API is a control surface, not an application endpoint:
+# only the definitions export (M6.5) may reach it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-rabbitmq-management
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: backup
+      ports:
+        - protocol: TCP
+          port: 15672
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-rabbitmq-definitions-egress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: backup
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rabbitmq
+      ports:
+        - protocol: TCP
+          port: 15672

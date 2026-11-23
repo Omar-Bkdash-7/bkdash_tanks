@@ -24,6 +24,14 @@ spec:
         app.kubernetes.io/name: hr
         app.kubernetes.io/part-of: bkdash
     spec:
+      serviceAccountName: hr
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: hr
           # The kustomization pins the tag; the cluster's registry decides
@@ -112,3 +120,16 @@ spec:
             limits:
               cpu: 300m
               memory: 384Mi
+          # Strict (M6.6): no privilege escalation, no capabilities, and a
+          # read-only root filesystem — the image writes nowhere but /tmp.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
