@@ -267,6 +267,16 @@ answers.
     # which fetches the OTP code from Mailpit's API on localhost:8025
     kubectl -n bkdash port-forward svc/mailpit 8025:8025
 
+The chaos drill (M6.8) runs a mixed load while it deletes pods and restarts
+PostgreSQL, then checks the invariants from SQL:
+
+    kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
+    npm run chaos                       # three rounds, the milestone's walk
+    npm run chaos -- --rounds=1 --load=45 --no-chaos   # a quick round
+
+`docs/runbooks/chaos.md` explains each fault, each invariant and what a break
+means. It deletes pods on purpose: a dev cluster only.
+
 To watch the two-replica property directly, delete a gateway pod while
 curling — the Service and Envoy route around it:
 
