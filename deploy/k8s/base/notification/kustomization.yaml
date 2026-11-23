@@ -4,3 +4,5 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
+  # The owner's daily email (M6.4): the image that owns SMTP sends it.
+  - daily-summary-cronjob.yaml

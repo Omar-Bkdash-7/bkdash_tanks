@@ -38,7 +38,7 @@ Applications (M1.12.1, grown through M5.10):
 | --- | --- | --- |
 | auth | Deployment, probes, 1 replica | `auth:80` → 3000 |
 | notification | Deployment, probes, 1 replica | `notification:80` → 3000 |
-| gateway | Deployment, probes, **2 replicas** (dev patch) | `gateway:80` → 3000 |
+| gateway | Deployment, probes, **2–4 replicas** (the HPA owns the count, M6.3) | `gateway:80` → 3000 |
 | inventory | Deployment, probes, 1 replica | `inventory:80` → 3000 |
 | procurement | Deployment, probes, 1 replica | `procurement:80` → 3000 |
 | production | Deployment, probes, 1 replica | `production:80` → 3000 |
@@ -46,6 +46,9 @@ Applications (M1.12.1, grown through M5.10):
 | hr | Deployment, probes, 1 replica | `hr:80` → 3000 |
 | finance | Deployment, probes, 1 replica | `finance:80` → 3000 |
 | `migrate-auth`, `migrate-notification`, `migrate-inventory`, `migrate-procurement`, `migrate-production`, `migrate-sales`, `migrate-hr`, `migrate-finance` | Job per schema-owning service | runs before the Deployments |
+| `maintenance-<service>` | one retention CronJob per database (M6.4), `scripts/ops/maintenance.mjs` | nightly, 03:10–03:45 |
+| `notification-daily-summary` | CronJob, the owner's daily email (M6.4) | 07:00 |
+| `procurement-suppliers-reconcile` | CronJob calling an RPC (M6.4) | hourly at :27 |
 
 `migrate-auth` also seeds the bootstrap ADMIN (`admin@bkdash.local` by
 `deploy/k8s/overlays/dev/secrets.example.yaml`), `migrate-inventory` seeds the
@@ -76,7 +79,9 @@ development inbox should do.
                                        per service
       <service>/                       deployment.yaml, service.yaml,
                                        kustomization.yaml (sales adds its three
-                                       CronJobs)
+                                       CronJobs, notification the daily summary,
+                                       procurement the supplier sweep)
+      maintenance/                     the eight retention CronJobs (M6.4)
       patches/pod-lifecycle.yaml       the rolling-update budget, the preStop
                                        and the grace period all nine services
                                        share (M6.2)
@@ -86,7 +91,6 @@ development inbox should do.
     overlays/dev/                      the local stage: `:local` image tags,
                                        two gateway replicas, the stage label and
                                        the three development Secrets
-    overlays/dev/patches/              the gateway replica patch
     overlays/dev/autoscaling.yaml      three HPAs and the gateway PDB (M6.3)
     overlays/dev/secrets.example.yaml  the values the dev overlay reads (versioned)
     overlays/dev/secrets.yaml          the generated copy (gitignored)

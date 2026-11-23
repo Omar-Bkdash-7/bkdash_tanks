@@ -1,0 +1,573 @@
+# The retention sweep (M6.4), one CronJob per service database.
+#
+# Every service database carries the platform's structural tables
+# (03-common-tables.md): `outbox_events`, `processed_messages` and
+# `idempotency_keys`. Publishing rows and dedupe keys are only needed while a
+# retry could still happen or a client could still replay a request, so:
+#
+#   outbox_events      published, older than 30 days   (a month of audit)
+#   processed_messages older than 14 days              (events retry for 2 h)
+#   idempotency_keys   expired                         (24 h per 03)
+#
+# The auth database additionally drops expired `refresh_tokens` (a rotated or
+# revoked token past its lifetime can never be presented again) and
+# `auth_events` older than 90 days (the security trail's retention).
+#
+# The script is `scripts/ops/maintenance.mjs` inside the service image, with the
+# service's own DATABASE_URL: a job deletes rows from the database it owns and
+# nothing else, and a table a service does not have is skipped rather than
+# failing the run. `Forbid` keeps two sweeps from overlapping, and the history
+# limits keep the namespace from filling with finished Jobs.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-auth
+  labels:
+    app.kubernetes.io/name: maintenance-auth
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "10 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-auth
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-auth
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/auth
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+                - --refresh-tokens
+                - --auth-events-days=90
+              env:
+                - name: AUTH_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: AUTH_DB_USER
+                - name: AUTH_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: AUTH_DB_PASSWORD
+                - name: AUTH_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: AUTH_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(AUTH_DB_USER):$(AUTH_DB_PASSWORD)@postgres:5432/$(AUTH_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-notification
+  labels:
+    app.kubernetes.io/name: maintenance-notification
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "15 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-notification
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-notification
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/notification
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: NOTIFICATION_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: NOTIFICATION_DB_USER
+                - name: NOTIFICATION_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: NOTIFICATION_DB_PASSWORD
+                - name: NOTIFICATION_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: NOTIFICATION_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(NOTIFICATION_DB_USER):$(NOTIFICATION_DB_PASSWORD)@postgres:5432/$(NOTIFICATION_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-inventory
+  labels:
+    app.kubernetes.io/name: maintenance-inventory
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "20 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-inventory
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-inventory
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/inventory
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: INVENTORY_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_USER
+                - name: INVENTORY_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_PASSWORD
+                - name: INVENTORY_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: INVENTORY_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(INVENTORY_DB_USER):$(INVENTORY_DB_PASSWORD)@postgres:5432/$(INVENTORY_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-procurement
+  labels:
+    app.kubernetes.io/name: maintenance-procurement
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "25 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-procurement
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-procurement
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/procurement
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: PROCUREMENT_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PROCUREMENT_DB_USER
+                - name: PROCUREMENT_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PROCUREMENT_DB_PASSWORD
+                - name: PROCUREMENT_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PROCUREMENT_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(PROCUREMENT_DB_USER):$(PROCUREMENT_DB_PASSWORD)@postgres:5432/$(PROCUREMENT_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-production
+  labels:
+    app.kubernetes.io/name: maintenance-production
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-production
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-production
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/production
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: PRODUCTION_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PRODUCTION_DB_USER
+                - name: PRODUCTION_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PRODUCTION_DB_PASSWORD
+                - name: PRODUCTION_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: PRODUCTION_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(PRODUCTION_DB_USER):$(PRODUCTION_DB_PASSWORD)@postgres:5432/$(PRODUCTION_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-sales
+  labels:
+    app.kubernetes.io/name: maintenance-sales
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "35 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-sales
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-sales
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/sales
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: SALES_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_USER
+                - name: SALES_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_PASSWORD
+                - name: SALES_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: SALES_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(SALES_DB_USER):$(SALES_DB_PASSWORD)@postgres:5432/$(SALES_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-hr
+  labels:
+    app.kubernetes.io/name: maintenance-hr
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "40 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-hr
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-hr
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/hr
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: HR_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: HR_DB_USER
+                - name: HR_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: HR_DB_PASSWORD
+                - name: HR_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: HR_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(HR_DB_USER):$(HR_DB_PASSWORD)@postgres:5432/$(HR_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maintenance-finance
+  labels:
+    app.kubernetes.io/name: maintenance-finance
+    app.kubernetes.io/component: maintenance
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "45 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maintenance-finance
+        app.kubernetes.io/component: maintenance
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: maintenance-finance
+            app.kubernetes.io/component: maintenance
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: maintenance
+              image: bkdash/finance
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/maintenance.mjs
+                - --outbox-days=30
+                - --processed-days=14
+                - --idempotency
+              env:
+                - name: FINANCE_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: FINANCE_DB_USER
+                - name: FINANCE_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: FINANCE_DB_PASSWORD
+                - name: FINANCE_DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-db
+                      key: FINANCE_DB_NAME
+                - name: DATABASE_URL
+                  value: "postgresql://$(FINANCE_DB_USER):$(FINANCE_DB_PASSWORD)@postgres:5432/$(FINANCE_DB_NAME)"
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }

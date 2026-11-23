@@ -19,7 +19,7 @@ metadata:
     app.kubernetes.io/name: inventory
     app.kubernetes.io/part-of: bkdash
 spec:
-  replicas: 1
+  # No fixed replica count: the dev and prod-like HPAs own it (M6.3).
   selector:
     matchLabels:
       app.kubernetes.io/name: inventory

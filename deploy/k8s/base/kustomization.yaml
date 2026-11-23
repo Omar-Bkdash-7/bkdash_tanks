@@ -46,6 +46,9 @@ resources:
   - mailpit
   - gateway-api
   - migrations
+  # The retention sweeps (M6.4): one Job per service database, plus the daily
+  # summary that lives with notification and the supplier sweep with procurement.
+  - maintenance
   - auth
   - notification
   - gateway

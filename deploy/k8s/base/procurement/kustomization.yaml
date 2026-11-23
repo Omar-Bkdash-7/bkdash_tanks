@@ -4,3 +4,5 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
+  # The supplier paidAmount sweep (M6.4), an RPC called by a CronJob.
+  - suppliers-reconcile-cronjob.yaml
