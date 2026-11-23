@@ -4,3 +4,5 @@ kind: Kustomization
 resources:
   - statefulset.yaml
   - service.yaml
+  # Definitions export to the backup volume (M6.5).
+  - definitions-backup-cronjob.yaml

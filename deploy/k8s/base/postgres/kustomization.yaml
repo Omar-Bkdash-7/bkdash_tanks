@@ -16,6 +16,9 @@ kind: Kustomization
 resources:
   - statefulset.yaml
   - service.yaml
+  # The backup volume and daily dump (M6.5).
+  - backup-pvc.yaml
+  - postgres-backup-cronjob.yaml
 
 generatorOptions:
   disableNameSuffixHash: true
@@ -24,3 +27,9 @@ configMapGenerator:
   - name: postgres-init
     files:
       - init-databases.sh
+  # The dump script (M6.5): same reasoning as the init script — a stable name,
+  # edited in place, read by the next Job rather than by a running pod.
+  - name: postgres-backup
+    files:
+      - backup.sh
+      - restore.sh

@@ -1,0 +1,21 @@
+# The backup volume (M6.5).
+#
+# ReadWriteOnce: one node mounts it, which is exactly the kind cluster — the
+# daily dump Job and the RabbitMQ definitions export run at different times and
+# never need it simultaneously. A production stage would replace this with a
+# StorageClass whose snapshots leave the node entirely; the manifest keeps the
+# claim separate from the dump Job for that reason.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-backup
+  labels:
+    app.kubernetes.io/name: postgres-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: bkdash
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi

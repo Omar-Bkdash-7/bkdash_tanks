@@ -49,6 +49,8 @@ Applications (M1.12.1, grown through M5.10):
 | `maintenance-<service>` | one retention CronJob per database (M6.4), `scripts/ops/maintenance.mjs` | nightly, 03:10–03:45 |
 | `notification-daily-summary` | CronJob, the owner's daily email (M6.4) | 07:00 |
 | `procurement-suppliers-reconcile` | CronJob calling an RPC (M6.4) | hourly at :27 |
+| `postgres-backup` | CronJob, `pg_dump -Fc` of the eight databases to the `postgres-backup` claim, keep 7 (M6.5) | 02:15 |
+| `rabbitmq-definitions-backup` | CronJob, broker definitions to the same claim, keep 7 (M6.5) | 02:50 |
 
 `migrate-auth` also seeds the bootstrap ADMIN (`admin@bkdash.local` by
 `deploy/k8s/overlays/dev/secrets.example.yaml`), `migrate-inventory` seeds the
@@ -69,6 +71,12 @@ Only PostgreSQL, RabbitMQ and Redis keep data, in the cluster's own claims.
 Mailpit's inbox is an `emptyDir`: a restarted pod starts empty, which is what a
 development inbox should do.
 
+The `postgres-backup` claim is separate from PostgreSQL's data claim: the daily
+dumps and the RabbitMQ definitions land there, seven of each (M6.5). Restoring
+is `scripts/ops/restore-database.sh`, documented in
+`docs/runbooks/backup-restore.md`. Redis is deliberately not backed up — OTPs
+and rate-limit counters are all it holds.
+
 ## Layout
 
     kind-config.yaml                   one node, host 8080 -> node 80, apiserver
@@ -86,8 +94,12 @@ development inbox should do.
                                        and the grace period all nine services
                                        share (M6.2)
       migrations/                      one Job per schema-owning service
-      postgres/                        StatefulSet, Service, and the bootstrap
-                                       script as a configMapGenerator source
+      postgres/                        StatefulSet, Service, the bootstrap and
+                                       backup/restore scripts as
+                                       configMapGenerator sources, the backup
+                                       claim and the daily dump CronJob (M6.5)
+      rabbitmq/                        StatefulSet, Service, the definitions
+                                       export CronJob to that claim (M6.5)
     overlays/dev/                      the local stage: `:local` image tags,
                                        two gateway replicas, the stage label and
                                        the three development Secrets
