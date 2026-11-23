@@ -76,32 +76,48 @@ EOF
 fi
 
 manifest_file="$(mktemp)"
+config_file="$(mktemp)"
+infra_file="$(mktemp)"
 jobs_file="$(mktemp)"
 rest_file="$(mktemp)"
-trap 'rm -f "$manifest_file" "$jobs_file" "$rest_file"' EXIT
+trap 'rm -f "$manifest_file" "$config_file" "$infra_file" "$jobs_file" "$rest_file"' EXIT
 
 echo "== rendering deploy/k8s/overlays/$environment"
 kubectl kustomize "$overlay" >"$manifest_file"
 
-# Split the rendered stream on the document separator. The only interesting
-# distinction is `kind: Job`; everything else waits for those. Each output
-# document is re-opened with its own `---`: dropping the separators would
-# concatenate the objects into one invalid document (and kubectl would reject
-# the patch), which is exactly the failure this script had to learn from.
-awk -v jobs="$jobs_file" -v rest="$rest_file" '
+# Split the rendered stream on the document separator into three files:
+#
+#   config  Secrets and ConfigMaps — a Job mounts or reads one, so they have to
+#           exist before it starts. On a fresh cluster they were otherwise part
+#           of `rest` and the Jobs sat in CreateContainerConfigError.
+#   infra   StatefulSets, Services and PVCs — a migration Job needs PostgreSQL
+#           answering on `postgres:5432` before it starts. On a fresh cluster
+#           that StatefulSet was part of `rest` and every Job failed with a
+#           connection error instead.
+#   jobs    everything with `kind: Job`.
+#   rest    the workloads, routes and policies, applied last.
+#
+# Each output document is re-opened with its own `---`: dropping the separators
+# would concatenate the objects into one invalid document (and kubectl would
+# reject the patch), which is exactly the failure this script had to learn from.
+awk -v config="$config_file" -v infra="$infra_file" -v jobs="$jobs_file" -v rest="$rest_file" '
   function emit() {
     if (doc != "") {
-      target = is_job ? jobs : rest
+      target = is_job ? jobs : (is_config ? config : (is_infra ? infra : rest))
       print "---" > target
       print doc > target
       doc = ""
       is_job = 0
+      is_config = 0
+      is_infra = 0
     }
   }
   /^---[[:space:]]*$/ { emit(); next }
   {
     doc = doc $0 "\n"
     if ($0 == "kind: Job") is_job = 1
+    if ($0 == "kind: Secret" || $0 == "kind: ConfigMap") is_config = 1
+    if ($0 == "kind: StatefulSet" || $0 == "kind: Service" || $0 == "kind: PersistentVolumeClaim") is_infra = 1
   }
   END { emit() }
 ' "$manifest_file"
@@ -109,10 +125,30 @@ awk -v jobs="$jobs_file" -v rest="$rest_file" '
 # A splitter that loses a document is worse than no splitter: assert that the
 # two files together still carry exactly the objects the overlay rendered.
 rendered_count="$(grep -c '^kind: ' "$manifest_file" || true)"
-split_count="$(cat "$jobs_file" "$rest_file" | grep -c '^kind: ' || true)"
+split_count="$(cat "$config_file" "$infra_file" "$jobs_file" "$rest_file" | grep -c '^kind: ' || true)"
 if [ "$rendered_count" != "$split_count" ]; then
   echo "k8s:apply: split the overlay into $split_count objects, rendered $rendered_count" >&2
   exit 1
+fi
+
+# The namespace has to exist before the preparation Jobs, and it is part of the
+# rest of the render. On a fresh cluster the Jobs would otherwise fail with
+# "namespaces \"bkdash\" not found"; the later apply merges the full object.
+kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+if [ -s "$config_file" ]; then
+  echo "== applying the Secrets and ConfigMaps"
+  kubectl apply -f "$config_file"
+fi
+
+# The stores a Job talks to: applied and waited on before any Job, because a
+# migration against a PostgreSQL that does not exist yet fails on connect.
+if [ -s "$infra_file" ]; then
+  echo "== applying the infrastructure the Jobs need"
+  kubectl apply -f "$infra_file"
+  for store in statefulset/postgres statefulset/redis statefulset/rabbitmq; do
+    kubectl -n "$NAMESPACE" rollout status "$store" --timeout "$JOB_TIMEOUT"
+  done
 fi
 
 if grep -q '^kind: Job$' "$jobs_file"; then

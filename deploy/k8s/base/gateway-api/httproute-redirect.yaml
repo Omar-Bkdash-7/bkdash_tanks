@@ -1,0 +1,35 @@
+# HTTP → HTTPS for the platform's local name (M6.7).
+#
+# The Gateway API has no listener-level redirect, so this is a route attached
+# to the plain HTTP listener that answers with a redirect instead of a backend.
+# It is scoped by hostname on purpose: `bkdash.localtest.me` is the name people
+# use in a browser, and `localhost:8080` stays plain HTTP for the scripts and
+# the k6 profile that have addressed it since M1. Gateway API precedence is
+# what makes the split work — a route with a hostname beats the hostname-less
+# route below for that host, and every other host falls through to it.
+#
+# 308 keeps the method and the body for a client that follows the redirect,
+# which is why the permanent code is used rather than 301.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bkdash-https-redirect
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  parentRefs:
+    - name: bkdash
+      sectionName: http
+  hostnames:
+    - bkdash.localtest.me
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            port: 8443
+            statusCode: 308

@@ -1,0 +1,43 @@
+# The development certificate (M6.7).
+#
+# cert-manager is installed by scripts/k8s-up.sh (its control plane is cluster
+# infrastructure, like Envoy Gateway itself); these two objects are the
+# platform's part of it:
+#
+#   Issuer       a self-signed issuer in `bkdash`. No ACME, no HTTP-01 or
+#                DNS-01 challenge, no dependency on a public name resolving to
+#                this laptop — the certificate is issued in seconds, offline.
+#   Certificate  `bkdash.localtest.me` and `localhost`, written into the
+#                Secret `bkdash-tls` that the Gateway's HTTPS listener
+#                references. cert-manager renews it before it expires; the
+#                Secret is never versioned here.
+#
+# A self-signed certificate is not trusted by anything: browsers and curl need
+# `-k`/an exception, which is the right trade for a laptop cluster. A stage
+# with a real name would point the Issuer at ACME or an internal CA; only this
+# file changes.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: bkdash-selfsigned
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bkdash-tls
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  secretName: bkdash-tls
+  dnsNames:
+    - bkdash.localtest.me
+    - localhost
+  issuerRef:
+    name: bkdash-selfsigned
+    kind: Issuer
+  duration: 2160h
+  renewBefore: 360h

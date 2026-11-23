@@ -202,6 +202,22 @@ else
     deployment/envoy-gateway --for=condition=Available
 fi
 
+# --- 4b. cert-manager — the TLS certificates (M6.7) -----------------------
+# The Gateway's HTTPS listener reads a Secret that cert-manager issues from a
+# self-signed Issuer (base/gateway-api/tls.yaml). Its control plane is cluster
+# infrastructure like Envoy Gateway, so it is installed here from the pinned
+# official manifest rather than from the manifest tree. The webhook has to be
+# serving before a Certificate can be created, hence the rollout waits.
+CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.21.3}"
+if kubectl -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
+  echo "== cert-manager is installed ($CERT_MANAGER_VERSION)"
+else
+  echo "== installing cert-manager $CERT_MANAGER_VERSION (official manifest)"
+  kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+fi
+kubectl -n cert-manager rollout status deployment/cert-manager --timeout=300s
+kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=300s
+
 # --- 5. the images ---------------------------------------------------------
 # Built and loaded BEFORE any manifest is applied: the Deployments name
 # `:local`, and a pod created before `kind load` would sit in ImagePullBackOff
@@ -281,6 +297,10 @@ if [ -n "$ENVOY_DEPLOYMENT" ]; then
     -o jsonpath='{.items[0].metadata.namespace}')"
   kubectl -n "$ENVOY_NS" rollout status "deployment/$ENVOY_DEPLOYMENT" --timeout "$ROLLOUT_TIMEOUT"
 fi
+# The certificate comes from cert-manager after the overlay is applied; the
+# Gateway's TLS listener is only valid once the Secret exists, so both waits
+# are needed (the second one after the first can now pass).
+kubectl -n "$NAMESPACE" wait --for=condition=Ready certificate/bkdash-tls --timeout "$ROLLOUT_TIMEOUT"
 kubectl -n "$NAMESPACE" wait --for=condition=programmed gateway/bkdash --timeout "$ROLLOUT_TIMEOUT"
 
 echo

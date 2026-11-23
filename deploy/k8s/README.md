@@ -63,9 +63,11 @@ without `*_RABBITMQ_URL` boots, passes its probes and silently stops consuming,
 which is exactly what the smoke walks catch.
 
 Everything lives in the `bkdash` namespace. The kind node maps host port 8080
-to its port 80 (`kind-config.yaml`), and the Gateway API serves on exactly that
-address: the managed Envoy service is a NodePort pinned to node port 80 (see
-the Gateway API section below).
+to its port 80 and host 8443 to its port 8443 (`kind-config.yaml`), and the
+Gateway API serves on exactly those addresses: the managed Envoy service is a
+NodePort pinned to node ports 80 and 8443 (see the Gateway API section below).
+Plain HTTP stays on `localhost:8080`; `https://bkdash.localtest.me:8443` is the
+TLS entry point, and the same name on 8080 redirects to it (M6.7).
 
 Only PostgreSQL, RabbitMQ and Redis keep data, in the cluster's own claims.
 Mailpit's inbox is an `emptyDir`: a restarted pod starts empty, which is what a
@@ -79,8 +81,9 @@ and rate-limit counters are all it holds.
 
 ## Layout
 
-    kind-config.yaml                   one node, host 8080 -> node 80, apiserver
-                                       NodePort range widened to include 80
+    kind-config.yaml                   one node, host 8080 -> node 80 and host
+                                       8443 -> node 8443, apiserver NodePort
+                                       range widened to include 80
     base/                              stage-neutral: namespace, the four
                                        infrastructure pieces, the Gateway API
                                        resources, the schema Jobs and one folder
@@ -146,12 +149,21 @@ appears in it.
     npm run k8s:apply -- dev                       # jobs first, then the rest
 
 Kustomize renders a set; it has no ordering. `scripts/k8s-apply.sh` renders the
-overlay once and applies the stream in two phases: every `kind: Job` first,
-waited on until Complete, then everything else. Applying the whole overlay in
-one `kubectl apply` would create the services at the same moment as the Jobs
-and let them boot against a schema that does not exist yet. The Jobs are
-deleted before they are re-applied because a Job's pod template is immutable
-and a completed Job would be skipped forever.
+overlay once and applies the stream in four phases:
+
+1. the namespace, then the Secrets and ConfigMaps — a Job mounts one and reads
+the others;
+2. the infrastructure (StatefulSets, Services, PVCs), waited on — a migration
+Job needs PostgreSQL answering;
+3. the preparation Jobs (`migrate` and `grants`), waited on until Complete;
+4. everything else.
+
+Applying the whole overlay in one `kubectl apply` would create the services at
+the same moment as the Jobs and let them boot against a schema that does not
+exist yet. The Jobs are deleted before they are re-applied because a Job's pod
+template is immutable and a completed Job would be skipped forever. Phases 1–2
+only matter on a *fresh* cluster; a warm one hid their absence until M6.7
+recreated it.
 
 `npm run k8s:up` does the whole sequence: generate the secrets when needed,
 create the cluster, install Envoy Gateway, build and load the images, then call
@@ -189,27 +201,44 @@ and ships the chart's CRDs, so the manifest tree below needs no extra CRD step.
 `EG_VERSION=…` overrides the pin; moving it is a deliberate `helm upgrade`, not
 a side effect of re-running.
 
-Four resources in `base/gateway-api/`, all named `bkdash`:
+Seven objects in `base/gateway-api/`, all named `bkdash` unless the role says
+otherwise:
 
 - **GatewayClass `bkdash`** — cluster-scoped, `controllerName`
   `gateway.envoyproxy.io/gatewayclass-controller` (verbatim from the
   quickstart; the class name is ours).
-- **Gateway `bkdash`** — one HTTP listener on port 80, in `bkdash`.
+- **Gateway `bkdash`** — an HTTP listener on 80 and an HTTPS listener on 8443
+  that terminates TLS with the `bkdash-tls` Secret (M6.7).
 - **EnvoyProxy `bkdash`** — the Gateway's infrastructure configuration,
   attached through `Gateway.infrastructure.parametersRef`: it
   strategic-merges Envoy Gateway's managed Envoy Service into a **NodePort with
-  `nodePort: 80`**. kind has no LoadBalancer implementation; instead of adding
-  MetalLB, the kind node itself publishes the entry point — `kind-config.yaml`
-  maps host 8080 to node port 80, so `http://localhost:8080` is the Gateway.
+  `nodePort: 80` and `nodePort: 8443`**. kind has no LoadBalancer
+  implementation; the kind node publishes both entry points — `kind-config.yaml`
+  maps host 8080 to node 80 and host 8443 to node 8443.
 - **HTTPRoute `bkdash`** — everything (`/`) arriving at the Gateway goes to the
-  `gateway` Service, whose replicas Envoy load-balances across.
+  `gateway` Service, split into a `read` rule (GET/HEAD, which carries the retry
+  policy) and a `write` rule (everything else, no retries), both setting the
+  security headers.
+- **HTTPRoute `bkdash-https-redirect`** — `bkdash.localtest.me` on port 80
+  answers 308 to `https://…:8443`; every other host continues on plain HTTP.
+- **BackendTrafficPolicy `bkdash`** — a 30-second request timeout and a 1Mi
+  request body limit (413 above it) on the Gateway.
+- **BackendTrafficPolicy `bkdash-read-retry`** — two retries on 5xx/reset/
+  connect-failure for the route's `read` rule only.
+- **Issuer `bkdash-selfsigned` + Certificate `bkdash-tls`** — cert-manager
+  issues a self-signed certificate for `bkdash.localtest.me` and `localhost`
+  into the Secret the HTTPS listener reads. `k8s:up` installs cert-manager
+  (`CERT_MANAGER_VERSION`, pinned) when it is missing.
 
 One consequence to know about: NodePort 80 is below the kubeadm default
 `service-node-port-range` (30000-32767), so `kind-config.yaml` widens the
 apiserver's range to 80-32767. That flag only applies at cluster creation — an
 existing M1.11 cluster must be recreated once
 (`npm run k8s:down && npm run k8s:up`; the dev cluster is disposable and `up`
-re-provisions everything, migrations included).
+re-provisions everything, migrations included). The same is true for the HTTPS
+port: host 8443 → node 8443 is a `kind` port mapping, so a cluster created
+before M6.7 must be recreated once before `https://bkdash.localtest.me:8443`
+answers.
 
 ## Verifying it by hand
 
@@ -225,8 +254,10 @@ re-provisions everything, migrations included).
     # the eight domain databases of docs/design/01-summary.md
     kubectl -n bkdash exec postgres-0 -- psql -U postgres -lqt
 
-    # the Gateway API entry point (host 8080 -> node 80 -> Envoy -> gateway)
+    # the Gateway API entry points
     curl -i http://localhost:8080/health/ready
+    curl -k -i https://bkdash.localtest.me:8443/health/ready
+    curl -i http://bkdash.localtest.me:8080/health/ready   # 308 -> https
     scripts/smoke-m1.sh
 
     # the RabbitMQ UI (login: admin + RABBITMQ_DEFAULT_PASS from the Secret)

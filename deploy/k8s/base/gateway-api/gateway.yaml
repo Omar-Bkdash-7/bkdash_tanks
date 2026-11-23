@@ -1,11 +1,18 @@
-# The bkdash Gateway (M1.12.2): the platform's one HTTP entry point.
+# The bkdash Gateway (M1.12.2; HTTPS in M6.7): the platform's one entry point.
 #
-# One listener on the privileged port 80 — Envoy Gateway maps a privileged
-# listener to an unprivileged internal port by itself (the quickstart's
-# note), and the Envoy service's port stays 80, which is what the NodePort
-# patch (envoyproxy.yaml) pins and what kind-config.yaml publishes as host
-# 8080. The infrastructure.parametersRef attaches this Gateway's EnvoyProxy
-# configuration — the docs' encouraged per-Gateway pattern.
+# Two listeners:
+#   http  :80    the plain port. It exists so a request to the local name can be
+#                redirected to HTTPS (httproute-redirect.yaml); the API itself
+#                also stays reachable on plain HTTP from `localhost`, which is
+#                what the smoke scripts and the k6 profile have always used.
+#   https :8443  TLS terminated by Envoy with the certificate cert-manager
+#                issues into `bkdash-tls` (tls.yaml). No hostname on the
+#                listener: the certificate names bkdash.localtest.me and
+#                localhost, and the route decides what it serves.
+#
+# 8443 is the host port kind-config.yaml publishes and the node port the
+# EnvoyProxy patch pins, so `https://bkdash.localtest.me:8443` reaches this
+# listener from the laptop.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -23,6 +30,18 @@ spec:
     - name: http
       protocol: HTTP
       port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 8443
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: bkdash-tls
       allowedRoutes:
         namespaces:
           from: Same
