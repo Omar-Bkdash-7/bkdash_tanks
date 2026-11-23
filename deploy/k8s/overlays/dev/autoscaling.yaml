@@ -1,0 +1,82 @@
+# dev — autoscaling and disruption budgets (M6.3).
+#
+# The numbers are stage policy, so they live in the overlay: the gateway is the
+# only HTTP edge and the only service with two replicas here, so it is the one
+# an HPA can visibly scale (2 -> 4) and the one a PDB protects. Sales and
+# inventory get an HPA too — the milestone asks for them, and their RPC load
+# arrives over the broker — with a floor of one: keeping two idle replicas of
+# every internal service would ask a laptop for memory it does not need.
+#
+# The target is 70% of the CPU REQUEST (base budgets, measured in the same
+# milestone): the HPA compares usage to the request, not the limit, so a
+# budget change moves the trigger with it.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sales
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sales
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: inventory
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: inventory
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+# minAvailable 1 of the gateway's 2 replicas: a node drain (an eviction, which
+# is what consults the budget) may take one pod at a time and is refused while
+# the other is still terminating. Direct `kubectl delete pod` is not an
+# eviction and does not consult this — the verification note says so.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway

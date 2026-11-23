@@ -102,12 +102,16 @@ spec:
               port: http
             periodSeconds: 15
             timeoutSeconds: 3
+          # Measured (M6.3): 1-2m idle, 145-161m at 105 requests/s of
+          # /docs-json. The request is the HPA's denominator, so it sits at
+          # the low end of the working range (70% of 100m = 70m per pod).
           resources:
             requests:
-              cpu: 50m
+              cpu: 100m
               memory: 128Mi
             limits:
-              memory: 512Mi
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

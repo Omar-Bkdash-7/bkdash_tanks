@@ -12,24 +12,27 @@
 #   2. creates the kind cluster from deploy/k8s/kind-config.yaml when it does
 #      not exist yet — one node, host 8080 -> node 80, and the apiserver's
 #      NodePort range widened to include 80 (kind-config.yaml),
-#   3. installs Envoy Gateway with Helm per the official quickstart when it
+#   3. installs metrics-server from its pinned official manifest when it is
+#      missing (the Metrics API the M6.3 HPAs read) and grants it the
+#      --kubelet-insecure-tls the kind kubelet needs,
+#   4. installs Envoy Gateway with Helm per the official quickstart when it
 #      is not installed yet (pinned EG_VERSION, its namespace), and waits
 #      for its control plane to be Available — the CRDs the overlay needs
 #      ship with the chart,
-#   4. builds the service images that are missing or whose baked build-input
+#   5. builds the service images that are missing or whose baked build-input
 #      hash (Dockerfile, lockfile, prune scripts) is stale, and loads them all
 #      — one per service plus the migrate image — into the node with `kind load
 #      docker-image`; nothing is pulled from a registry;
 #      K8S_REBUILD_IMAGES=1 forces a rebuild,
-#   5. applies the dev overlay through scripts/k8s-apply.sh (M6.1): the
+#   6. applies the dev overlay through scripts/k8s-apply.sh (M6.1): the
 #      migration Jobs first, waited on, then the Deployments — so no service
 #      ever boots against a schema that does not exist yet,
-#   6. restarts the Deployments when this run rebuilt an image (their pod
+#   7. restarts the Deployments when this run rebuilt an image (their pod
 #      template still names `:local`, which a rebuild alone does not change),
-#   7. waits for every workload to report its rollout as complete — including
+#   8. waits for every workload to report its rollout as complete — including
 #      the managed Envoy deployment and the Gateway's Programmed condition —
 #      so the command returning means "Ready", not "submitted",
-#   8. prints the addresses a developer needs.
+#   9. prints the addresses a developer needs.
 #
 # Idempotent: a second run re-applies the overlay, re-runs the migrations
 # and waits again; the Helm release is detected and skipped. Data lives in
@@ -164,7 +167,27 @@ EOF
   kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG" --wait 120s
 fi
 
-# --- 3. Envoy Gateway — the Gateway API controller (M1.12.2) ---------------
+# --- 3. metrics-server — the Metrics API the HPAs read (M6.3) --------------
+# A CPU HPA does nothing without the Metrics API. The official components
+# manifest is pinned; kind's kubelet serves a self-signed certificate without
+# the node IP in its SANs, so the server needs --kubelet-insecure-tls. The
+# argument is added once: appending it on every `up` would duplicate it.
+METRICS_SERVER_VERSION="${METRICS_SERVER_VERSION:-v0.9.1}"
+if kubectl -n kube-system get deployment metrics-server >/dev/null 2>&1; then
+  echo "== metrics-server is installed ($METRICS_SERVER_VERSION)"
+else
+  echo "== installing metrics-server $METRICS_SERVER_VERSION"
+  kubectl apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml"
+fi
+if ! kubectl -n kube-system get deployment metrics-server \
+  -o jsonpath='{.spec.template.spec.containers[0].args}' |
+  grep -q -- '--kubelet-insecure-tls'; then
+  kubectl -n kube-system patch deployment metrics-server --type=json \
+    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+fi
+kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+
+# --- 4. Envoy Gateway — the Gateway API controller (M1.12.2) ---------------
 # The official quickstart, verbatim shape: install the chart (it carries the
 # Gateway API and Envoy Gateway CRDs), wait for the control plane to become
 # Available. Detected by the release's status, so a second `up` skips it;
@@ -179,7 +202,7 @@ else
     deployment/envoy-gateway --for=condition=Available
 fi
 
-# --- 4. the images ---------------------------------------------------------
+# --- 5. the images ---------------------------------------------------------
 # Built and loaded BEFORE any manifest is applied: the Deployments name
 # `:local`, and a pod created before `kind load` would sit in ImagePullBackOff
 # until its backoff timer expired, even once the image had arrived.
@@ -209,7 +232,7 @@ load_images+=("bkdash/migrate:local")
 echo "== loading the images into the kind node"
 kind load docker-image --name "$CLUSTER_NAME" "${load_images[@]}"
 
-# --- 5. the environment, schema before anything serves ---------------------
+# --- 6. the environment, schema before anything serves ---------------------
 # One overlay per stage (M6.1). scripts/k8s-apply.sh renders
 # deploy/k8s/overlays/dev once, applies its migration Jobs, waits for them to
 # complete, and only then applies the Deployments — kustomize itself has no
@@ -221,7 +244,7 @@ fi
 
 bash "$ROOT_DIR/scripts/k8s-apply.sh" dev
 
-# --- 6. the rebuilt images -------------------------------------------------
+# --- 7. the rebuilt images -------------------------------------------------
 # A Deployment's pod template still names `:local`; rebuilding the tag does not
 # change the template, so a running pod would keep the old image. Restart the
 # deployments when this run rebuilt at least one image to make the rollout
@@ -235,7 +258,7 @@ if [ "$rebuilt_images" = "1" ] && [ "$apps_were_running" = "1" ]; then
   kubectl -n "$NAMESPACE" rollout restart "${restart_targets[@]}"
 fi
 
-# --- 7. the workloads ------------------------------------------------------
+# --- 8. the workloads ------------------------------------------------------
 echo "== waiting for the workloads (timeout $ROLLOUT_TIMEOUT)"
 for workload in statefulset/postgres statefulset/redis statefulset/rabbitmq; do
   kubectl -n "$NAMESPACE" rollout status "$workload" --timeout "$ROLLOUT_TIMEOUT"
@@ -245,7 +268,7 @@ for service in "${SERVICES[@]}"; do
   kubectl -n "$NAMESPACE" rollout status "deployment/$service" --timeout "$ROLLOUT_TIMEOUT"
 done
 
-# --- 8. the Gateway API data plane -----------------------------------------
+# --- 9. the Gateway API data plane -----------------------------------------
 # Envoy Gateway provisions the managed Envoy deployment for the Gateway once
 # the route is attached; wait for its rollout and for the Gateway's own
 # Programmed condition, wherever in the cluster the infrastructure landed.
