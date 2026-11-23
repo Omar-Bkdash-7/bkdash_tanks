@@ -1,0 +1,85 @@
+# RabbitMQ definitions export (M6.5).
+#
+# The broker's messages are transient; its topology (exchanges, queues,
+# bindings, users, vhosts, policies) is not, and it is not in PostgreSQL. This
+# Job exports it through the management API to the same `postgres-backup`
+# volume, keeping the last seven copies — the same shape as the database dumps,
+# so one restore procedure covers both.
+#
+# 02:50, after the 02:15 dumps and before the 03:10 sweeps: the volume is
+# ReadWriteOnce and one writer at a time keeps the mounts simple.
+#
+# The script is `scripts/ops/rabbitmq-definitions.mjs` inside the notification
+# image: every service image carries Node, and this one has no scheduler of its
+# own to collide with.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rabbitmq-definitions-backup
+  labels:
+    app.kubernetes.io/name: rabbitmq-definitions-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: bkdash
+spec:
+  schedule: "50 2 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rabbitmq-definitions-backup
+        app.kubernetes.io/component: backup
+        app.kubernetes.io/part-of: bkdash
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: rabbitmq-definitions-backup
+            app.kubernetes.io/component: backup
+            app.kubernetes.io/part-of: bkdash
+        spec:
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: definitions
+              image: bkdash/notification
+              imagePullPolicy: IfNotPresent
+              command:
+                - node
+                - scripts/ops/rabbitmq-definitions.mjs
+              env:
+                - name: RABBITMQ_DEFAULT_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_USER
+                - name: RABBITMQ_DEFAULT_PASS
+                  valueFrom:
+                    secretKeyRef:
+                      name: bkdash-infra
+                      key: RABBITMQ_DEFAULT_PASS
+                - name: RABBITMQ_MANAGEMENT_URL
+                  value: "http://rabbitmq:15672"
+                - name: BACKUP_DIR
+                  value: "/backups"
+                - name: BACKUP_KEEP
+                  value: "7"
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+              resources:
+                requests: { cpu: 25m, memory: 64Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: postgres-backup
