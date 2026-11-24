@@ -14,7 +14,7 @@
 # - GitHub Actions updates are one PR per action, weekly.
 #
 # The update PR is subject to the same required checks as any other branch;
-# main accepts nothing else (ADR-070).
+# main accepts nothing else (ADR-078).
 version: 2
 updates:
   - package-ecosystem: npm
