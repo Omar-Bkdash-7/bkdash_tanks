@@ -214,9 +214,3 @@ describe('Quantity', () => {
     expect(Number.isNaN(new Quantity('1.5').value.toNumber())).toBe(false);
   });
 });
-
-describe('CI probe', () => {
-  it('fails on purpose so the required unit check goes red', () => {
-    expect(1).toBe(2);
-  });
-});
