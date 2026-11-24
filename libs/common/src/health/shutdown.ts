@@ -12,6 +12,11 @@ import { Injectable, type BeforeApplicationShutdown } from '@nestjs/common';
  *
  * Module-level rather than per-app: a signal is process-wide, and a test that
  * boots several app instances must not register a listener per instance.
+ *
+ * The Nest close hook is kept per instance for the same reason in reverse: a
+ * process can boot several apps (the e2e suite does), and closing one must
+ * not make the next instance report "draining". Production boots one app per
+ * process, where the two flags are equivalent.
  */
 let stopping = false;
 let hooked = false;
@@ -37,6 +42,9 @@ export function resetShutdownState(): void {
  */
 @Injectable()
 export class ShutdownState implements BeforeApplicationShutdown {
+  /** Set by this app instance's own close; see the note above. */
+  private closing = false;
+
   constructor() {
     if (!hooked) {
       hooked = true;
@@ -44,12 +52,12 @@ export class ShutdownState implements BeforeApplicationShutdown {
     }
   }
 
-  /** True between SIGTERM and process exit. */
+  /** True between SIGTERM and process exit, or while this app is closing. */
   get draining(): boolean {
-    return stopping;
+    return stopping || this.closing;
   }
 
   beforeApplicationShutdown(): void {
-    markShuttingDown();
+    this.closing = true;
   }
 }

@@ -1,28 +1,38 @@
 # Pull-request CI for the bkdash monorepo (docs/tasks/m0.md M0.10.2,
-# docs/design/16-libs.md scripts row).
+# docs/tasks/m7.md M7.1, docs/design/16-libs.md scripts row).
 #
-# The code-quality gate is one job, the repository's own script gate in order:
-#   npm ci → prisma:generate → lint → typecheck → test (unit) → build →
-#   prisma:validate
+# The gates are parallel jobs, each one the repository's own script:
+#
+#   lint-and-typecheck  lint, typecheck
+#   unit                test (unit)
+#   integration         test:int:1|2|3 (matrix, Testcontainers)
+#   build               build, prisma:validate
+#   e2e                 test:e2e (boot smoke over Testcontainers)
+#   manifests           kubectl kustomize + kubeconform
+#
+# M7.1 split the former single `verify` job into these jobs. One sequential job
+# made the verdict wait for its slowest step: the boot smoke and the three
+# integration shards now report in parallel, and a red lint check no longer
+# hides behind a build. The cost is one `npm ci` per job, which the npm cache
+# below keeps cheap between runs.
 #
 # The integration suite is its own matrix of three shards (INT1/INT2/INT3).
-# Run as one step inside `verify` it outgrew that job's timeout and failed as
-# one block, taking the lint/typecheck/build verdict down with it; the three
-# shards now run in parallel, so one slow or flaky file fails one third of the
-# suite and the others still report. The shard boundaries are Vitest's own
-# (`--shard=<n>/3` over the `**/*.int-spec.ts` file set), and the same three
-# groups are what `npm run test:int:1|2|3` runs locally — CI has no separate
-# definition to drift from.
+# Run as one step it outgrew the job's timeout and failed as one block; the
+# three shards now run in parallel, so one slow or flaky file fails one third
+# of the suite and the others still report. The shard boundaries are Vitest's
+# own (`--shard=<n>/3` over the `**/*.int-spec.ts` file set), and the same
+# three groups are what `npm run test:int:1|2|3` runs locally — CI has no
+# separate definition to drift from.
 #
 # - Node 24 comes from .nvmrc via setup-node (the version the whole kit
 #   targets, same as local dev and the runtime image).
-# - `cache: npm` keeps node_modules provisioning cheap between runs.
-# - The integration suite runs Testcontainers against pinned public images —
-#   Docker is preinstalled on GitHub-hosted ubuntu runners, so no service
-#   containers or service credentials are needed here.
-# - M2.12 adds the boot smoke as its own job (`npm run test:e2e`): the suite
-#   starts real services in-process over Testcontainers, so the runner needs
-#   Docker only — the same Docker the integration job already uses.
+# - `cache: npm` keeps node_modules provisioning cheap between runs and
+#   between jobs; its key is package-lock.json.
+# - The integration and e2e suites run Testcontainers against pinned public
+#   images — Docker is preinstalled on GitHub-hosted ubuntu runners, so no
+#   service containers or service credentials are needed here.
+# - The generated Prisma clients are gitignored (ADR-002), so every job that
+#   type-checks or runs code regenerates them before its gate.
 #
 # The split between `test` (unit: **/*.spec.ts) and `test:int` (integration:
 # **/*.int-spec.ts, vitest.config.int.ts) is the one the task prescribes and
@@ -41,10 +51,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Verify (lint, typecheck, unit, build)
+  lint-and-typecheck:
+    name: Lint and typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -58,8 +68,8 @@ jobs:
         run: npm ci
 
       # The generated Prisma clients are gitignored (ADR-002): provisioning
-      # in CI regenerates them; the typecheck and the integration suite both
-      # import the generated output, so it must exist before every later step.
+      # in CI regenerates them; the typecheck imports the generated output,
+      # so it must exist before the gate.
       - name: Generate Prisma clients
         run: npm run prisma:generate
 
@@ -69,14 +79,27 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      - name: Generate Prisma clients
+        run: npm run prisma:generate
+
       - name: Unit tests
         run: npm test
-
-      - name: Build
-        run: npm run build
-
-      - name: Validate Prisma schemas
-        run: npm run prisma:validate
 
   # The integration suite, split into the three shards `npm run test:int:1|2|3`
   # runs locally. Each shard installs its own dependencies (the runner is
@@ -117,6 +140,33 @@ jobs:
 
       - name: Integration tests ${{ matrix.group }}
         run: npm run test:int:${{ matrix.shard }}
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+          cache: npm
+
+      - name: Install exact dependencies
+        run: npm ci
+
+      - name: Generate Prisma clients
+        run: npm run prisma:generate
+
+      - name: Build all services
+        run: npm run build
+
+      # Schema validation rides with the build: both read the same generated
+      # clients, and neither runs a container.
+      - name: Validate Prisma schemas
+        run: npm run prisma:validate
 
   # The end-to-end smoke (M2.12): the gateway, auth and the domain services
   # boot inside the test process over real Postgres/RabbitMQ/Redis
