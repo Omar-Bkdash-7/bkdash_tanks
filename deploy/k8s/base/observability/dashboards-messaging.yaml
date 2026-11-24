@@ -1,0 +1,125 @@
+# The messaging dashboard (M6.9): queue depth, dead-letter depth, outbox age,
+# and the event counters the consumers write.
+#
+# Queue metrics come from the broker itself (rabbitmq_prometheus on 15692);
+# `bkdash_outbox_oldest_unpublished_seconds` and the processed/failed counters
+# come from the services. The drill in the M6.9 verification stops a consumer,
+# watches "queue depth" climb, and starts it again to watch it drain — the same
+# two queries the panels run.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-messaging
+  labels:
+    app.kubernetes.io/name: grafana
+    grafana_dashboard: "1"
+data:
+  messaging.json: |-
+    {
+      "uid": "bkdash-messaging",
+      "title": "bkdash — messaging",
+      "tags": ["bkdash"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-30m", "to": "now"},
+      "panels": [
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "Queue depth (messages)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (queue) (rabbitmq_queue_messages{queue!~\".*\\\\.dlq\"})",
+              "legendFormat": "{{queue}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "Dead-letter depth (all DLQs)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 9, "w": 6, "x": 12, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rabbitmq_queue_messages{queue=~\".*\\\\.dlq\"})",
+              "legendFormat": "DLQ"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}},
+            "overrides": []
+          }
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Oldest unpublished outbox row (s)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 9, "w": 6, "x": 18, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max(bkdash_outbox_oldest_unpublished_seconds)",
+              "legendFormat": "oldest"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {"unit": "s", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 60}]}},
+            "overrides": []
+          }
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "Events processed per second",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 9},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (event) (rate(bkdash_events_processed_total[5m]))",
+              "legendFormat": "{{event}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}
+        },
+        {
+          "id": 5,
+          "type": "timeseries",
+          "title": "Events failed per second (retry + dlq)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 9},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (event, reason) (rate(bkdash_events_failed_total[5m]))",
+              "legendFormat": "{{event}} ({{reason}})"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "Outbox age per service (s)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 24, "x": 0, "y": 18},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by (service) (bkdash_outbox_oldest_unpublished_seconds)",
+              "legendFormat": "{{service}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []}
+        }
+      ]
+    }

@@ -15,6 +15,7 @@ import {
   CorrelationIdMiddleware,
   HealthModule,
   LoggingModule,
+  MetricsModule,
   type AppConfig,
 } from '@bkdash/common';
 import { JwtAuthGuard } from './auth/jwt-auth.guard.js';
@@ -226,6 +227,9 @@ export class AppModule implements NestModule {
       imports: [
         ConfigModule.forRoot({ config: options.config }),
         LoggingModule.forRoot({ logger: options.logger }),
+        // M6.9: GET /metrics; the gateway has no database, so no
+        // outbox age gauge here.
+        MetricsModule.forRoot(),
         // No database: the gateway is ready when the broker and the shared
         // Redis store are reachable (M6.2).
         HealthModule.forRoot({

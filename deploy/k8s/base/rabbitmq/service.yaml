@@ -17,3 +17,9 @@ spec:
     - name: management
       port: 15672
       targetPort: management
+    # M6.9: the broker's Prometheus endpoint. Prometheus scrapes the pod
+    # address, but the port belongs on the Service so `kubectl port-forward`
+    # and a future ServiceMonitor find it.
+    - name: metrics
+      port: 15692
+      targetPort: prometheus

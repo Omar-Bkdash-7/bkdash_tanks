@@ -1,10 +1,19 @@
-# The HTTPRoute of the platform (M1.12.2; split into read/write in M6.7).
+# The HTTPRoute of the platform (M1.12.2; split into read/write in M6.7; the
+# path list is M6.9).
 #
 # Everything arriving at the Gateway is forwarded to the `gateway` Service
 # (ClusterIP, port 80 → the pods' 3000). The gateway app is the single backend
 # and its routes (`/v1/auth/*`, `/v1/users/*`, `/docs`, the health probes) are
 # its own business — the rule M4.12 and M5.10 relied on to add whole surfaces
 # without touching this file.
+#
+# M6.9 narrows the matches to the PUBLIC surfaces only: `/v1` (the API),
+# `/docs` and `/docs-json` (Swagger) and `/health` (the probes). Gateway API
+# `PathPrefix` matches whole path segments, so `/docs` alone leaves
+# `/docs-json` unmatched — the first k6 run of the drill caught exactly that.
+# `/metrics` is deliberately absent. It is a scrape target on the pod, and the
+# milestone requires that the public Gateway never serves it: with no matching
+# rule Envoy answers 404, before the request reaches the app.
 #
 # M6.7 splits the rules by method, and the split is the whole retry design:
 #   read   GET and HEAD   gets a retry policy (policies.yaml targets this rule
@@ -37,11 +46,35 @@ spec:
         - method: GET
           path:
             type: PathPrefix
-            value: /
+            value: /v1
+        - method: GET
+          path:
+            type: PathPrefix
+            value: /docs
+        - method: GET
+          path:
+            type: PathPrefix
+            value: /docs-json
+        - method: GET
+          path:
+            type: PathPrefix
+            value: /health
         - method: HEAD
           path:
             type: PathPrefix
-            value: /
+            value: /v1
+        - method: HEAD
+          path:
+            type: PathPrefix
+            value: /docs
+        - method: HEAD
+          path:
+            type: PathPrefix
+            value: /docs-json
+        - method: HEAD
+          path:
+            type: PathPrefix
+            value: /health
       filters:
         - type: ResponseHeaderModifier
           responseHeaderModifier:
@@ -61,7 +94,16 @@ spec:
       matches:
         - path:
             type: PathPrefix
-            value: /
+            value: /v1
+        - path:
+            type: PathPrefix
+            value: /docs
+        - path:
+            type: PathPrefix
+            value: /docs-json
+        - path:
+            type: PathPrefix
+            value: /health
       filters:
         - type: ResponseHeaderModifier
           responseHeaderModifier:

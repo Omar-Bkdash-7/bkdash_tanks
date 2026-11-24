@@ -11,6 +11,7 @@ import {
   ConfigModule,
   HealthModule,
   LoggingModule,
+  MetricsModule,
   type AppConfig,
 } from '@bkdash/common';
 import { AppController } from './app.controller.js';
@@ -60,6 +61,8 @@ export class AppModule implements NestModule {
     const imports: DynamicModule[] = [
       ConfigModule.forRoot({ config: options.config }),
       LoggingModule.forRoot({ logger: options.logger }),
+      // M6.9: GET /metrics and the request counter.
+      MetricsModule.forRoot(options.prismaUrl ? { postgresUrl: options.prismaUrl } : {}),
       // Readiness follows the dependencies the pod actually serves from
       // (M6.2): a stopped database, broker or Redis turns /health/ready into
       // a 503 — auth cannot mint, verify or limit a login without them.

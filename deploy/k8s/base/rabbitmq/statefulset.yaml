@@ -25,6 +25,11 @@ spec:
       labels:
         app.kubernetes.io/name: rabbitmq
         app.kubernetes.io/part-of: bkdash
+      annotations:
+        # M6.9: the broker's own metrics, on the rabbitmq_prometheus plugin.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "15692"
+        prometheus.io/path: /metrics
     spec:
       terminationGracePeriodSeconds: 60
       containers:
@@ -49,9 +54,18 @@ spec:
               containerPort: 5672
             - name: management
               containerPort: 15672
+            - name: prometheus
+              containerPort: 15692
           volumeMounts:
             - name: data
               mountPath: /var/lib/rabbitmq
+            # M6.9: the plugin list is a file, not a CLI call at boot.
+            - name: plugins
+              mountPath: /etc/rabbitmq/enabled_plugins
+              subPath: enabled_plugins
+            - name: config
+              mountPath: /etc/rabbitmq/rabbitmq.conf
+              subPath: rabbitmq.conf
           # First boot creates the node's mnesia and definitions; be patient.
           startupProbe:
             exec:
@@ -69,6 +83,13 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 10
             failureThreshold: 3
+      volumes:
+        - name: plugins
+          configMap:
+            name: rabbitmq-plugins
+        - name: config
+          configMap:
+            name: rabbitmq-config
   volumeClaimTemplates:
     - metadata:
         name: data

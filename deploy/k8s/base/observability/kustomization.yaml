@@ -1,0 +1,27 @@
+# observability — Prometheus and Grafana, light (M6.9).
+#
+# DELIBERATELY NOT part of deploy/k8s/base/kustomization.yaml: the stack costs
+# roughly half a gigabyte of memory, and the dev cluster on WSL2 has little to
+# spare. Apply it when the dashboards are wanted:
+#
+#   kubectl apply -k deploy/k8s/base/observability
+#   kubectl -n bkdash port-forward svc/grafana 3000:3000
+#   kubectl -n bkdash port-forward svc/prometheus 9090:9090
+#
+# It targets a platform that is already running: it only reads pod metrics and
+# never changes an application manifest.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bkdash
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: bkdash
+    includeSelectors: false
+
+resources:
+  - prometheus.yaml
+  - grafana.yaml
+  - dashboards-service-health.yaml
+  - dashboards-messaging.yaml

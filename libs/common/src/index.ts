@@ -20,3 +20,9 @@ export * from './health/health.module.js';
 export * from './health/indicators/postgres.health-indicator.js';
 export * from './health/indicators/redis.health-indicator.js';
 export * from './health/indicators/rabbitmq.health-indicator.js';
+
+export * from './metrics/metrics.js';
+export * from './metrics/metrics.controller.js';
+export * from './metrics/metrics.interceptor.js';
+export * from './metrics/metrics.module.js';
+export * from './metrics/outbox-age.collector.js';

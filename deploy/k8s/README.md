@@ -316,6 +316,55 @@ gateway and auth — and turns 503 while the pod is draining, so a stopped
 database or broker removes the pod from the Service endpoints. The rollout
 check is `scripts/k6/gateway-read.js` (see the M6.2 verification note).
 
+## Metrics and dashboards
+
+Every service serves `GET /metrics` in the Prometheus text format (M6.9):
+request counts and durations from the shared interceptor, the `bkdash_`-prefixed
+Node defaults for CPU and memory, processed and failed event counters from the
+consumer base class, and — where the service owns a database —
+`bkdash_outbox_oldest_unpublished_seconds`. The broker enables
+`rabbitmq_prometheus` by mounting `/etc/rabbitmq/enabled_plugins` from the
+`rabbitmq-plugins` ConfigMap and serves queue depth and dead-letter depth on
+port 15692.
+
+`/metrics` is a pod surface, never an API surface: the HTTPRoute matches only
+`/v1`, `/docs`, `/docs-json` and `/health` (Gateway API `PathPrefix` matches
+whole segments, so `/docs-json` needs its own entry), and the public Gateway
+answers 404 for `/metrics` before the request reaches the app. Prometheus scrapes the pods directly, by
+annotation:
+
+```yaml
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: /metrics
+```
+
+Prometheus and Grafana are **opt-in** because they cost about half a gigabyte;
+the base list does not include them. Apply the stack when the dashboards are
+wanted, then port-forward:
+
+```sh
+kubectl apply -k deploy/k8s/base/observability
+kubectl -n bkdash port-forward svc/prometheus 9090:9090   # /targets, /graph
+kubectl -n bkdash port-forward svc/grafana 3000:3000     # anonymous viewer
+```
+
+Grafana provisions two dashboards from ConfigMaps (no clicking, no drift):
+**service health** (request rate, 5xx ratio, p95, CPU, memory, scrape targets)
+and **messaging** (queue depth, dead-letter depth, outbox age, processed and
+failed events). `kubectl get pods -n bkdash -o name | xargs -I{} kubectl -n
+bkdash annotate --overwrite {} prometheus.io/scrape=true` is **not** needed —
+the annotations live in the base templates.
+
+The queue acceptance check is one script, `scripts/verify-m6.9-queue.sh`: it
+stops the notification consumer, sends OTP requests, waits for
+`rabbitmq_queue_messages{queue="notification.otp.send"}` to grow, restarts the
+consumer and fails unless the depth returns to 0. It restores the replica count
+on every exit path. Queue names are routing keys here — `notification.auth`
+does not exist, and watching it returns an empty vector forever.
+
 ## Not here yet
 
-NetworkPolicies and digest pinning are M6.6; observability is M6.9.
+NetworkPolicies and digest pinning are M6.6 and are in the tree; long-term
+metric storage, Alertmanager and kube-state-metrics are not part of M6.9.
