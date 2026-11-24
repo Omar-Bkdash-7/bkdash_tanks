@@ -1,0 +1,38 @@
+# Dependabot (docs/tasks/m7.md M7.1): weekly update pull requests for the npm
+# dependencies and for the actions the workflows pin.
+#
+# - One root ecosystem: the repository has a single root package-lock.json
+#   (no workspaces), so there is nothing per-service to configure.
+# - Weekly, not daily: the lockfile is a real dependency set with security
+#   patches arriving on their own schedule; a daily stream would bury a
+#   reviewable PR under its own noise.
+# - `open-pull-requests-limit: 5` bounds the concurrent queue; Dependabot
+#   rebases an existing PR instead of opening a sixth.
+# - Grouping keeps the two high-volume kinds together: patch and minor npm
+#   updates ship as one PR (they go through the same `npm ci` + gates), while
+#   a major stays on its own so a breaking upgrade is never approved blind.
+# - GitHub Actions updates are one PR per action, weekly.
+#
+# The update PR is subject to the same required checks as any other branch;
+# main accepts nothing else (ADR-070).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: '/'
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'chore(deps)'
+    groups:
+      npm-minor-and-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'chore(ci)'

@@ -498,18 +498,24 @@ npm run build
 
 ## CI/CD
 
-GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every pull request:
+GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every pull request
+as six parallel jobs:
 
-1. Install dependencies (`npm ci`)
-2. Generate Prisma clients
-3. Lint (`npm run lint`)
-4. Type check (`npm run typecheck`)
-5. Unit tests (`npm test`)
-6. Integration tests (`npm run test:int`)
-7. Build (`npm run build`)
-8. Validate Prisma schemas
+| Job | Gates |
+|-----|-------|
+| Lint and typecheck | `npm run lint`, `npm run typecheck` |
+| Unit tests | `npm test` |
+| Integration (INT1 / INT2 / INT3) | `npm run test:int:1` / `:2` / `:3` over Testcontainers |
+| Build | `npm run build`, `npm run prisma:validate` |
+| Boot smoke (e2e) | `npm run test:e2e` |
+| Kustomize | `kubectl kustomize` + `kubeconform` for the dev and prod-like overlays |
 
-All checks must pass before merge.
+Every job installs with `npm ci` on the Node version from `.nvmrc` (24) with
+the npm cache enabled, and regenerates the gitignored Prisma clients before
+its gate. `main` is protected: a mandatory pull request plus the required
+checks above, merged squash-only to keep the history linear.
+`.github/dependabot.yml` opens weekly update pull requests for npm and for the
+GitHub Actions the workflows pin.
 
 ## License
 
