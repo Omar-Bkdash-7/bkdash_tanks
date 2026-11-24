@@ -1,0 +1,31 @@
+# The plugins the broker loads (M6.9). The management image already enables
+# rabbitmq_management; the file spells both out because /etc/rabbitmq/
+# enabled_plugins REPLACES the image's default when it is mounted, and dropping
+# management would take the definitions export (M6.5) and the UI with it.
+#
+# rabbitmq_prometheus serves the broker's own metrics on 15692 — queue depth,
+# consumer counts and the dead-letter queues — which Prometheus scrapes from
+# the pod annotation like the services' /metrics.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-plugins
+  labels:
+    app.kubernetes.io/name: rabbitmq
+    app.kubernetes.io/part-of: bkdash
+data:
+  enabled_plugins: "[rabbitmq_management,rabbitmq_prometheus]."
+---
+# Per-queue series are OFF by default in the prometheus plugin (they can be
+# many). Without this the endpoint only publishes the sum across queues and a
+# dashboard cannot show that ONE queue is growing — the M6.9 acceptance check.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  labels:
+    app.kubernetes.io/name: rabbitmq
+    app.kubernetes.io/part-of: bkdash
+data:
+  rabbitmq.conf: |
+    prometheus.return_per_object_metrics = true

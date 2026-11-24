@@ -26,7 +26,11 @@ export const OtpRoute = (): MethodDecorator & ClassDecorator =>
  * same reason the JWT guard does (the k8s probes cannot carry decorators
  * and must never be rate-limited away).
  */
-const HEALTH_PROBES = /^\/health\/(live|ready)\/?$/;
+/**
+ * Readiness/liveness and the M6.9 scrape endpoint: Kubernetes and Prometheus
+ * must reach them even while the API sheds load.
+ */
+const HEALTH_PROBES = /^\/(health\/(live|ready)|metrics)\/?$/;
 
 /**
  * The framework's throttler guard with ONE behavioral addition: the health

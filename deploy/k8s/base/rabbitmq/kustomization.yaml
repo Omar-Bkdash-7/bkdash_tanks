@@ -4,5 +4,7 @@ kind: Kustomization
 resources:
   - statefulset.yaml
   - service.yaml
+  # The plugin list: management (M6.5, the UI) and prometheus (M6.9).
+  - enabled-plugins.yaml
   # Definitions export to the backup volume (M6.5).
   - definitions-backup-cronjob.yaml

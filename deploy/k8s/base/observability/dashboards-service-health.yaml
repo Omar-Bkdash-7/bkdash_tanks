@@ -1,0 +1,121 @@
+# The service-health dashboard (M6.9): request rate, error ratio, p95 latency,
+# CPU and memory, one line per service.
+#
+# Every series comes from the pods' own /metrics: `bkdash_http_*` for traffic
+# and the `bkdash_process_*` defaults for CPU and memory. That is why no
+# node-exporter or kube-state-metrics is deployed — the milestone asked for
+# "light".
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-service-health
+  labels:
+    app.kubernetes.io/name: grafana
+    grafana_dashboard: "1"
+data:
+  service-health.json: |-
+    {
+      "uid": "bkdash-service-health",
+      "title": "bkdash — service health",
+      "tags": ["bkdash"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-30m", "to": "now"},
+      "panels": [
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "Requests per second (by service)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (service) (rate(bkdash_http_requests_total[5m]))",
+              "legendFormat": "{{service}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "5xx ratio (5m)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 6, "x": 12, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(rate(bkdash_http_requests_total{status=~\"5..\"}[5m])) / clamp_min(sum(rate(bkdash_http_requests_total[5m])), 0.0001)",
+              "legendFormat": "5xx"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {"unit": "percentunit", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 0.05}]}},
+            "overrides": []
+          }
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Scrape targets up",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 6, "x": 18, "y": 0},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum(up)",
+              "legendFormat": "targets"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "p95 request duration (by service)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.95, sum by (le, service) (rate(bkdash_http_request_duration_seconds_bucket[5m])))",
+              "legendFormat": "{{service}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []}
+        },
+        {
+          "id": 5,
+          "type": "timeseries",
+          "title": "CPU (cores, by service)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (service) (rate(bkdash_process_cpu_seconds_total[1m]))",
+              "legendFormat": "{{service}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "Resident memory (by service)",
+          "datasource": {"type": "prometheus", "uid": "bkdash-prometheus"},
+          "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16},
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (service) (bkdash_process_resident_memory_bytes)",
+              "legendFormat": "{{service}}"
+            }
+          ],
+          "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []}
+        }
+      ]
+    }

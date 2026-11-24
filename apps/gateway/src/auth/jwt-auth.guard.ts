@@ -15,8 +15,12 @@ import { JwtVerifier } from './jwt-verifier.js';
 import { SESSION_REVOCATIONS } from '../tokens.js';
 import type { SessionRevocationStore } from '../revocation/revocation.store.js';
 
-/** The shared-lib health routes the guard must always let through. */
-const ALWAYS_PUBLIC = /^\/health\/(live|ready)\/?$/;
+/**
+ * The shared-lib routes the guard must always let through: the health probes
+ * and (M6.9) the Prometheus scrape target. Both live in @bkdash/common, which
+ * cannot carry the gateway's `@Public` decorator.
+ */
+const ALWAYS_PUBLIC = /^\/(health\/(live|ready)|metrics)\/?$/;
 
 /**
  * The global authentication guard (docs/tasks/m1.md M1.7 + M1.8): verifies

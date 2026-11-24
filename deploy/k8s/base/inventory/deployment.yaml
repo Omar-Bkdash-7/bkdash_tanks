@@ -31,6 +31,12 @@ spec:
       labels:
         app.kubernetes.io/name: inventory
         app.kubernetes.io/part-of: bkdash
+      annotations:
+        # M6.9: Prometheus scrapes this pod directly (the HTTPRoute never
+        # forwards /metrics).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: /metrics
     spec:
       serviceAccountName: inventory
       # The runtime image's appuser (Dockerfile: uid/gid 10001).

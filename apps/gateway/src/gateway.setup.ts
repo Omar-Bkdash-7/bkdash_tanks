@@ -25,7 +25,9 @@ export function configureGatewayApp(
   }
 
   app.setGlobalPrefix('v1', {
-    exclude: ['health/live', 'health/ready'],
+    // `/metrics` is the M6.9 scrape endpoint: it lives outside the versioned
+    // API surface, exactly like the probes.
+    exclude: ['health/live', 'health/ready', 'metrics'],
   });
 
   const document = SwaggerModule.createDocument(

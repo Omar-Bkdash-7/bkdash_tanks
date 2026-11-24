@@ -1,4 +1,5 @@
 import type { Channel, ConsumeMessage } from 'amqplib';
+import { eventsFailedTotal, eventsProcessedTotal } from '@bkdash/common';
 import { parseEventEnvelope, type EventEnvelope } from '@bkdash/contracts';
 import { InFlight } from './drain.js';
 import { RETRY_DELAYS_MS, delayQueueName } from './topology.js';
@@ -104,6 +105,7 @@ export abstract class EventConsumer {
       const envelope = parseEventEnvelope(parsed);
       await this.handleEnvelope(envelope);
       await this.channel.ack(message);
+      eventsProcessedTotal.inc({ event: envelope.type });
     } catch (error) {
       await this.handleFailure(message, retryCount, error);
     }
@@ -115,6 +117,9 @@ export abstract class EventConsumer {
     error: unknown,
   ): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
+    // The routing key is the full event name; a parse failure has no envelope
+    // to read it from, so the key is the only label available either way.
+    const event = message.fields.routingKey || 'unknown';
 
     // Poison message (parse/validation failure) or exhausted retries → DLQ
     if (
@@ -123,12 +128,14 @@ export abstract class EventConsumer {
     ) {
       await this.sendToDlq(message, retryCount, reason);
       await this.channel.ack(message);
+      eventsFailedTotal.inc({ event, reason: 'dlq' });
       return;
     }
 
     // Retriable failure → delay queue
     await this.sendToDelayQueue(message, retryCount);
     await this.channel.ack(message);
+    eventsFailedTotal.inc({ event, reason: 'retry' });
   }
 
   private isPoisonMessage(error: unknown): boolean {

@@ -304,3 +304,93 @@ spec:
       ports:
         - protocol: TCP
           port: 15672
+
+---
+# M6.9 — observability. Prometheus scrapes the annotated pod ports directly:
+# every app's 3000, the broker's 15692 and its own 9090. Nothing here exposes a
+# service to the internet; the Gateway route never matches /metrics at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-metrics-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 15692
+        - protocol: TCP
+          port: 9090
+---
+# Prometheus reaches the pods it scrapes, and Grafana reaches Prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-observability-egress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - prometheus
+          - grafana
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 15692
+        - protocol: TCP
+          port: 9090
+    # Pod discovery: Prometheus reads the pod list from the API server, whose
+    # address in kind is the node itself, outside every pod selector.
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.0/16
+      ports:
+        - protocol: TCP
+          port: 6443
+---
+# Grafana's own UI and Prometheus's API answer inside the cluster (the drill and
+# an operator use ).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-observability-ingress
+  labels:
+    app.kubernetes.io/part-of: bkdash
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - prometheus
+          - grafana
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 3000
