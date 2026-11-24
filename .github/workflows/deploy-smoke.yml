@@ -1,0 +1,174 @@
+# Deployment test on kind (docs/tasks/m7.md M7.2).
+#
+# Every pull request brings the platform up on a real cluster before it can
+# merge: a kind node is created on the runner, the ten images (nine services
+# plus the migration image) are built for this commit and loaded into it, the
+# dev overlay is applied and waited on, and then the milestone acceptance walks
+# run in sequence — scripts/smoke-m1.sh through scripts/smoke-m5.sh, the same
+# commands a developer runs after `npm run k8s:up`.
+#
+# What this adds to the gates of ci.yml: those prove the code compiles and the
+# units agree; this proves the platform serves. The walks are HTTP against the
+# Gateway on localhost:8080 — the path a client takes — and they assert figures
+# (onHand 10 exactly once, COGS 400, net -254,650) rather than status codes, so
+# a service that boots but computes the wrong stock or money fails here and
+# nowhere else.
+#
+# It reuses scripts/k8s-up.sh, the developer's own entry point, instead of
+# repeating its steps: cluster creation, the Envoy Gateway and cert-manager
+# installs, the image build and load, and the schema-before-workloads ordering
+# are the sequence built up through M1.11-M6.7, so CI has no second definition
+# of "how the platform comes up" to drift from.
+#
+# Two clusters, deliberately. scripts/smoke-m4.sh sells on the current business
+# day, and scripts/smoke-m5.sh asserts that day's profit and loss against a
+# hand table — a second M4 sale on the same factory day doubles the revenue the
+# table expects. smoke-m5 opens with the M4 walk itself, so to keep the
+# sequence m1 -> m5 literal the cluster is recreated before m5, which is what
+# the M5 walk documents: a fresh cluster or a new day makes the walk comparable
+# again. The images are already in the host's Docker, so the second `up` skips
+# every build and only recreates the node.
+#
+# - The versions scripts/k8s-up.sh pins are pinned here too (Envoy Gateway,
+#   cert-manager, metrics-server), so a run never depends on what a chart calls
+#   current.
+# - kind is installed at a pinned release; kubectl, helm and Docker are
+#   preinstalled on GitHub-hosted ubuntu runners.
+# - Mailpit is not published by the cluster, so the walks read the OTP codes
+#   over a port-forward — the same `kubectl port-forward svc/mailpit
+#   8025:8025` the smoke scripts' headers ask a developer for.
+# - On failure the pods, events, descriptions and logs of the three namespaces
+#   are uploaded as `kind-logs`: a red deploy test that said only "step failed"
+#   would cost another long run to diagnose.
+name: Deploy smoke
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per PR ref; a new push supersedes it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_VERSION: v0.33.0
+  EG_VERSION: v1.10.0
+  CERT_MANAGER_VERSION: v1.21.3
+  METRICS_SERVER_VERSION: v0.9.1
+
+jobs:
+  kind:
+    name: Deploy on kind
+    runs-on: ubuntu-latest
+    # About 50 minutes on a hosted runner: two image-cached cluster setups,
+    # five acceptance walks and the reuse of one image build. The ceiling is
+    # generous because a walk that waits out the OTP resend damper is slow by
+    # design, not by fault.
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+
+      - name: Install kind (pinned)
+        run: |
+          curl -sSfL -o /tmp/kind \
+            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          kind version
+          helm version --short
+          kubectl version --client
+
+      # scripts/k8s-up.sh does the whole sequence: the dev Secrets, the cluster,
+      # metrics-server, Envoy Gateway, cert-manager, the images, the migration
+      # Jobs, the Deployments and the waits. The same script, and therefore the
+      # same ordering guarantees, as a developer's laptop.
+      - name: Bring the platform up
+        run: npm run k8s:up
+
+      # The images are inside the node by now; the builder cache is the largest
+      # thing left on the runner's disk, and nothing below builds a second time.
+      - name: Reclaim the build cache
+        run: docker builder prune -af
+
+      - name: Run the m1 to m4 acceptance walks
+        run: |
+          set -euo pipefail
+          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
+            >/tmp/mailpit-port-forward.log 2>&1 &
+          forward=$!
+          trap 'kill "$forward" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          for walk in smoke-m1 smoke-m2 smoke-m3 smoke-m4; do
+            echo "::group::$walk"
+            bash "scripts/$walk.sh"
+            echo "::endgroup::"
+          done
+
+      # The M5 walk's profit-and-loss and cash-flow assertions are for one
+      # factory day with no earlier activity (see the header). Recreating the
+      # cluster is the documented way to get that day back, and the images are
+      # already built, so this costs the node and the infrastructure only.
+      - name: Recreate the cluster for the m5 walk
+        run: |
+          npm run k8s:down
+          npm run k8s:up
+
+      # smoke-m5 runs the M4 walk itself (its step 0), so this single command
+      # exercises the whole M4 scenario again on the fresh ledger and then the
+      # people-and-money half.
+      - name: Run the m5 acceptance walk
+        run: |
+          set -euo pipefail
+          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
+            >/tmp/mailpit-port-forward.log 2>&1 &
+          forward=$!
+          trap 'kill "$forward" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          bash scripts/smoke-m5.sh
+
+      - name: Collect the cluster state and logs
+        if: failure()
+        run: |
+          mkdir -p /tmp/k8s-logs
+          for namespace in bkdash envoy-gateway-system cert-manager; do
+            kubectl -n "$namespace" get pods -o wide \
+              >"/tmp/k8s-logs/$namespace-pods.txt" 2>&1 || true
+            kubectl -n "$namespace" get events --sort-by=.lastTimestamp \
+              >"/tmp/k8s-logs/$namespace-events.txt" 2>&1 || true
+            kubectl -n "$namespace" describe pods \
+              >"/tmp/k8s-logs/$namespace-describe.txt" 2>&1 || true
+            while read -r pod; do
+              kubectl -n "$namespace" logs "$pod" \
+                --all-containers --tail=1000 --prefix \
+                >"/tmp/k8s-logs/$namespace-${pod#pod/}.log" 2>&1 || true
+            done < <(kubectl -n "$namespace" get pods -o name 2>/dev/null || true)
+          done
+          kubectl -n bkdash get jobs >/tmp/k8s-logs/jobs.txt 2>&1 || true
+          kubectl -n bkdash get pvc >/tmp/k8s-logs/pvc.txt 2>&1 || true
+          kubectl get gateway,httproute -A >/tmp/k8s-logs/gateway.txt 2>&1 || true
+
+      - name: Upload the cluster state and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-logs
+          path: /tmp/k8s-logs
+          retention-days: 7
+          if-no-files-found: warn

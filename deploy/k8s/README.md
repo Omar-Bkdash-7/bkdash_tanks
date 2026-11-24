@@ -364,6 +364,36 @@ consumer and fails unless the depth returns to 0. It restores the replica count
 on every exit path. Queue names are routing keys here — `notification.auth`
 does not exist, and watching it returns an empty vector forever.
 
+## In CI
+
+Two workflows take this tree past the laptop (M7.2).
+
+`.github/workflows/deploy-smoke.yml` runs on every pull request. It installs a
+pinned kind, runs `npm run k8s:up` unchanged — the cluster, Envoy Gateway,
+cert-manager, metrics-server, the images, the migrations, the rollouts — and
+then runs `scripts/smoke-m1.sh` … `scripts/smoke-m5.sh` in order against the
+Gateway on `localhost:8080`, reading the login codes over a `kubectl
+port-forward` to Mailpit. The M4 walk sells on the current business day and the
+M5 walk asserts that day's profit and loss, so the cluster is recreated before
+m5: that is the "fresh cluster or a new day" the M5 script's header asks a
+developer for. A failure uploads the pods, events, descriptions and logs of
+`bkdash`, `envoy-gateway-system` and `cert-manager` as the `kind-logs`
+artifact.
+
+`.github/workflows/release.yml` runs on a `v*` tag. It publishes every image
+plus `bkdash-migrate` at the release tag (and `sha-<short>`), then creates a
+GitHub Release carrying generated notes and two rendered manifests:
+
+- `manifests-dev-<tag>.yaml` — this dev overlay with `newTag` set to the
+  release, so `kubectl apply -f` puts that release on a kind cluster;
+- `manifests-prod-like-<tag>.yaml` — the prod-like overlay with the placeholder
+digests replaced by the ones the pushes reported and the image names pointed at
+GHCR, which is the digest pinning M6.6 describes.
+
+The tag images live in that workflow rather than in `images.yml` (M1.13),
+which publishes the branch images: one owner per ref, so a tag push does not
+build the same ten images twice.
+
 ## Not here yet
 
 NetworkPolicies and digest pinning are M6.6 and are in the tree; long-term
