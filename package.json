@@ -76,7 +76,7 @@
     "@testcontainers/rabbitmq": "^12.2.1",
     "@testcontainers/redis": "^12.2.1",
     "@types/express": "^5.0.0",
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.6.6",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.0.0",
