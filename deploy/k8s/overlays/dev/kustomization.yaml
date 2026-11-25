@@ -10,6 +10,11 @@
 #   labels       the stage marker every object carries.
 #   secrets.yaml the three development Secrets (gitignored, generated from
 #                secrets.example.yaml on the first `npm run k8s:up`).
+#   auth-rate-limit.yaml
+#                a patch (not a resource): the seeded ADMIN's OTP budget, raised
+#                so the acceptance walks (m1 to m5 in one run, M7.2) can each
+#                sign in with the same account; the window and every other
+#                limit stay as designed.
 #
 #   npm run k8s:apply -- dev
 #
@@ -34,6 +39,11 @@ resources:
   - ../../base
   - secrets.yaml
   - autoscaling.yaml
+
+patches:
+  # The seeded ADMIN's OTP budget, sized for a full run of the acceptance walks
+  # (M7.2). Production keeps the default; see the file's header.
+  - path: auth-rate-limit.yaml
 
 images:
   - name: bkdash/auth

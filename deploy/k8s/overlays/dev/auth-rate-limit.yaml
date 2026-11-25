@@ -1,0 +1,31 @@
+# The seeded ADMIN's OTP budget on the dev stage (M7.2).
+#
+# The acceptance walks (scripts/smoke-m2.sh ... scripts/smoke-m5.sh) all sign
+# in as the bootstrap account, and a sequential run of them performs five
+# logins within about ten minutes - more requests than that, because a walk
+# that meets the 60-second resend damper asks again after it clears and waits
+# for a NEW message (the walks' ask-and-wait loop).
+#
+# The production policy is five OTP requests per email per fifteen minutes
+# (apps/auth/src/config/rate-limit.config.ts: AUTH_OTP_EMAIL_LIMIT). That is
+# the right damper on a login route, and it is exactly what a full run of the
+# walks trips - the sixth ask is answered with the constant 202 and sends
+# nothing, so the walk sees "no email" rather than a limit.
+#
+# So the dev stage raises the per-email ceiling and leaves everything else
+# alone: the window stays fifteen minutes, and the limiter is still proved by
+# the suites that set their own values (apps/auth's rate-limit specs and the
+# gateway's rate-limit e2e spec), which do not read this file. A stage that
+# serves real users keeps the default.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+spec:
+  template:
+    spec:
+      containers:
+        - name: auth
+          env:
+            - name: AUTH_OTP_EMAIL_LIMIT
+              value: "20"
