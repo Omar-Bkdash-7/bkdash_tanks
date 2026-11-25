@@ -90,34 +90,48 @@ until curl -fsS "$GATEWAY_URL/health/ready" >/dev/null 2>&1; do
 done
 echo "   ready"
 
-say "2/10 request the login code for $ADMIN_EMAIL"
-# The damper is per email: a second run inside the resend interval waits.
-deadline=$(deadline_in 90)
-until :; do
-  request POST /v1/auth/otp/request "{\"email\":\"$ADMIN_EMAIL\"}"
-  if [ "$STATUS" = "202" ]; then break; fi
-  if [ "$STATUS" = "429" ] && ! expired "$deadline"; then
-    sleep 5
-    continue
-  fi
-  die "otp request answered $STATUS — $BODY"
-done
-echo "   accepted"
+# The newest message already in Mailpit: the code is read only after a NEW one
+# arrives, so a re-run cannot pick the previous run's (already used) code.
+newest_message_id() {
+  curl -sS "$MAILPIT_URL/api/v1/search?query=to%3A${ADMIN_EMAIL}" |
+    grep -o '"ID":"[^"]*"' | head -1 | cut -d'"' -f4 || true
+}
 
-say "3/10 read the code from Mailpit"
-deadline=$(deadline_in "$MAIL_TIMEOUT_SECONDS")
+say "2/10 request the login code for $ADMIN_EMAIL"
+# The resend damper answers 202 even when it sends nothing (a code was issued
+# moments ago), so a request is not proof of a mail: the walk asks, waits for a
+# NEW message, and asks again until the damper clears - within one deadline.
+MAIL_BEFORE="$(newest_message_id)"
+# A damped request costs a whole resend interval (AUTH_OTP_RESEND_INTERVAL_SECONDS),
+# so the retries are spaced by more than that rather than hammering the damper.
+RESEND_WAIT_SECONDS="${RESEND_WAIT_SECONDS:-61}"
+MAIL_DEADLINE_SECONDS=$((MAIL_TIMEOUT_SECONDS + 3 * RESEND_WAIT_SECONDS))
+deadline=$(deadline_in "$MAIL_DEADLINE_SECONDS")
 MESSAGE_ID=""
 while :; do
-  MESSAGE_ID="$(
-    curl -sS "$MAILPIT_URL/api/v1/search?query=to%3A${ADMIN_EMAIL}" |
-      grep -o '"ID":"[^"]*"' | head -1 | cut -d'"' -f4 || true
-  )"
-  if [ -n "$MESSAGE_ID" ]; then break; fi
+  request POST /v1/auth/otp/request "{\"email\":\"$ADMIN_EMAIL\"}"
+  case "$STATUS" in
+    202 | 429) ;;
+    *) die "otp request answered $STATUS - $BODY" ;;
+  esac
+  wait_until=$(deadline_in 25)
+  while :; do
+    CANDIDATE="$(newest_message_id)"
+    if [ -n "$CANDIDATE" ] && [ "$CANDIDATE" != "$MAIL_BEFORE" ]; then
+      MESSAGE_ID="$CANDIDATE"
+      break 2
+    fi
+    if expired "$wait_until"; then break; fi
+    sleep 2
+  done
   if expired "$deadline"; then
-    die "no email for $ADMIN_EMAIL within ${MAIL_TIMEOUT_SECONDS}s (is Mailpit port-forwarded?)"
+    die "no new email for $ADMIN_EMAIL after ${MAIL_DEADLINE_SECONDS}s (is Mailpit port-forwarded?)"
   fi
-  sleep 2
+  echo "   no code yet (the resend damper); waiting ${RESEND_WAIT_SECONDS}s and asking again"
+  sleep "$RESEND_WAIT_SECONDS"
 done
+
+say "3/10 read the code from the message this run asked for"
 CODE="$(
   curl -sS "$MAILPIT_URL/api/v1/message/$MESSAGE_ID" |
     grep -oE '[0-9]{6}' | head -1 || true
