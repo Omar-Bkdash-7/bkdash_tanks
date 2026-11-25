@@ -181,11 +181,18 @@ export function prepareSale(token, options = {}) {
   const stock = String(options.stock ?? 3);
   const unitPrice = options.unitPrice ?? '200';
   const unitCost = options.unitCost ?? '100';
+  // Two scenarios run in one pass with the same RUN_TAG (run.sh runs them back
+  // to back), so the documents each one creates carry its own codes: a shared
+  // customer code is a 409, a shared price list is a duplicate, and the runner
+  // reads the rows back by these same strings afterwards.
+  const sku = options.sku ?? `LOAD-${RUN_TAG}-PRD`;
+  const priceListCode = options.priceListCode ?? `LP-${RUN_TAG}`;
+  const customerCode = options.customerCode ?? `LC-${RUN_TAG}`;
 
   const item = post(
     '/v1/items',
     {
-      sku: `LOAD-${RUN_TAG}-PRD`,
+      sku,
       type: 'FINISHED_GOOD',
       name: 'Load test tank',
       unitCode: 'PCS',
@@ -218,7 +225,7 @@ export function prepareSale(token, options = {}) {
   const list = post(
     '/v1/price-lists',
     {
-      code: `LP-${RUN_TAG}`,
+      code: priceListCode,
       name: 'Load test list',
       isDefault: true,
       items: [{ itemId, currency: 'SYP', minQty: '1', unitPrice }],
@@ -232,7 +239,7 @@ export function prepareSale(token, options = {}) {
   const customer = post(
     '/v1/customers',
     {
-      code: `LC-${RUN_TAG}`,
+      code: customerCode,
       type: 'WHOLESALE',
       name: 'Load test customer',
       priceListId,

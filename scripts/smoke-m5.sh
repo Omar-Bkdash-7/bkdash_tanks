@@ -222,7 +222,10 @@ echo "   signed in"
 
 STAMP="$(date +%s)"
 TAG="$(printf '%s' "$STAMP" | tail -c 7)"
-DAY="$(date -u +%Y-%m-%d)"
+# The factory's calendar day, not the runner's: the services default a document
+# to FACTORY_TIMEZONE's day, so between 21:00 and 24:00 UTC a UTC day asks the
+# reports for the day before the one the documents were filed under.
+DAY="$(TZ="${FACTORY_TIMEZONE:-Asia/Damascus}" date +%Y-%m-%d)"
 
 say "2/9 a daily worker at 100,000 SYP, paid from today"
 request POST /v1/workers \

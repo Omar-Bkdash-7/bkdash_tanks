@@ -40,6 +40,9 @@ const UNITS = Number(__ENV.UNITS || 2);
 const TICKET = '100';
 
 export const options = {
+  // setup() signs in (see stock-race.js): the resend damper can hold the code
+  // back for a minute, which k6's default deadline would not survive.
+  setupTimeout: '6m',
   scenarios: {
     race: {
       executor: 'per-vu-iterations',
@@ -63,6 +66,11 @@ export function setup() {
   const { itemId, customerId } = prepareSale(token, {
     stock: UNITS,
     unitPrice: UNIT_PRICE,
+    // The stock race runs in the same pass under the same RUN_TAG, so this
+    // world needs its own codes (run.sh reads the customer back by CP-…).
+    sku: `LOAD-${RUN_TAG}-PAY`,
+    priceListCode: `PP-${RUN_TAG}`,
+    customerCode: `CP-${RUN_TAG}`,
   });
   const invoiceId = draftInvoice(token, customerId, itemId, UNITS);
   mustOk(
@@ -100,7 +108,13 @@ export default function (data) {
           method: 'CASH',
           reference: invoiceId,
         }),
-        params: { headers: headers(token, key), tags: { name: '/v1/payments' } },
+        params: {
+          headers: headers(token, key),
+          tags: { name: '/v1/payments' },
+          // A refused duplicate (409 request_in_progress / 422) is an answer
+          // this race asserts on; without it k6 books it as a failed request.
+          responseCallback: http.expectedStatuses(200, 201, 409, 422),
+        },
       });
     }
   }

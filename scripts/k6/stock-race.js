@@ -38,6 +38,10 @@ const STOCK = Number(__ENV.STOCK || 3);
 const INVOICES = Number(__ENV.INVOICES || 6);
 
 export const options = {
+  // setup() signs in, and the login mail can be held back by Mailpit's 60 s
+  // resend damper when a smoke walk has just asked for a code: k6's default
+  // 60 s setup deadline would kill the run while it is still waiting.
+  setupTimeout: '6m',
   scenarios: {
     race: {
       executor: 'per-vu-iterations',
@@ -84,6 +88,9 @@ export default function (data) {
       params: {
         headers: headers(token, `${RUN_TAG}-inv-${invoiceId}`),
         tags: { name: '/v1/invoices/:id/confirm' },
+        // A 409 is an answer here, not a failure: k6 counts every non-2xx as a
+        // failed request unless the route declares what it expects.
+        responseCallback: http.expectedStatuses(200, 201, 409),
       },
     })),
   );
