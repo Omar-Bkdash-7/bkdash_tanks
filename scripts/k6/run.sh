@@ -39,8 +39,23 @@ command -v kubectl >/dev/null 2>&1 || fail 'kubectl is not on the PATH (the inva
 
 curl -fsS --max-time 5 "$GATEWAY_URL/health/ready" >/dev/null \
   || fail "the Gateway at $GATEWAY_URL is not ready (npm run k8s:up; kind publishes port 80)"
-curl -fsS --max-time 5 "$MAILPIT_URL/api/v1/info" >/dev/null \
-  || fail "Mailpit at $MAILPIT_URL is not reachable (kubectl -n $NAMESPACE port-forward svc/mailpit 8025:8025)"
+
+# Mailpit arrives through scripts/mailpit-forward.sh, so the probe asks the
+# endpoint that wrapper has just proved, and it retries: a forward that has
+# only just been opened can accept the connection and stay silent until
+# kubectl has finished binding to the pod.
+mailpit_ready=0
+for _ in $(seq 1 15); do
+  if curl -fsS --max-time 10 "$MAILPIT_URL/api/v1/messages?limit=1" >/dev/null 2>&1; then
+    mailpit_ready=1
+    break
+  fi
+  sleep 2
+done
+if [ "$mailpit_ready" -ne 1 ]; then
+  tail -5 "${MAILPIT_FORWARD_LOG:-/tmp/mailpit-port-forward.log}" >&2 2>/dev/null || true
+  fail "Mailpit at $MAILPIT_URL is not reachable (kubectl -n $NAMESPACE port-forward svc/mailpit 8025:8025)"
+fi
 
 mkdir -p "$OUT_DIR"
 printf 'load run %s — image %s, out %s\n' "$RUN_TAG" "$K6_IMAGE" "$OUT_DIR"
