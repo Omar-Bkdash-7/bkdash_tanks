@@ -1,0 +1,42 @@
+# Secret scanning policy (docs/tasks/m7.md M7.3).
+#
+# .github/workflows/security.yml runs
+#
+#   gitleaks git --config security/gitleaks.toml .
+#
+# over the whole history, not just the checkout: a credential that was committed
+# and then removed is still a leaked credential.
+#
+# The rules are gitleaks' own (`[extend] useDefault`), so a new upstream rule
+# arrives with the pinned version and this file never re-implements detection.
+# It holds exceptions only, and every exception is a path plus the reason it is
+# safe.
+#
+# A path, not a line, because the scan covers history: the finding may sit in a
+# commit whose line numbers no longer match today's file, and a `gitleaks:allow`
+# comment added now would not silence it.
+#
+# The rule for adding one: the value must be synthetic — a test fixture, a
+# documentation placeholder, or the development key pair that never leaves
+# kind/compose. A real credential is rotated, not allowlisted.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic e2e fixtures: the literal test pepper (e2e-otp-pepper-...) and the key pairs the tests generate in their own process. Nothing here is a deployed credential."
+paths = [
+  '''^apps/auth/test/(user-management|register-refresh-logout|otp-rpc-flow)\.e2e-spec\.ts$''',
+  '''^apps/gateway/test/identity\.e2e-spec\.ts$''',
+]
+
+[[allowlists]]
+description = "OpenAPI examples: truncated JWT-shaped strings (eyJhbGci... ) that document the request body, not a token anyone can present."
+paths = ['''^apps/gateway/src/identity/identity\.openapi\.ts$''']
+
+[[allowlists]]
+description = "The dev overlay's committed development key pair. secrets.example.yaml is copied to secrets.yaml by scripts/k8s-up.sh and signs tokens on a local kind cluster only; the prod-like stage carries no Secrets at all (the manifests job fails if it does)."
+paths = ['''^deploy/k8s/overlays/dev/secrets\.example\.yaml$''']
+
+[[allowlists]]
+description = "NestJS boilerplate badge: the shields.io URL carries ?token=abc123def456, a public badge placeholder that arrives with the framework's README."
+paths = ['''^README\.md$''']
