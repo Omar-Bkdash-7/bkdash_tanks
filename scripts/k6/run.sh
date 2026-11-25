@@ -69,7 +69,10 @@ declare -a ran=()
 for scenario in $SCENARIOS; do
   printf '\n=== %s ===\n' "$scenario"
   set +e
-  docker run --rm --network host \
+  # The image runs k6 as an unprivileged user of its own, while OUT_DIR belongs
+  # to whoever started this script: pass that identity in, or the summary
+  # export cannot be written and the report shows no p95.
+  docker run --rm --network host --user "$(id -u):$(id -g)" \
     -v "$SCRIPT_DIR:/scripts:ro" \
     -v "$OUT_DIR:/out" \
     -e BASE_URL="$GATEWAY_URL" \
@@ -95,14 +98,16 @@ printf '\n=== invariants ===\n'
 invariant_failed=0
 
 check_stock() {
-  # sku|on_hand|sum(movements) for every item this run created.
+  # sku|on_hand|sum(movements) for the item the stock race created. The sku is
+  # exact: both scenarios run under one RUN_TAG, and a wildcard would also
+  # match the payments race's item and report on it instead.
   local rows
   rows="$(psql bkdash_inventory "SELECT i.sku || '|' || b.on_hand::text || '|' ||
       coalesce((SELECT sum(m.quantity) FROM stock_movements m WHERE m.item_id = i.id), 0)::text
     FROM stock_balances b JOIN items i ON i.id = b.item_id
-    WHERE i.sku LIKE 'LOAD-${RUN_TAG}-%'")"
+    WHERE i.sku = 'LOAD-${RUN_TAG}-PRD'")"
   if [ -z "$rows" ]; then
-    printf '  FAIL  stock: no balance row for LOAD-%s-* (the race did not run)\n' "$RUN_TAG"
+    printf '  FAIL  stock: no balance row for LOAD-%s-PRD (the race did not run)\n' "$RUN_TAG"
     invariant_failed=1
     return
   fi

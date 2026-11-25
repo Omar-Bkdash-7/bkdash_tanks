@@ -40,6 +40,9 @@ const UNITS = Number(__ENV.UNITS || 2);
 const TICKET = '100';
 
 export const options = {
+  // setup() signs in (see stock-race.js): the resend damper can hold the code
+  // back for a minute, which k6's default deadline would not survive.
+  setupTimeout: '6m',
   scenarios: {
     race: {
       executor: 'per-vu-iterations',
