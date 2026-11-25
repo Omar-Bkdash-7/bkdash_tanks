@@ -517,6 +517,21 @@ checks above, merged squash-only to keep the history linear.
 `.github/dependabot.yml` opens weekly update pull requests for npm and for the
 GitHub Actions the workflows pin.
 
+Two more workflows carry the deployment half:
+
+- **Deploy smoke** (`.github/workflows/deploy-smoke.yml`, every pull request)
+  creates a kind cluster on the runner, builds and loads the images for the
+  commit, applies the dev overlay through `npm run k8s:up`, and runs the
+  acceptance walks `scripts/smoke-m1.sh` through `scripts/smoke-m5.sh` against
+  the Gateway on `localhost:8080`. On failure the pods, events, descriptions
+  and logs of the cluster are uploaded as the `kind-logs` artifact. The walks
+  take about 50 minutes.
+- **Release** (`.github/workflows/release.yml`, every `v*` tag) publishes
+  `ghcr.io/<owner>/bkdash-<service>:<tag>` — the migration image included —
+  and creates a GitHub Release with generated notes and the rendered manifests
+  attached: the dev overlay on the release tag, the prod-like overlay on the
+  published digests.
+
 ## License
 
 UNLICENSED - Private project

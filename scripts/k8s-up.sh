@@ -321,7 +321,7 @@ by the kind node itself:
 The UIs are not published by the cluster -- reach them with a port-forward:
 
   kubectl -n bkdash port-forward svc/rabbitmq 15673:15672 # http://localhost:15673 (admin)
-  kubectl -n bkdash port-forward svc/mailpit 8025:8025    # smoke-m1/m2 read the code here
+  kubectl -n bkdash port-forward svc/mailpit 8025:8025    # the Mailpit UI; the walks open their own
 
 15673 rather than 15672 avoids the compose broker. PostgreSQL and Redis are
 in-cluster only; `kubectl -n bkdash exec` reaches them.
