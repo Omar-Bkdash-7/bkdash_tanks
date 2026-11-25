@@ -29,6 +29,21 @@
 # again. The images are already in the host's Docker, so the second `up` skips
 # every build and only recreates the node.
 #
+# The walks are four numbered steps — 1/4 m1+m2, 2/4 m3, 3/4 m4, 4/4 the
+# recreation and m5 — because a step that fails stops the ones after it: the
+# first version of this job ran them in one loop and therefore named one broken
+# walk per fifty-minute run. Each walk step is `continue-on-error` and the
+# "Report the walks" step turns the four recorded outcomes into the job's
+# verdict, as a table in the job summary. The order is still literally
+# m1 -> m5, and each step opens its own Mailpit port-forward so it can be
+# re-run on its own.
+#
+# m1 and m2 share a step because they drive different objects (an account and
+# its OTPs; an item, a supplier and a purchase invoice) and the same step still
+# runs m2 after a failed m1. The recreation inside 4/4 is what makes the log
+# capture before it necessary: it replaces the node, and with it the evidence a
+# failed 1/4-3/4 left behind.
+#
 # - The versions scripts/k8s-up.sh pins are pinned here too (Envoy Gateway,
 #   cert-manager, metrics-server), so a run never depends on what a chart calls
 #   current.
@@ -97,7 +112,13 @@ jobs:
       - name: Reclaim the build cache
         run: docker builder prune -af
 
-      - name: Run the m1 to m4 acceptance walks
+      # The walks run in the milestone's order, one numbered step per group,
+      # and each one records its outcome instead of ending the job (see the
+      # header). A step opens its own port-forward to Mailpit so that re-running
+      # it alone — the thing a red run asks for — needs nothing else.
+      - name: 1/4 — the m1 and m2 walks
+        id: m1m2
+        continue-on-error: true
         run: |
           set -euo pipefail
           kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
@@ -110,27 +131,81 @@ jobs:
             fi
             sleep 1
           done
-          for walk in smoke-m1 smoke-m2 smoke-m3 smoke-m4; do
+          # m2 keeps its verdict when m1 fails: they share no object.
+          status=0
+          for walk in smoke-m1 smoke-m2; do
             echo "::group::$walk"
-            bash "scripts/$walk.sh"
+            if ! bash "scripts/$walk.sh"; then
+              status=1
+            fi
             echo "::endgroup::"
           done
+          exit "$status"
+
+      - name: 2/4 — the m3 walk
+        id: m3
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
+            >/tmp/mailpit-port-forward.log 2>&1 &
+          forward=$!
+          trap 'kill "$forward" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          bash scripts/smoke-m3.sh
+
+      - name: 3/4 — the m4 walk
+        id: m4
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
+            >/tmp/mailpit-port-forward.log 2>&1 &
+          forward=$!
+          trap 'kill "$forward" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          bash scripts/smoke-m4.sh
+
+      # 4/4 replaces the node, so whatever a failed 1/4-3/4 left in it has to
+      # be read first — otherwise the artifact describes the second cluster and
+      # the walk's own failure becomes unreproducible.
+      - name: Save the state a failed walk left behind
+        if: always() && (steps.m1m2.outcome != 'success' || steps.m3.outcome != 'success' || steps.m4.outcome != 'success')
+        run: bash scripts/collect-cluster-logs.sh /tmp/k8s-logs-early
+
+      - name: Upload the state a failed walk left behind
+        if: always() && (steps.m1m2.outcome != 'success' || steps.m3.outcome != 'success' || steps.m4.outcome != 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-logs-early
+          path: /tmp/k8s-logs-early
+          retention-days: 7
+          if-no-files-found: warn
 
       # The M5 walk's profit-and-loss and cash-flow assertions are for one
       # factory day with no earlier activity (see the header). Recreating the
       # cluster is the documented way to get that day back, and the images are
       # already built, so this costs the node and the infrastructure only.
-      - name: Recreate the cluster for the m5 walk
-        run: |
-          npm run k8s:down
-          npm run k8s:up
-
-      # smoke-m5 runs the M4 walk itself (its step 0), so this single command
+      # smoke-m5 runs the M4 walk itself (its step 0), so this single step
       # exercises the whole M4 scenario again on the fresh ledger and then the
       # people-and-money half.
-      - name: Run the m5 acceptance walk
+      - name: 4/4 — recreate the cluster and run the m5 walk
+        id: m5
+        continue-on-error: true
         run: |
           set -euo pipefail
+          npm run k8s:down
+          npm run k8s:up
           kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
             >/tmp/mailpit-port-forward.log 2>&1 &
           forward=$!
@@ -143,26 +218,41 @@ jobs:
           done
           bash scripts/smoke-m5.sh
 
+      # The one place the job turns red: the four outcomes, in order, as a table
+      # in the run summary and as the failure that names them in the log.
+      - name: Report the walks
+        if: always()
+        env:
+          M1_M2: ${{ steps.m1m2.outcome }}
+          M3: ${{ steps.m3.outcome }}
+          M4: ${{ steps.m4.outcome }}
+          M5: ${{ steps.m5.outcome }}
+        run: |
+          set -euo pipefail
+          printf '| Step | Walks | Result |\n| --- | --- | --- |\n' \
+            >>"$GITHUB_STEP_SUMMARY"
+          printf '%-6s %-9s %s\n' STEP WALKS RESULT
+          failed=0
+          for entry in "1/4:m1+m2:$M1_M2" "2/4:m3:$M3" "3/4:m4:$M4" "4/4:m5:$M5"; do
+            step="${entry%%:*}"
+            rest="${entry#*:}"
+            walks="${rest%%:*}"
+            result="${rest#*:}"
+            printf '%-6s %-9s %s\n' "$step" "$walks" "$result"
+            printf '| %s | %s | %s |\n' "$step" "$walks" "$result" \
+              >>"$GITHUB_STEP_SUMMARY"
+            if [ "$result" != success ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo '::error::At least one acceptance walk did not pass — see the table above.'
+            exit 1
+          fi
+
       - name: Collect the cluster state and logs
         if: failure()
-        run: |
-          mkdir -p /tmp/k8s-logs
-          for namespace in bkdash envoy-gateway-system cert-manager; do
-            kubectl -n "$namespace" get pods -o wide \
-              >"/tmp/k8s-logs/$namespace-pods.txt" 2>&1 || true
-            kubectl -n "$namespace" get events --sort-by=.lastTimestamp \
-              >"/tmp/k8s-logs/$namespace-events.txt" 2>&1 || true
-            kubectl -n "$namespace" describe pods \
-              >"/tmp/k8s-logs/$namespace-describe.txt" 2>&1 || true
-            while read -r pod; do
-              kubectl -n "$namespace" logs "$pod" \
-                --all-containers --tail=1000 --prefix \
-                >"/tmp/k8s-logs/$namespace-${pod#pod/}.log" 2>&1 || true
-            done < <(kubectl -n "$namespace" get pods -o name 2>/dev/null || true)
-          done
-          kubectl -n bkdash get jobs >/tmp/k8s-logs/jobs.txt 2>&1 || true
-          kubectl -n bkdash get pvc >/tmp/k8s-logs/pvc.txt 2>&1 || true
-          kubectl get gateway,httproute -A >/tmp/k8s-logs/gateway.txt 2>&1 || true
+        run: bash scripts/collect-cluster-logs.sh /tmp/k8s-logs
 
       - name: Upload the cluster state and logs
         if: failure()

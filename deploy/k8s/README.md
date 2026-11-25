@@ -371,14 +371,31 @@ Two workflows take this tree past the laptop (M7.2).
 `.github/workflows/deploy-smoke.yml` runs on every pull request. It installs a
 pinned kind, runs `npm run k8s:up` unchanged — the cluster, Envoy Gateway,
 cert-manager, metrics-server, the images, the migrations, the rollouts — and
-then runs `scripts/smoke-m1.sh` … `scripts/smoke-m5.sh` in order against the
-Gateway on `localhost:8080`, reading the login codes over a `kubectl
-port-forward` to Mailpit. The M4 walk sells on the current business day and the
-M5 walk asserts that day's profit and loss, so the cluster is recreated before
-m5: that is the "fresh cluster or a new day" the M5 script's header asks a
-developer for. A failure uploads the pods, events, descriptions and logs of
-`bkdash`, `envoy-gateway-system` and `cert-manager` as the `kind-logs`
-artifact.
+then runs the walks against the Gateway on `localhost:8080`, reading the login
+codes over a `kubectl port-forward` to Mailpit.
+
+The walks are four numbered steps, in the milestone's order: **1/4**
+`smoke-m1` and `smoke-m2`, **2/4** `smoke-m3`, **3/4** `smoke-m4`, **4/4** the
+cluster recreation and `smoke-m5`. Each carries `continue-on-error`, and a
+**Report the walks** step prints the four outcomes, writes the same table to
+the job summary and fails the job if any is not `success` — one run names every
+broken walk instead of stopping at the first, while the sequence stays
+literally m1 → m5. Each walk step opens its own port-forward, so a single step
+can be re-run on its own. The M4 walk sells on the current business day and the
+M5 walk asserts that day's profit and loss, so the cluster is recreated inside
+4/4: that is the "fresh cluster or a new day" the M5 script's header asks a
+developer for.
+
+`scripts/collect-cluster-logs.sh` is what a red run is read from — pods,
+events, descriptions and the last 1,000 lines of every container in `bkdash`,
+`envoy-gateway-system` and `cert-manager`, plus the Jobs, the claims and the
+Gateway objects. The same script answers a failed walk on a laptop:
+
+    scripts/collect-cluster-logs.sh /tmp/k8s-logs
+
+CI runs it before the recreation when 1/4, 2/4 or 3/4 failed (`kind-logs-early`)
+and again at the end (`kind-logs`), so the second `up` does not erase what the
+first cluster showed.
 
 `.github/workflows/release.yml` runs on a `v*` tag. It publishes every image
 plus `bkdash-migrate` at the release tag (and `sha-<short>`), then creates a
