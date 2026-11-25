@@ -9,11 +9,11 @@
 #
 # Everything is HTTP against the platform of `npm run k8s:up` on kind: the
 # gateway answers on http://localhost:8080 (the kind node publishes it), and
-# the login code is read from Mailpit, which needs a port-forward:
+# the login code is read from Mailpit, which the wrapper reaches over a
+# port-forward:
 #
 #   npm run k8s:up
-#   kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
-#   scripts/smoke-m2.sh
+#   bash scripts/mailpit-forward.sh scripts/smoke-m2.sh
 #
 # The restart is the point of the walk. inventory consumes
 # procurement.purchase-invoice.confirmed.v1 off RabbitMQ; killing the pod

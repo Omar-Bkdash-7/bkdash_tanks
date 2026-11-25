@@ -36,11 +36,11 @@
 #   netBase while they still show as a flow on each account.
 #
 # Everything is HTTP against the platform of `npm run k8s:up` on kind; the
-# login code is read from Mailpit, which needs a port-forward:
+# login code is read from Mailpit, which the wrapper reaches over a
+# port-forward:
 #
 #   npm run k8s:up
-#   kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
-#   scripts/smoke-m5.sh
+#   bash scripts/mailpit-forward.sh scripts/smoke-m5.sh
 #
 # The M4 walk runs twice through the auth damper (once inside itself, once for
 # the M5 half), so the script waits out AUTH_OTP_RESEND_INTERVAL_SECONDS rather

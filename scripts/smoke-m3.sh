@@ -10,11 +10,11 @@
 #   entered difference.
 #
 # Everything is HTTP against the platform of `npm run k8s:up` on kind; the
-# login code is read from Mailpit:
+# login code is read from Mailpit, which the wrapper reaches over a
+# port-forward:
 #
 #   npm run k8s:up
-#   kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
-#   scripts/smoke-m3.sh
+#   bash scripts/mailpit-forward.sh scripts/smoke-m3.sh
 #
 # The arithmetic the walk pins: 95 KG consumed at 10 = 950 for 8 good units →
 # 118.75 per unit, and a plan of 90 against an actual of 95 → 5 of waste.

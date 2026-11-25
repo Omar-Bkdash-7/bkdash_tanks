@@ -5,15 +5,15 @@
 #
 #   scripts/mailpit-forward.sh scripts/smoke-m4.sh
 #
-# Each smoke script's header asks a developer for
-#
-#   kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
-#
-# and then to leave it running. CI needs that forward for four separate steps,
-# and a forward started by one step does not outlive it, so the setup and the
-# teardown live here once: start the forward, wait until Mailpit answers, run
-# the command with the forward in place, and kill it on every exit path. Each
-# step is then re-runnable on its own with the command it printed.
+# Mailpit is not published by the cluster, so every walk reads its login codes
+# through `kubectl -n bkdash port-forward svc/mailpit 8025:8025` — a forward
+# that has to be started, waited for and stopped around the walk it serves. The
+# smoke scripts' headers ask for this command rather than for those three
+# steps, and CI needs it for four separate walk steps whose forwards do not
+# outlive them, so the setup and the teardown live here once: start the
+# forward, wait until Mailpit answers, run the command with the forward in
+# place, and kill it on every exit path. Each step is then re-runnable on its
+# own with the command it printed.
 #
 # The forward's own output is kept in a log (MAILPIT_FORWARD_LOG) because
 # `kubectl port-forward` reports an address already in use there, not on the

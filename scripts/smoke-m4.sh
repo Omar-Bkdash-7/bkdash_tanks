@@ -25,11 +25,11 @@
 #   the return comes back at cost, so the average does not move.
 #
 # Everything is HTTP against the platform of `npm run k8s:up` on kind; the
-# login code is read from Mailpit, which needs a port-forward:
+# login code is read from Mailpit, which the wrapper reaches over a
+# port-forward:
 #
 #   npm run k8s:up
-#   kubectl -n bkdash port-forward svc/mailpit 8025:8025 &
-#   scripts/smoke-m4.sh
+#   bash scripts/mailpit-forward.sh scripts/smoke-m4.sh
 #
 # The prices and the customer are created per run (a STAMP suffix), so the walk
 # is re-runnable against one cluster. Running twice within
