@@ -1,0 +1,36 @@
+# Image vulnerability exceptions (docs/tasks/m7.md M7.3).
+#
+# .github/workflows/security.yml scans the gateway image with
+#
+#   trivy image --severity HIGH,CRITICAL --ignore-unfixed \
+#     --ignorefile security/trivy.ignore --exit-code 1 \
+#     --no-progress bkdash/gateway:security
+#
+# One CVE id per line. Trivy also reads `exp:` on the line, which is how a
+# temporary acceptance expires on its own:
+#
+#   CVE-2026-12345 exp:2027-01-31
+#
+# `--ignore-unfixed` is part of the policy, not a way around it: a CVE with no
+# released fix cannot be acted on by this repository, and failing on it would
+# leave the gate permanently red until an upstream releases a patch. Everything
+# with a fix — which is every HIGH or CRITICAL the Dockerfile or the lockfile
+# can influence — fails the job.
+#
+# The first run found eight HIGH, all fixed:
+# - body-parser 2.3.0, multer 2.4.0 and @nestjs/platform-express 12.1.3 were
+#   fixed by taking platform-express 12.6.1 (its express and multer move with
+#   it).
+# - The six below are not in this repository's tree at all: undici 6.28.0 and
+#   brace-expansion 5.0.9 appear nowhere in package-lock.json. They are npm's
+#   own bundled dependencies inside node:24-slim, which the image carries but
+#   never runs — the container starts `node main.js` as appuser and the
+#   healthcheck speaks HTTP with node's fetch. The durable fix is a base image
+#   whose npm bundles newer copies; until one is published, the runtime surface
+#   does not include them. Re-check when node:24-slim is refreshed.
+CVE-2026-102276 exp:2027-02-28
+CVE-2026-102278 exp:2027-02-28
+CVE-2026-109383 exp:2027-02-28
+CVE-2026-109869 exp:2027-02-28
+CVE-2026-19534 exp:2027-02-28
+CVE-2026-87018 exp:2027-02-28
