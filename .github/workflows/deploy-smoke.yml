@@ -35,8 +35,9 @@
 # walk per fifty-minute run. Each walk step is `continue-on-error` and the
 # "Report the walks" step turns the four recorded outcomes into the job's
 # verdict, as a table in the job summary. The order is still literally
-# m1 -> m5, and each step opens its own Mailpit port-forward so it can be
-# re-run on its own.
+# m1 -> m5, and each step opens its own Mailpit port-forward through
+# scripts/mailpit-forward.sh — the same wrapper a developer runs — so the step
+# can be re-run on its own.
 #
 # m1 and m2 share a step because they drive different objects (an account and
 # its OTPs; an item, a supplier and a purchase invoice) and the same step still
@@ -51,7 +52,8 @@
 #   preinstalled on GitHub-hosted ubuntu runners.
 # - Mailpit is not published by the cluster, so the walks read the OTP codes
 #   over a port-forward — the same `kubectl port-forward svc/mailpit
-#   8025:8025` the smoke scripts' headers ask a developer for.
+#   8025:8025` the smoke scripts' headers ask a developer for, wrapped by
+#   scripts/mailpit-forward.sh so the four steps share one copy of it.
 # - On failure the pods, events, descriptions and logs of the three namespaces
 #   are uploaded as `kind-logs`: a red deploy test that said only "step failed"
 #   would cost another long run to diagnose.
@@ -114,28 +116,20 @@ jobs:
 
       # The walks run in the milestone's order, one numbered step per group,
       # and each one records its outcome instead of ending the job (see the
-      # header). A step opens its own port-forward to Mailpit so that re-running
-      # it alone — the thing a red run asks for — needs nothing else.
+      # header). Each walk is handed to scripts/mailpit-forward.sh, which opens
+      # the port-forward, waits for Mailpit, runs the walk and closes it again,
+      # so re-running a step alone — the thing a red run asks for — is the one
+      # command the step shows.
       - name: 1/4 — the m1 and m2 walks
         id: m1m2
         continue-on-error: true
         run: |
           set -euo pipefail
-          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
-            >/tmp/mailpit-port-forward.log 2>&1 &
-          forward=$!
-          trap 'kill "$forward" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
           # m2 keeps its verdict when m1 fails: they share no object.
           status=0
           for walk in smoke-m1 smoke-m2; do
             echo "::group::$walk"
-            if ! bash "scripts/$walk.sh"; then
+            if ! bash scripts/mailpit-forward.sh "scripts/$walk.sh"; then
               status=1
             fi
             echo "::endgroup::"
@@ -145,36 +139,12 @@ jobs:
       - name: 2/4 — the m3 walk
         id: m3
         continue-on-error: true
-        run: |
-          set -euo pipefail
-          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
-            >/tmp/mailpit-port-forward.log 2>&1 &
-          forward=$!
-          trap 'kill "$forward" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          bash scripts/smoke-m3.sh
+        run: bash scripts/mailpit-forward.sh scripts/smoke-m3.sh
 
       - name: 3/4 — the m4 walk
         id: m4
         continue-on-error: true
-        run: |
-          set -euo pipefail
-          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
-            >/tmp/mailpit-port-forward.log 2>&1 &
-          forward=$!
-          trap 'kill "$forward" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          bash scripts/smoke-m4.sh
+        run: bash scripts/mailpit-forward.sh scripts/smoke-m4.sh
 
       # 4/4 replaces the node, so whatever a failed 1/4-3/4 left in it has to
       # be read first — otherwise the artifact describes the second cluster and
@@ -206,17 +176,7 @@ jobs:
           set -euo pipefail
           npm run k8s:down
           npm run k8s:up
-          kubectl -n bkdash port-forward svc/mailpit 8025:8025 \
-            >/tmp/mailpit-port-forward.log 2>&1 &
-          forward=$!
-          trap 'kill "$forward" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          bash scripts/smoke-m5.sh
+          bash scripts/mailpit-forward.sh scripts/smoke-m5.sh
 
       # The one place the job turns red: the four outcomes, in order, as a table
       # in the run summary and as the failure that names them in the log.

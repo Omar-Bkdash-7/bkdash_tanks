@@ -380,8 +380,10 @@ cluster recreation and `smoke-m5`. Each carries `continue-on-error`, and a
 **Report the walks** step prints the four outcomes, writes the same table to
 the job summary and fails the job if any is not `success` — one run names every
 broken walk instead of stopping at the first, while the sequence stays
-literally m1 → m5. Each walk step opens its own port-forward, so a single step
-can be re-run on its own. The M4 walk sells on the current business day and the
+literally m1 → m5. Each walk step opens its own port-forward through
+`scripts/mailpit-forward.sh` — `scripts/mailpit-forward.sh scripts/smoke-m4.sh`
+opens the forward, waits for Mailpit, runs the walk and closes it — so a single
+step can be re-run on its own with the command it printed. The M4 walk sells on the current business day and the
 M5 walk asserts that day's profit and loss, so the cluster is recreated inside
 4/4: that is the "fresh cluster or a new day" the M5 script's header asks a
 developer for.
