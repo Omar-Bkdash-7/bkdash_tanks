@@ -188,21 +188,24 @@ jobs:
           sudo unzip -q /tmp/codeql.zip -d /opt
           /opt/codeql/codeql version
 
-      # The configuration is read here, not at analyze time: `--codescanning-
-      # config` is an option of `database create`, which records the paths-ignore
-      # in the database and the queries to run later. `analyze` below therefore
-      # names no query suite — naming one would override the config.
+      # `--codescanning-config` is an option of `database create`, not of
+      # `analyze`: the paths-ignore are applied while the database is built.
       - name: Create the database
         run: |
           /opt/codeql/codeql database create codeql-db \
             --language=javascript-typescript --build-mode=none \
             --codescanning-config=security/codeql-config.yml
 
-      # `--download` fetches the query packs the suite names if the bundle does
-      # not carry them.
+      # The suite is named here, in the documented `scope/name:path` form: the
+      # code-scanning shorthand (`uses: security-extended`) resolves, in the
+      # CLI, to a pack named `javascript-security-extended`, which no registry
+      # publishes. The `ls` is the diagnostic for a suite that is not bundled
+      # under that name — the fix is then this one argument.
       - name: Analyze
         run: |
+          ls ~/.codeql/packages/codeql/javascript-queries/*/codeql-suites/ 2>/dev/null || true
           /opt/codeql/codeql database analyze codeql-db \
+            "codeql/javascript-queries:codeql-suites/javascript-security-extended.qls" \
             --format=sarif-latest --output=codeql.sarif --download
 
       - name: Fail on high severity

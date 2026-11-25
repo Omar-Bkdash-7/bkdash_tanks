@@ -9,14 +9,21 @@
 # repository can upload SARIF (see security/README.md) the analysis needs no
 # second configuration.
 #
+# The suite is not named here. Code scanning reads `queries: - uses:
+# security-extended`, but the CLI resolves that shorthand to a pack called
+# `javascript-security-extended`, which does not exist outside the action, so
+# the workflow names the suite on the analyze command:
+#
+#   codeql/javascript-queries:codeql-suites/javascript-security-extended.qls
+#
 # security-extended rather than the default suite: the default covers the
 # highest-confidence queries, extended adds the ones this codebase can actually
 # trip (unvalidated redirects, unsafe regular expressions, prototype pollution)
 # at the cost of a few more false positives — which is why the gate is a
-# severity threshold rather than "any result".
+# severity threshold rather than "any result". When code scanning is enabled,
+# add the `queries: - uses: security-extended` entry back: its own resolver
+# understands the shorthand.
 name: "bkdash"
-queries:
-  - uses: security-extended
 
 # Generated Prisma clients (ADR-002) are emitted into the source tree and are
 # not this repository's code; scanning them would report their generator's
