@@ -45,6 +45,19 @@
 # capture before it necessary: it replaces the node, and with it the evidence a
 # failed 1/4-3/4 left behind.
 #
+# One step after the walks, never before them, runs the M7.4 load races
+# (docs/runbooks/load.md): scripts/k6/run.sh with SCENARIOS="stock-race
+# payments-race", inside the same scripts/mailpit-forward.sh wrapper as a walk.
+# It has to come last: both races write stock movements, invoices and receipts,
+# and smoke-m5's profit-and-loss table is for a factory day with nothing else
+# on it, so a race run before m5 would make that table wrong. The races assert
+# correctness under concurrency (six confirmations against three units; eight
+# receipts, four of them retries of the same Idempotency-Key) and run.sh then
+# reads PostgreSQL to prove the balance equals the movements and the receipts
+# equal the allocations. They are small on purpose — under the Gateway's
+# 60-requests-per-user-per-minute budget — so they measure the platform, not
+# the throttler.
+#
 # - The versions scripts/k8s-up.sh pins are pinned here too (Envoy Gateway,
 #   cert-manager, metrics-server), so a run never depends on what a chart calls
 #   current.
@@ -178,6 +191,21 @@ jobs:
           npm run k8s:up
           bash scripts/mailpit-forward.sh scripts/smoke-m5.sh
 
+      # The load races run against the cluster 4/4 left behind (see the header):
+      # run.sh pulls grafana/k6:0.57.0, runs the two scenarios with --network
+      # host against the Gateway on 127.0.0.1:8080, then checks the invariants
+      # through kubectl exec postgres-0 -- psql. RUN_TAG is short on purpose:
+      # the customer code is CP-<tag>, and customer codes are capped at 20
+      # characters.
+      - name: Load — the stock and payment races
+        id: load
+        continue-on-error: true
+        env:
+          SCENARIOS: stock-race payments-race
+          OUT_DIR: /tmp/bkdash-load
+          RUN_TAG: ci-${{ github.run_number }}-${{ github.run_attempt }}
+        run: bash scripts/mailpit-forward.sh bash scripts/k6/run.sh
+
       # The one place the job turns red: the four outcomes, in order, as a table
       # in the run summary and as the failure that names them in the log.
       - name: Report the walks
@@ -187,13 +215,14 @@ jobs:
           M3: ${{ steps.m3.outcome }}
           M4: ${{ steps.m4.outcome }}
           M5: ${{ steps.m5.outcome }}
+          LOAD: ${{ steps.load.outcome }}
         run: |
           set -euo pipefail
           printf '| Step | Walks | Result |\n| --- | --- | --- |\n' \
             >>"$GITHUB_STEP_SUMMARY"
           printf '%-6s %-9s %s\n' STEP WALKS RESULT
           failed=0
-          for entry in "1/4:m1+m2:$M1_M2" "2/4:m3:$M3" "3/4:m4:$M4" "4/4:m5:$M5"; do
+          for entry in "1/4:m1+m2:$M1_M2" "2/4:m3:$M3" "3/4:m4:$M4" "4/4:m5:$M5" "load:races:$LOAD"; do
             step="${entry%%:*}"
             rest="${entry#*:}"
             walks="${rest%%:*}"
@@ -206,7 +235,7 @@ jobs:
             fi
           done
           if [ "$failed" -ne 0 ]; then
-            echo '::error::At least one acceptance walk did not pass — see the table above.'
+            echo '::error::At least one acceptance walk or load race did not pass — see the table above.'
             exit 1
           fi
 

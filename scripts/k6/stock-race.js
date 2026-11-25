@@ -84,6 +84,9 @@ export default function (data) {
       params: {
         headers: headers(token, `${RUN_TAG}-inv-${invoiceId}`),
         tags: { name: '/v1/invoices/:id/confirm' },
+        // A 409 is an answer here, not a failure: k6 counts every non-2xx as a
+        // failed request unless the route declares what it expects.
+        responseCallback: http.expectedStatuses(200, 201, 409),
       },
     })),
   );

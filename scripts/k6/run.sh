@@ -107,9 +107,11 @@ check_stock() {
 
 check_payments() {
   local customer row count paid allocated invoice
-  customer="$(psql bkdash_sales "SELECT id FROM customers WHERE code = 'LC-${RUN_TAG}'")"
+  # The payments race names its customer CP-… so it can run in the same pass
+  # as the stock race, which owns LC-… (see scripts/k6/lib/api.js).
+  customer="$(psql bkdash_sales "SELECT id FROM customers WHERE code = 'CP-${RUN_TAG}'")"
   if [ -z "$customer" ]; then
-    printf '  FAIL  payments: no customer LC-%s (the race did not run)\n' "$RUN_TAG"
+    printf '  FAIL  payments: no customer CP-%s (the race did not run)\n' "$RUN_TAG"
     invariant_failed=1
     return
   fi
