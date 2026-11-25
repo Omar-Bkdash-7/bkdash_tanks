@@ -19,7 +19,8 @@
 #
 # Overrides: GATEWAY_URL (http://127.0.0.1:8080), MAILPIT_URL
 # (http://127.0.0.1:8025), NAMESPACE (bkdash), K6_IMAGE
-# (grafana/k6:0.57.0), OUT_DIR (/tmp/bkdash-load), RUN_TAG, SCENARIOS.
+# (grafana/k6:0.57.0), OUT_DIR (/tmp/bkdash-load, where each scenario's log
+# lands), RUN_TAG, SCENARIOS.
 
 set -euo pipefail
 
@@ -39,8 +40,23 @@ command -v kubectl >/dev/null 2>&1 || fail 'kubectl is not on the PATH (the inva
 
 curl -fsS --max-time 5 "$GATEWAY_URL/health/ready" >/dev/null \
   || fail "the Gateway at $GATEWAY_URL is not ready (npm run k8s:up; kind publishes port 80)"
-curl -fsS --max-time 5 "$MAILPIT_URL/api/v1/info" >/dev/null \
-  || fail "Mailpit at $MAILPIT_URL is not reachable (kubectl -n $NAMESPACE port-forward svc/mailpit 8025:8025)"
+
+# Mailpit arrives through scripts/mailpit-forward.sh, so the probe asks the
+# endpoint that wrapper has just proved, and it retries: a forward that has
+# only just been opened can accept the connection and stay silent until
+# kubectl has finished binding to the pod.
+mailpit_ready=0
+for _ in $(seq 1 15); do
+  if curl -fsS --max-time 10 "$MAILPIT_URL/api/v1/messages?limit=1" >/dev/null 2>&1; then
+    mailpit_ready=1
+    break
+  fi
+  sleep 2
+done
+if [ "$mailpit_ready" -ne 1 ]; then
+  tail -5 "${MAILPIT_FORWARD_LOG:-/tmp/mailpit-port-forward.log}" >&2 2>/dev/null || true
+  fail "Mailpit at $MAILPIT_URL is not reachable (kubectl -n $NAMESPACE port-forward svc/mailpit 8025:8025)"
+fi
 
 mkdir -p "$OUT_DIR"
 printf 'load run %s — image %s, out %s\n' "$RUN_TAG" "$K6_IMAGE" "$OUT_DIR"
@@ -54,14 +70,16 @@ declare -a ran=()
 for scenario in $SCENARIOS; do
   printf '\n=== %s ===\n' "$scenario"
   set +e
+  # The full output is kept as well as printed: the report reads the run's own
+  # end-of-test summary from it, so the p95 does not depend on k6 being able to
+  # write a file into a mounted directory.
   docker run --rm --network host \
     -v "$SCRIPT_DIR:/scripts:ro" \
-    -v "$OUT_DIR:/out" \
     -e BASE_URL="$GATEWAY_URL" \
     -e MAILPIT_URL="$MAILPIT_URL" \
     -e RUN_TAG="$RUN_TAG" \
-    "$K6_IMAGE" run "/scripts/$scenario.js" --summary-export="/out/$scenario.json"
-  status=$?
+    "$K6_IMAGE" run "/scripts/$scenario.js" 2>&1 | tee "$OUT_DIR/$scenario.log"
+  status=${PIPESTATUS[0]}
   set -e
   ran+=("$scenario:$status")
   [ "$status" -eq 0 ] || failed=1
@@ -80,14 +98,16 @@ printf '\n=== invariants ===\n'
 invariant_failed=0
 
 check_stock() {
-  # sku|on_hand|sum(movements) for every item this run created.
+  # sku|on_hand|sum(movements) for the item the stock race created. The sku is
+  # exact: both scenarios run under one RUN_TAG, and a wildcard would also
+  # match the payments race's item and report on it instead.
   local rows
   rows="$(psql bkdash_inventory "SELECT i.sku || '|' || b.on_hand::text || '|' ||
       coalesce((SELECT sum(m.quantity) FROM stock_movements m WHERE m.item_id = i.id), 0)::text
     FROM stock_balances b JOIN items i ON i.id = b.item_id
-    WHERE i.sku LIKE 'LOAD-${RUN_TAG}-%'")"
+    WHERE i.sku = 'LOAD-${RUN_TAG}-PRD'")"
   if [ -z "$rows" ]; then
-    printf '  FAIL  stock: no balance row for LOAD-%s-* (the race did not run)\n' "$RUN_TAG"
+    printf '  FAIL  stock: no balance row for LOAD-%s-PRD (the race did not run)\n' "$RUN_TAG"
     invariant_failed=1
     return
   fi
@@ -107,9 +127,11 @@ check_stock() {
 
 check_payments() {
   local customer row count paid allocated invoice
-  customer="$(psql bkdash_sales "SELECT id FROM customers WHERE code = 'LC-${RUN_TAG}'")"
+  # The payments race names its customer CP-… so it can run in the same pass
+  # as the stock race, which owns LC-… (see scripts/k6/lib/api.js).
+  customer="$(psql bkdash_sales "SELECT id FROM customers WHERE code = 'CP-${RUN_TAG}'")"
   if [ -z "$customer" ]; then
-    printf '  FAIL  payments: no customer LC-%s (the race did not run)\n' "$RUN_TAG"
+    printf '  FAIL  payments: no customer CP-%s (the race did not run)\n' "$RUN_TAG"
     invariant_failed=1
     return
   fi
@@ -152,17 +174,12 @@ esac
 # ---------------------------------------------------------------------------
 
 p95_of() {
-  local file="$OUT_DIR/$1.json"
-  [ -f "$file" ] || { printf '—'; return; }
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-      const summary = require(process.argv[1]);
-      const value = summary.metrics?.http_req_duration?.values?.["p(95)"];
-      process.stdout.write(value === undefined ? "—" : `${Math.round(value)} ms`);
-    ' "$file" 2>/dev/null || printf '—'
-  else
-    printf '—'
-  fi
+  local log="$OUT_DIR/$1.log" value
+  [ -f "$log" ] || { printf '—'; return; }
+  # The end-of-test summary line reads
+  #   ✓ http_req_duration..............: avg=… p(95)=190.97ms …
+  value="$(grep -m1 'http_req_duration' "$log" | sed -n 's/.*p(95)=\([0-9][0-9.]*[a-zµ]*\).*/\1/p')"
+  printf '%s' "${value:--}"
 }
 
 printf '\n=== report ===\n'

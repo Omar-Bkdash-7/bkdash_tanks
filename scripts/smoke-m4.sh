@@ -208,7 +208,9 @@ echo "   signed in"
 STAMP="$(date +%s)"
 # Codes are capped at 20 characters, so they carry only the tail of the stamp.
 TAG="$(printf '%s' "$STAMP" | tail -c 7)"
-DAY="$(date -u +%Y-%m-%d)"
+# The factory's calendar day, not the runner's (see scripts/smoke-m5.sh): the
+# services file a document under FACTORY_TIMEZONE's day.
+DAY="$(TZ="${FACTORY_TIMEZONE:-Asia/Damascus}" date +%Y-%m-%d)"
 RAW_SKU="SMOKE4-RAW-${STAMP}"
 PRODUCT_SKU="SMOKE4-PRD-${STAMP}"
 
