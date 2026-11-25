@@ -188,18 +188,22 @@ jobs:
           sudo unzip -q /tmp/codeql.zip -d /opt
           /opt/codeql/codeql version
 
+      # The configuration is read here, not at analyze time: `--codescanning-
+      # config` is an option of `database create`, which records the paths-ignore
+      # in the database and the queries to run later. `analyze` below therefore
+      # names no query suite — naming one would override the config.
       - name: Create the database
         run: |
           /opt/codeql/codeql database create codeql-db \
-            --language=javascript-typescript --build-mode=none
+            --language=javascript-typescript --build-mode=none \
+            --codescanning-config=security/codeql-config.yml
 
       # `--download` fetches the query packs the suite names if the bundle does
-      # not carry them; the config is the same document code scanning reads.
+      # not carry them.
       - name: Analyze
         run: |
           /opt/codeql/codeql database analyze codeql-db \
-            --format=sarif-latest --output=codeql.sarif \
-            --codescanning-config=security/codeql-config.yml --download
+            --format=sarif-latest --output=codeql.sarif --download
 
       - name: Fail on high severity
         run: node scripts/codeql-gate.mjs codeql.sarif

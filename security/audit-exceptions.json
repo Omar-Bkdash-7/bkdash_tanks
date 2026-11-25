@@ -12,7 +12,15 @@
     "the point: an acceptance that never expires is a finding nobody revisits).",
     "Remove the entry when the upgrade lands; expiry only re-opens the question.",
     "",
-    "No entries today: the production tree resolves no high or critical advisory."
+    "One entry today; the advisories the first run found in body-parser, multer",
+    "and @nestjs/platform-express were fixed by bumping platform-express from",
+    "12.1.3 to 12.6.1 rather than excepted."
   ],
-  "exceptions": []
+  "exceptions": [
+    {
+      "advisory": "GHSA-7589-6fvf-x4pw",
+      "reason": "effect 3.20.0 (via @prisma/config, reached from the prod @prisma/client) compiles the regex for Schema.TemplateLiteral. The templates it compiles are the schemas committed in this repository, read at build and migration time; no untrusted input reaches it. npm offers no fix inside 7.x — its only proposal is a downgrade to prisma 6.12.0, which is a breaking CLI change; re-check when Prisma ships effect > 3.22.0.",
+      "until": "2027-02-28"
+    }
+  ]
 }
