@@ -111,9 +111,15 @@ while :; do
 done
 
 say "2/9 read the code from the message this run asked for"
-MESSAGE="$(curl -sS "$MAILPIT_URL/api/v1/message/$MESSAGE_ID" || true)"
-CODE="$(printf '%s' "$MESSAGE" | grep -oE '\b[0-9]{6}\b' | head -1 || true)"
-if [ -z "$CODE" ]; then die "the Mailpit message carried no login code"; fi
+# The code lives in the plain-text part; the envelope around it carries a base64
+# message id and a timestamp, either of which can hold a six-digit run.
+MESSAGE="$(curl -sS "$MAILPIT_URL/api/v1/message/$MESSAGE_ID")"
+CODE="$(
+  printf '%s' "$MESSAGE" |
+    grep -o '"Text":"[^"]*"' | head -1 |
+    grep -oE '[0-9]{6}' | head -1 || true
+)"
+if [ -z "$CODE" ]; then die "the Mailpit message carried no login code in its text part"; fi
 
 say "3/9 verify the code"
 request POST /v1/auth/otp/verify "{\"email\":\"$ADMIN_EMAIL\",\"code\":\"$CODE\"}"
