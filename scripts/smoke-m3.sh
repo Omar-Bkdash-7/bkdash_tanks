@@ -46,11 +46,6 @@ json_string() {
     grep -o "\"$2\":\"[^\"]*\"" | head -1 | cut -d'"' -f4 || true
 }
 
-json_number() {
-  printf '%s' "$1" |
-    grep -o "\"$2\":[0-9.]*" | head -1 | cut -d: -f2 || true
-}
-
 request() {
   local method=$1 path=$2 data=${3:-}
   local args=(-sS -o "$BODY_FILE" -w '%{http_code}' -X "$method")
@@ -186,8 +181,10 @@ say "9/9 the balance, the unit cost and the waste report"
 # M4 walk records), so the walk reads the row through the SKU it just made.
 request GET "/v1/stock/balances?search=SMOKE-M3-PROD&limit=1"
 expect_status 200 "product balance"
-ON_HAND="$(json_number "$BODY" onHand)"
-UNIT_COST="$(json_number "$BODY" avgCostBase)"
+# Every quantity and cost on this API is a decimal string, so the walk reads
+# them as strings (as the M2 walk does) rather than as JSON numbers.
+ON_HAND="$(json_string "$BODY" onHand)"
+UNIT_COST="$(json_string "$BODY" avgCostBase)"
 if [ "$ON_HAND" != "8" ]; then
   die "onHand is $ON_HAND, expected 8"
 fi
@@ -203,9 +200,9 @@ expect_status 200 "waste report"
 # The report answers { rows, totals }: the walk asserts the period's totals, not
 # the first run's row, so a second run in the window cannot be mistaken for it.
 TOTALS="$(printf '%s' "$BODY" | grep -o '"totals":{[^}]*}' | head -1)"
-WASTE="$(json_number "$TOTALS" wasteQty)"
-PLANNED="$(json_number "$TOTALS" plannedQty)"
-ACTUAL="$(json_number "$TOTALS" actualQty)"
+WASTE="$(json_string "$TOTALS" wasteQty)"
+PLANNED="$(json_string "$TOTALS" plannedQty)"
+ACTUAL="$(json_string "$TOTALS" actualQty)"
 if [ "$PLANNED" != "90" ] || [ "$ACTUAL" != "95" ] || [ "$WASTE" != "5" ]; then
   die "waste report is planned=$PLANNED actual=$ACTUAL waste=$WASTE, expected 90/95/5"
 fi
