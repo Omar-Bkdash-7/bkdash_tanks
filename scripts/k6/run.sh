@@ -19,7 +19,8 @@
 #
 # Overrides: GATEWAY_URL (http://127.0.0.1:8080), MAILPIT_URL
 # (http://127.0.0.1:8025), NAMESPACE (bkdash), K6_IMAGE
-# (grafana/k6:0.57.0), OUT_DIR (/tmp/bkdash-load), RUN_TAG, SCENARIOS.
+# (grafana/k6:0.57.0), OUT_DIR (/tmp/bkdash-load, where each scenario's log
+# lands), RUN_TAG, SCENARIOS.
 
 set -euo pipefail
 
@@ -69,17 +70,16 @@ declare -a ran=()
 for scenario in $SCENARIOS; do
   printf '\n=== %s ===\n' "$scenario"
   set +e
-  # The image runs k6 as an unprivileged user of its own, while OUT_DIR belongs
-  # to whoever started this script: pass that identity in, or the summary
-  # export cannot be written and the report shows no p95.
-  docker run --rm --network host --user "$(id -u):$(id -g)" \
+  # The full output is kept as well as printed: the report reads the run's own
+  # end-of-test summary from it, so the p95 does not depend on k6 being able to
+  # write a file into a mounted directory.
+  docker run --rm --network host \
     -v "$SCRIPT_DIR:/scripts:ro" \
-    -v "$OUT_DIR:/out" \
     -e BASE_URL="$GATEWAY_URL" \
     -e MAILPIT_URL="$MAILPIT_URL" \
     -e RUN_TAG="$RUN_TAG" \
-    "$K6_IMAGE" run "/scripts/$scenario.js" --summary-export="/out/$scenario.json"
-  status=$?
+    "$K6_IMAGE" run "/scripts/$scenario.js" 2>&1 | tee "$OUT_DIR/$scenario.log"
+  status=${PIPESTATUS[0]}
   set -e
   ran+=("$scenario:$status")
   [ "$status" -eq 0 ] || failed=1
@@ -174,17 +174,12 @@ esac
 # ---------------------------------------------------------------------------
 
 p95_of() {
-  local file="$OUT_DIR/$1.json"
-  [ -f "$file" ] || { printf '—'; return; }
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-      const summary = require(process.argv[1]);
-      const value = summary.metrics?.http_req_duration?.values?.["p(95)"];
-      process.stdout.write(value === undefined ? "—" : `${Math.round(value)} ms`);
-    ' "$file" 2>/dev/null || printf '—'
-  else
-    printf '—'
-  fi
+  local log="$OUT_DIR/$1.log" value
+  [ -f "$log" ] || { printf '—'; return; }
+  # The end-of-test summary line reads
+  #   ✓ http_req_duration..............: avg=… p(95)=190.97ms …
+  value="$(grep -m1 'http_req_duration' "$log" | sed -n 's/.*p(95)=\([0-9][0-9.]*[a-zµ]*\).*/\1/p')"
+  printf '%s' "${value:--}"
 }
 
 printf '\n=== report ===\n'
