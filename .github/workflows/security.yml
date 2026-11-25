@@ -201,11 +201,19 @@ jobs:
       # CLI, to a pack named `javascript-security-extended`, which no registry
       # publishes. The `ls` is the diagnostic for a suite that is not bundled
       # under that name — the fix is then this one argument.
+      #
+      # `--ram` is stated rather than detected: left to itself the CLI budgeted
+      # 1,154 MB for the whole JVM and 692 MiB per query, and the first query it
+      # evaluated died of a full heap. The two threads give each query half of
+      # the budget, which is what the runner can hold.
       - name: Analyze
         run: |
+          free -m || true
+          nproc || true
           ls ~/.codeql/packages/codeql/javascript-queries/*/codeql-suites/ 2>/dev/null || true
           /opt/codeql/codeql database analyze codeql-db \
             "codeql/javascript-queries:codeql-suites/javascript-security-extended.qls" \
+            --ram=5120 --threads=2 \
             --format=sarif-latest --output=codeql.sarif --download
 
       - name: Fail on high severity
