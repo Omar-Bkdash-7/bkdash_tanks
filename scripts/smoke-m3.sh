@@ -178,7 +178,7 @@ fi
 say "9/9 the balance, the unit cost and the waste report"
 # The balances list filters by `search`, not by item id (its contract, as the
 # M4 walk records), so the walk reads the row through the SKU it just made.
-request GET "/v1/stock/balances?search=$PRODUCT_SKU&limit=1"
+request GET "/v1/stock/balances?search=SMOKE-M3-PROD&limit=1"
 expect_status 200 "product balance"
 ON_HAND="$(json_number "$BODY" onHand)"
 UNIT_COST="$(json_number "$BODY" avgCostBase)"
