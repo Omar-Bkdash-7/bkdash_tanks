@@ -1,0 +1,18 @@
+{
+  "$comment": [
+    "Dependency vulnerability exceptions (docs/tasks/m7.md M7.3), read by",
+    "scripts/npm-audit-gate.mjs. .github/workflows/security.yml runs",
+    "`npm audit --omit=dev` against package-lock.json and fails on high or",
+    "critical, so an entry here is the one way a known advisory stays in the",
+    "tree without turning the job red.",
+    "",
+    "Every entry needs: advisory (the GHSA or CVE id npm reports), reason (why",
+    "this tree is not affected, in one sentence a reviewer can check), and",
+    "until (YYYY-MM-DD, after which the advisory is reported again — the date is",
+    "the point: an acceptance that never expires is a finding nobody revisits).",
+    "Remove the entry when the upgrade lands; expiry only re-opens the question.",
+    "",
+    "No entries today: the production tree resolves no high or critical advisory."
+  ],
+  "exceptions": []
+}

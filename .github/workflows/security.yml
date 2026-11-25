@@ -1,0 +1,213 @@
+# Security checks (docs/tasks/m7.md M7.3).
+#
+# Four scanners, one per kind of exposure, each judged by a policy file the
+# repository owns in security/ — so the threshold and every exception are
+# reviewable in the pull request instead of living in a workflow input:
+#
+#   secrets       gitleaks over the whole history, not just the checkout
+#   dependencies  npm audit over the production tree, judged by
+#                 scripts/npm-audit-gate.mjs
+#   images        Trivy over the image the Dockerfile builds
+#   codeql        CodeQL's security-extended suite over the TypeScript
+#
+# All four fail on high or critical, and none of them fails on "any result":
+# a scanner that fails on a note is a scanner people learn to ignore.
+#
+# - The scan runs on every pull request and on every push to main. A push run
+#   is what catches an advisory published after the branch was opened; a pull
+#   request is the one that can block the merge.
+# - Every version is pinned (gitleaks, Trivy, CodeQL CLI) for the same reason
+#   kind and kubeconform are: a new rule set arrives as a reviewed change, not
+#   as whatever the runner resolved that morning.
+# - The reports are uploaded even when the job fails, because the artifact is
+#   how a red job on someone else's pull request gets diagnosed.
+# - No `security-events: write`: this repository is private and code scanning is
+#   not enabled for it, so nothing is uploaded as alerts. The CodeQL job keeps
+#   its SARIF and gates on it (ADR-080); security/README.md says what changes
+#   when code scanning is switched on.
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run per ref; a new push supersedes it.
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: v8.30.1
+  TRIVY_VERSION: v0.76.2
+  CODEQL_VERSION: v2.27.4
+
+jobs:
+  # A credential in git is a credential whether or not the commit is reachable
+  # from a branch: history is what gets cloned and what gets searched. The scan
+  # therefore needs the full history (`fetch-depth: 0`) and the config that
+  # documents each allowlisted path.
+  secrets:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned)
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION#v}_linux_x64.tar.gz"
+          sudo tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      # gitleaks exits 1 on a finding; the policy decides which findings are
+      # findings. `--redact` keeps the secret out of the log the report is read
+      # from — a scan that prints the credential has spread it further.
+      - name: Scan the history
+        run: |
+          gitleaks git --no-banner --redact --config security/gitleaks.toml \
+            --report-format sarif --report-path gitleaks.sarif .
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks
+          path: gitleaks.sarif
+          retention-days: 7
+
+  # `npm audit` posts the resolved tree to the registry and answers with the
+  # advisories that apply to it, which is the same question "does this commit
+  # ship a known vulnerability" — no install, no container, and the tree it asks
+  # about is exactly the one package-lock.json pins.
+  #
+  # `--omit=dev` scans what the image ships. A devDependency never reaches a
+  # runtime image, and failing the merge on the test toolchain's advisories
+  # would train everyone to except them in bulk.
+  dependencies:
+    name: Dependencies (npm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+
+      # The audit's own exit code is not the gate: it fails on moderate too, and
+      # it knows nothing about security/audit-exceptions.json. It writes the
+      # report, the gate judges it, and a broken audit (no network, no lockfile)
+      # exits 2 from the gate rather than passing as "nothing found".
+      - name: Audit the production tree
+        run: |
+          npm audit --omit=dev --json > audit.json || true
+          node scripts/npm-audit-gate.mjs audit.json
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit
+          path: audit.json
+          retention-days: 7
+
+  # One image, because one Dockerfile builds all nine (ADR-007): the base, the
+  # production node_modules and the prune are the same layers in every service.
+  # The gateway is the cheapest one to build — it has no Prisma schema — and its
+  # runtime tree is the shared production tree, which is what gets scanned.
+  #
+  # `--ignore-unfixed` is policy, not convenience: a CVE with no released fix
+  # cannot be acted on here, and failing on it would leave the gate red until an
+  # upstream ships one. Everything with a fix fails.
+  images:
+    name: Image (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: |
+            SERVICE=gateway
+          platforms: linux/amd64
+          load: true
+          tags: bkdash/gateway:security
+          cache-from: type=gha,scope=bkdash-images
+
+      - name: Install Trivy (pinned)
+        run: |
+          curl -sSfL -o /tmp/trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/trivy_${TRIVY_VERSION#v}_Linux-64bit.tar.gz"
+          sudo tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+          trivy --version
+
+      - name: Scan for high and critical vulnerabilities
+        run: |
+          trivy image --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile security/trivy.ignore \
+            --no-progress --exit-code 1 \
+            --format table bkdash/gateway:security
+
+  # CodeQL's own action uploads alerts to GitHub code scanning, which this
+  # private repository does not have enabled. The CLI does the same analysis and
+  # writes the same SARIF; scripts/codeql-gate.mjs reads the severity out of it
+  # and fails the job, so a high-severity query result blocks the merge whether
+  # or not the alert surface exists (ADR-080).
+  #
+  # `--build-mode=none` creates the database from the source tree: TypeScript
+  # needs no compile, and the alternative — `npm ci` plus a full build for the
+  # extractor — would spend ten minutes to learn the same thing.
+  codeql:
+    name: CodeQL (TypeScript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the CodeQL CLI (pinned)
+        run: |
+          curl -sSfL -o /tmp/codeql.zip \
+            "https://github.com/github/codeql-cli-binaries/releases/download/${CODEQL_VERSION}/codeql-linux64.zip"
+          sudo unzip -q /tmp/codeql.zip -d /opt
+          /opt/codeql/codeql version
+
+      - name: Create the database
+        run: |
+          /opt/codeql/codeql database create codeql-db \
+            --language=javascript-typescript --build-mode=none
+
+      # `--download` fetches the query packs the suite names if the bundle does
+      # not carry them; the config is the same document code scanning reads.
+      - name: Analyze
+        run: |
+          /opt/codeql/codeql database analyze codeql-db \
+            --format=sarif-latest --output=codeql.sarif \
+            --codescanning-config=security/codeql-config.yml --download
+
+      - name: Fail on high severity
+        run: node scripts/codeql-gate.mjs codeql.sarif
+
+      - name: Upload the SARIF
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql
+          path: codeql.sarif
+          retention-days: 7

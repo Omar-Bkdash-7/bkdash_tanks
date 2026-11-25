@@ -1,0 +1,21 @@
+# Image vulnerability exceptions (docs/tasks/m7.md M7.3).
+#
+# .github/workflows/security.yml scans the gateway image with
+#
+#   trivy image --severity HIGH,CRITICAL --ignore-unfixed \
+#     --ignorefile security/trivy.ignore --exit-code 1 \
+#     --no-progress bkdash/gateway:security
+#
+# One CVE id per line. Trivy also reads `exp:` on the line, which is how a
+# temporary acceptance expires on its own:
+#
+#   CVE-2026-12345 exp:2027-01-31  # accepted until the base image moves; SEC-42
+#
+# `--ignore-unfixed` is part of the policy, not a way around it: a CVE with no
+# released fix cannot be acted on by this repository, and failing on it would
+# leave the gate permanently red until an upstream releases a patch. Everything
+# with a fix — which is every HIGH or CRITICAL the Dockerfile or the lockfile
+# can influence — fails the job.
+#
+# No entries today: node:24-slim with the production tree resolves nothing HIGH
+# or CRITICAL with a fix available.
