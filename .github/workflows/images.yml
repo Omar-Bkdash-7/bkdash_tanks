@@ -4,14 +4,18 @@
 # A service absent from the matrix has no GHCR image at all, which only
 # surfaces when a deployment is pointed at one.
 #
-# On every push to `main` and on every release tag (`v*`), a matrix builds one
-# image per service with Buildx and the GitHub Actions cache, and pushes it to
-# GHCR as ghcr.io/<owner>/bkdash-<service>:
+# On every push to `main`, a matrix builds one image per service with Buildx
+# and the GitHub Actions cache, and pushes it to GHCR as
+# ghcr.io/<owner>/bkdash-<service>:
 #
-#   sha-<short>  the commit under build — pins a deployment to an exact image
-#   main         the tip of the default branch (branch pushes only)
-#   <tag>        the release tag itself (tag pushes only)
+#   sha-<short>  the commit under build - pins a deployment to an exact image
+#   main         the tip of the default branch
 #
+# Release tags are not built here (M7.2): a `v*` tag belongs to
+# release.yml, which publishes the same images at the release tag and creates
+# the GitHub Release with them. One owner per ref, so a tag push does not build
+# every image twice.
+
 # Decisions that matter (the full record is docs/adr/022-image-workflow.md):
 # - ONE image per service from the repository's single Dockerfile: `SERVICE`
 #   is the build argument (ADR-007), so the matrix has no per-service build
@@ -35,7 +39,6 @@ name: Images
 on:
   push:
     branches: [main]
-    tags: ["v*"]
 
 permissions:
   contents: read
@@ -93,7 +96,6 @@ jobs:
           tags: |
             type=sha,prefix=sha-,format=short
             type=raw,value=main,enable={{is_default_branch}}
-            type=ref,event=tag
 
       - name: Build and push
         id: build

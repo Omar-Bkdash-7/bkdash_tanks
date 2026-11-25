@@ -1,0 +1,231 @@
+# The release workflow (docs/tasks/m7.md M7.2).
+#
+# A `v*` tag is a release. This workflow builds one image per service and the
+# migration image at that tag, publishes them to GHCR, and creates a GitHub
+# Release whose notes GitHub generates from the commits since the previous tag
+# and whose assets are the manifests the release is applied with: the dev and
+# prod-like overlays rendered by `kubectl kustomize`, with the images this run
+# published.
+#
+# Every image carries two tags — the release tag (`v0.1.0`) and `sha-<short>` —
+# so a deployment can name either a release or the exact commit it contains.
+# The prod-like manifest pins DIGESTS, not tags (M6.6): a tag is mutable, and
+# the release is the one place where "this manifest, this runtime" can be
+# promised, so the release job rewrites the overlay's placeholder digests with
+# the ones the pushes above reported. The dev overlay keeps tags (`:local` in a
+# laptop cluster), so there the release tag replaces `local`.
+#
+# Tag images live here rather than in images.yml (M1.13): that workflow
+# publishes the branch images (`sha-<short>` and `main`), and one owner per ref
+# keeps a tag push from building the same ten images twice.
+#
+# The migration image is part of the platform — the release manifests reference
+# it for the eight schema Jobs — so a release that did not publish it would
+# hand out a set that cannot create its own schemas. It is a different
+# Dockerfile target, hence the `target` column of the matrix.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# A release is not interrupted by a later tag; each one finishes its pushes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  images:
+    name: bkdash-${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      # One failing image must not hide the state of the others.
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth
+            target: runtime
+          - service: notification
+            target: runtime
+          - service: gateway
+            target: runtime
+          - service: inventory
+            target: runtime
+          - service: procurement
+            target: runtime
+          - service: production
+            target: runtime
+          - service: sales
+            target: runtime
+          - service: hr
+            target: runtime
+          - service: finance
+            target: runtime
+          - service: migrate
+            target: migrate
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR requires a lowercase path; `github.repository_owner` keeps the
+      # account's own casing, which the registry rejects.
+      - name: Resolve the image reference
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SERVICE: ${{ matrix.service }}
+        run: echo "name=ghcr.io/${OWNER,,}/bkdash-${SERVICE}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=ref,event=tag
+            type=sha,prefix=sha-,format=short
+
+      # Same shared cache scope as images.yml: the heavy layers are identical
+      # for every service, so a release reuses what the branch pushes warmed.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          build-args: |
+            SERVICE=${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+
+      # The digest is what the prod-like manifest pins; the release job collects
+      # one file per image.
+      - name: Record the digest
+        run: |
+          echo "${{ steps.build.outputs.digest }}" > "digest-${{ matrix.service }}"
+          {
+            echo "### bkdash-${{ matrix.service }}"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo
+            echo "digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.service }}
+          path: digest-${{ matrix.service }}
+          retention-days: 1
+
+  release:
+    name: GitHub release
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The generated notes walk the history back to the previous tag.
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc # 24
+
+      - name: Render the release manifests
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          work="$(mktemp -d)"
+          cp -R deploy/k8s "$work/k8s"
+
+          # The dev overlay reads a generated Secrets file (gitignored); the
+          # example is the development set the manifest documents itself with.
+          cp "$work/k8s/overlays/dev/secrets.example.yaml" \
+             "$work/k8s/overlays/dev/secrets.yaml"
+          sed -i "s/^    newTag: local$/    newTag: $tag/" \
+            "$work/k8s/overlays/dev/kustomization.yaml"
+          kubectl kustomize "$work/k8s/overlays/dev" > "manifests-dev-$tag.yaml"
+
+          # The prod-like overlay lists the ten images with placeholder
+          # digests; rewrite them from the pushes above, pointing at GHCR.
+          cat > "$work/render.mjs" <<'NODE'
+          import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          const [file, digestDir, owner] = process.argv.slice(2);
+          const digests = readdirSync(digestDir)
+            .map((entry) => [entry.replace(/^digest-/, ''),
+              readFileSync(join(digestDir, entry), 'utf8').trim()])
+            .sort(([a], [b]) => a.localeCompare(b));
+          if (digests.some(([, digest]) => digest === '')) {
+            throw new Error('a digest file was empty: the image was not published');
+          }
+
+          // The block's own line, not the word in the header comment above it.
+          const text = readFileSync(file, 'utf8');
+          const block = text.match(/^images:\n/m);
+          if (!block) throw new Error(`${file} has no images: block`);
+          const cut = block.index;
+
+          const entries = digests.map(([service, digest]) => [
+            `  - name: bkdash/${service}`,
+            `    newName: ghcr.io/${owner}/bkdash-${service}`,
+            `    digest: ${digest}`,
+          ].join('\n'));
+          writeFileSync(file, `${text.slice(0, cut)}images:\n${entries.join('\n')}\n`);
+          NODE
+          node "$work/render.mjs" \
+            "$work/k8s/overlays/prod-like/kustomization.yaml" digests "$owner"
+          kubectl kustomize "$work/k8s/overlays/prod-like" \
+            > "manifests-prod-like-$tag.yaml"
+
+          # The two assets are the manifests, not a rendered log: applying one
+          # (`kubectl apply -f`) is what the release is for.
+          ls -l manifests-*.yaml
+          grep -c '^kind: ' manifests-dev-$tag.yaml
+          grep -c '^kind: ' manifests-prod-like-$tag.yaml
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag \
+            manifests-dev-"$GITHUB_REF_NAME".yaml \
+            manifests-prod-like-"$GITHUB_REF_NAME".yaml

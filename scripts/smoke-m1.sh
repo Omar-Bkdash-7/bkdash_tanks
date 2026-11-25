@@ -5,10 +5,17 @@
 #   register → request an OTP → read the code from Mailpit → verify → /me
 #   → refresh → logout → the same refresh token is refused.
 #
-# Everything is HTTP against the compose stack the task starts:
+# Everything is HTTP against the compose stack the task starts, where Mailpit
+# publishes 8025 itself:
 #
 #   docker compose --profile apps up -d
 #   scripts/smoke-m1.sh
+#
+# On kind (`npm run k8s:up`) Mailpit is not published, so the code is read over
+# a port-forward and the wrapper opens it:
+#
+#   npm run k8s:up
+#   bash scripts/mailpit-forward.sh scripts/smoke-m1.sh
 #
 # The REAL services answer (auth, notification and the gateway from their
 # images) — the code genuinely travels auth → ephemeral command →
