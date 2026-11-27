@@ -312,6 +312,7 @@ export {
   INVENTORY_ITEMS_LIST_RPC,
   INVENTORY_ITEMS_RESOLVE_RPC,
   INVENTORY_ITEMS_UPDATE_RPC,
+  INVENTORY_UNITS_LIST_RPC,
   categoriesListMessageSchema,
   categoriesListResponseSchema,
   categoryCreateMessageSchema,
@@ -339,6 +340,7 @@ export {
   parseItemResolveMessage,
   parseItemUpdateMessage,
   parseItemsListMessage,
+  parseUnitsListMessage,
   tankShapeSchema,
   tankSpecFieldsSchema,
   type CategoriesListMessage,
@@ -362,6 +364,12 @@ export {
   type ItemsListMessage,
   type ItemsListResponse,
   type TankSpecFields,
+  type UnitSnapshot,
+  type UnitsListMessage,
+  type UnitsListResponse,
+  unitSnapshotSchema,
+  unitsListMessageSchema,
+  unitsListResponseSchema,
 } from './inventory.js';
 export {
   INVENTORY_ADJUSTMENTS_CANCEL_RPC,

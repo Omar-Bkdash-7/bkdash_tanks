@@ -42,6 +42,14 @@ ARG SERVICE
 # ---------------------------------------------------------------------------
 FROM node:24-slim AS base-runtime
 
+# Debian publishes security fixes between node:24-slim releases, and
+# security/README.md fails the gate on every fixable HIGH or CRITICAL. Taking
+# them here keeps the runtime image honest without pinning a base digest: the
+# upgrade is a no-op when the base is already current.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent \
        --no-create-home --shell /usr/sbin/nologin appuser

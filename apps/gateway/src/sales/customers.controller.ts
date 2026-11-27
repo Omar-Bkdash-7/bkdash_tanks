@@ -24,6 +24,7 @@ import {
   SALES_CUSTOMERS_GET_RPC,
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
+  SALES_CUSTOMERS_OPENING_BALANCE_RPC,
   SALES_CUSTOMERS_STATEMENT_RPC,
   SALES_CUSTOMERS_UPDATE_RPC,
   customerApproveMessageSchema,
@@ -42,6 +43,8 @@ import {
   customersListMessageSchema,
   customersListResponseSchema,
   salesCurrencySchema,
+  salesOpeningBalanceMessageSchema,
+  salesOpeningBalanceResponseSchema,
   salesStatementFormatSchema,
   salesStatementMessageSchema,
   salesStatementResponseSchema,
@@ -59,10 +62,12 @@ import {
   type CustomerUpdateResponse,
   type CustomersListMessage,
   type CustomersListResponse,
+  type SalesOpeningBalanceMessage,
+  type SalesOpeningBalanceResponse,
+  type SalesStatementEntry,
   type SalesStatementMessage,
   type SalesStatementResponse,
-} from '@bkdash/contracts';
-import { CurrentUser } from '../auth/current-user.decorator.js';
+} from '@bkdash/contracts';import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
 import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
@@ -120,6 +125,16 @@ const approveBodySchema = customerApproveMessageSchema.omit({
   customerId: true,
 });
 const mergeBodySchema = customerMergeMessageSchema.omit({
+  actor: true,
+  customerId: true,
+});
+
+/**
+ * The go-live opening balance (flow 5 of 13-flows.md): the amount is signed —
+ * positive is what the customer owes us — and the customer and the actor come
+ * from the path and the token, never from the body.
+ */
+const openingBalanceBodySchema = salesOpeningBalanceMessageSchema.omit({
   actor: true,
   customerId: true,
 });
@@ -303,6 +318,46 @@ export class CustomersController {
       throwRefusal(response.reason);
     }
     return { customer: response.customer, merged: response.merged };
+  }
+
+  @Post(':customerId/opening-balance')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions('sales:write')
+  @ApiOperation({
+    summary: 'Enter the go-live opening balance of one currency',
+    description:
+      'One OPENING_BALANCE entry per (customer, currency) on the go-live ' +
+      'business date — never a fake invoice (02-conventions.md). The amount is ' +
+      'signed: positive is what the customer owes us. 409 already_opened when ' +
+      'it was entered before, 409 entries_exist when the ledger already moved ' +
+      'and the caller did not say allowNonEmpty.',
+  })
+  @ApiResponse({ status: 201, description: 'The entry' })
+  @ApiResponse({ status: 404, description: 'customer_not_found' })
+  @ApiResponse({ status: 409, description: 'already_opened / entries_exist' })
+  @ApiResponse({ status: 422, description: 'invalid_currency / invalid_fx_rate' })
+  async openingBalance(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+    @Body(new ZodValidationPipe(openingBalanceBodySchema))
+    body: z.infer<typeof openingBalanceBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ entry: SalesStatementEntry }> {
+    const payload: SalesOpeningBalanceMessage = {
+      ...body,
+      customerId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<SalesOpeningBalanceResponse>({
+      queue: SALES_CUSTOMERS_OPENING_BALANCE_RPC,
+      request: salesOpeningBalanceMessageSchema,
+      payload,
+      response: salesOpeningBalanceResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { entry: response.entry };
   }
 
   @Get(':customerId/statement')
