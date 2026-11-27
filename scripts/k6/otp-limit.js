@@ -2,16 +2,19 @@
  * M7.4 — OTP login under rate limiting (the login flow of 01-foundation.md,
  * measured rather than asserted by a walk).
  *
- * Fourteen login-code requests for one address fire at once. The Gateway's OTP
- * throttler (10 per IP per minute) accepts ten and answers 429 for the rest;
- * after the window the budget is back. The address is a throwaway on purpose:
- * the seeded admin's own budget is what the smoke walks spend.
+ * Fourteen login-code requests for one address fire at once, after waiting one
+ * window out so a walk or a race that has just signed in does not spend the
+ * budget this burst is measuring. The Gateway's OTP throttler (10 per IP per
+ * minute) accepts ten and answers 429 for the rest; after another window the
+ * budget is back. The address is a throwaway on purpose: the seeded admin's
+ * own budget is what the smoke walks spend.
  *
  *   docker run --rm --network host -v "$PWD/scripts/k6:/scripts:ro" \
  *     -e RUN_TAG=load-3 grafana/k6:0.57.0 run /scripts/otp-limit.js
  *
  * Overrides: OTP_LIMIT (10, GATEWAY_RATE_LIMIT_OTP), BURST (14), RECOVERY_WAIT
- * (62, one second past the 60 s window), BASE_URL.
+ * (62, one second past the 60 s window; used before the burst and before the
+ * recovery request), BASE_URL.
  *
  * No token and no fixtures: this is the anonymous edge of the Gateway.
  */
@@ -46,6 +49,12 @@ const accepted = new Counter('otp_accepted');
 const throttled = new Counter('otp_throttled');
 
 export default function () {
+  // The limiter is per IP, and the walks and the other scenarios sign in
+  // through the same route: wait out whatever window they left behind, so the
+  // ten accepted below are this burst's own budget.
+  console.log(`otp limit: waiting ${RECOVERY_WAIT}s for a clear window (${RUN_TAG})`);
+  sleep(RECOVERY_WAIT);
+
   const requests = [];
   for (let index = 0; index < BURST; index += 1) {
     requests.push({
