@@ -1,0 +1,3 @@
+code,type,name,phone,city,paymentTermsDays,creditLimitBase,pricelist
+GL-CUS-01,WHOLESALE,مؤسسة الشام للتجارة,0993222333,Damascus,30,500000,GL-RETAIL
+GL-CUS-02,RETAIL,محل الأناقة,0993444555,Homs,0,0,GL-RETAIL

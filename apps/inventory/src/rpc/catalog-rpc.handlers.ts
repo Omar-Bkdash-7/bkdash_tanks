@@ -7,6 +7,7 @@ import {
   parseItemResolveMessage,
   parseItemUpdateMessage,
   parseItemsListMessage,
+  parseUnitsListMessage,
   type CategoriesListResponse,
   type CategoryCreateResponse,
   type CategoryUpdateResponse,
@@ -15,10 +16,12 @@ import {
   type ItemResolveResponse,
   type ItemUpdateResponse,
   type ItemsListResponse,
+  type UnitsListResponse,
 } from '@bkdash/contracts';
 import type { RpcHandlerContext } from '@bkdash/messaging';
 import type { CategoriesService } from '../catalog/categories.service.js';
 import type { ItemsService } from '../catalog/items.service.js';
+import type { UnitsService } from '../catalog/units.service.js';
 
 /**
  * Parses one queue payload and delegates to the catalogue. Validation lives
@@ -81,5 +84,14 @@ export class CategoriesRpcHandlers {
 
   async handleList(raw: unknown): Promise<CategoriesListResponse> {
     return this.categories.list(parseCategoriesListMessage(raw));
+  }
+}
+
+export class UnitsRpcHandlers {
+  constructor(private readonly units: UnitsService) {}
+
+  async handleList(raw: unknown): Promise<UnitsListResponse> {
+    parseUnitsListMessage(raw);
+    return this.units.list();
   }
 }

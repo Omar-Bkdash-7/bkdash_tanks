@@ -15,6 +15,7 @@ import {
   INVENTORY_ITEMS_LIST_RPC,
   INVENTORY_ITEMS_RESOLVE_RPC,
   INVENTORY_ITEMS_UPDATE_RPC,
+  INVENTORY_UNITS_LIST_RPC,
   INVENTORY_AVAILABILITY_CHECK_RPC,
   INVENTORY_STOCK_BALANCES_LIST_RPC,
   INVENTORY_STOCK_LEDGER_LIST_RPC,
@@ -37,12 +38,14 @@ import type { ChannelModel } from 'amqplib';
 import type { Logger as PinoLogger } from 'pino';
 import { CategoriesService } from '../catalog/categories.service.js';
 import { ItemsService } from '../catalog/items.service.js';
+import { UnitsService } from '../catalog/units.service.js';
 import { AdjustmentsService } from '../stock/adjustments.service.js';
 import { StockReadsService } from '../stock/stock-reads.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   CategoriesRpcHandlers,
   ItemsRpcHandlers,
+  UnitsRpcHandlers,
 } from './catalog-rpc.handlers.js';
 import { AdjustmentsRpcHandlers } from './adjustment-rpc.handlers.js';
 import { StockRpcHandlers } from './stock-rpc.handlers.js';
@@ -51,9 +54,10 @@ import { StockRpcHandlers } from './stock-rpc.handlers.js';
 export const INVENTORY_RPC_RABBIT_URL = Symbol('bkdash.inventory.rpc.rabbitUrl');
 
 /**
- * Runs the inventory service's seventeen queues for the lifetime of the app
- * (docs/tasks/m2.md M2.2, M2.4 and M2.5): the eight catalogue queues — items
- * create/update/archive/list/resolve and categories create/update/list — the
+ * Runs the inventory service's eighteen queues for the lifetime of the app
+ * (docs/tasks/m2.md M2.2, M2.4 and M2.5): the nine catalogue queues — items
+ * create/update/archive/list/resolve, categories create/update/list and the
+ * units list (M7.5) — the
  * six stock-adjustment queues — create/update/confirm/cancel/get/list — the
  * three read queues — balances list, ledger list, availability check — and the
  * CONFIRM channel feeding the transactional outbox that publishes
@@ -111,6 +115,7 @@ export class InventoryRpcRunner {
     const categories = new CategoriesRpcHandlers(
       new CategoriesService({ prisma: this.prisma }),
     );
+    const units = new UnitsRpcHandlers(new UnitsService(this.prisma));
     const adjustments = new AdjustmentsRpcHandlers(
       new AdjustmentsService({ prisma: this.prisma }),
     );
@@ -132,6 +137,7 @@ export class InventoryRpcRunner {
       [INVENTORY_CATEGORIES_CREATE_RPC, (raw) => categories.handleCreate(raw)],
       [INVENTORY_CATEGORIES_UPDATE_RPC, (raw) => categories.handleUpdate(raw)],
       [INVENTORY_CATEGORIES_LIST_RPC, (raw) => categories.handleList(raw)],
+      [INVENTORY_UNITS_LIST_RPC, (raw) => units.handleList(raw)],
       [INVENTORY_ADJUSTMENTS_CREATE_RPC, (raw) => adjustments.handleCreate(raw)],
       [INVENTORY_ADJUSTMENTS_UPDATE_RPC, (raw) => adjustments.handleUpdate(raw)],
       [INVENTORY_ADJUSTMENTS_CONFIRM_RPC, (raw) => adjustments.handleConfirm(raw)],

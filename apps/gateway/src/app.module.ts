@@ -30,9 +30,11 @@ import { AuthRpcClient } from './identity/auth-rpc.client.js';
 import { UsersController } from './identity/users.controller.js';
 import { DomainRpcClient } from './domain/domain-rpc.client.js';
 import type { DomainRpcTransport } from './domain/domain-rpc.client.js';
+import { CategoriesController } from './inventory/categories.controller.js';
 import { ItemsController } from './inventory/items.controller.js';
 import { StockController } from './inventory/stock.controller.js';
 import { StockAdjustmentsController } from './inventory/stock-adjustments.controller.js';
+import { UnitsController } from './inventory/units.controller.js';
 import { SuppliersController } from './procurement/suppliers.controller.js';
 import { PurchaseInvoicesController } from './procurement/purchase-invoices.controller.js';
 import { SupplierPaymentsController } from './procurement/supplier-payments.controller.js';
@@ -252,9 +254,11 @@ export class AppModule implements NestModule {
         AppController,
         AuthController,
         UsersController,
+        CategoriesController,
         ItemsController,
         StockController,
         StockAdjustmentsController,
+        UnitsController,
         SuppliersController,
         PurchaseInvoicesController,
         SupplierPaymentsController,
