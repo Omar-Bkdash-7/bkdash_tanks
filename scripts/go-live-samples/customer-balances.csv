@@ -1,0 +1,3 @@
+customer,currency,amount,fxRate,note
+GL-CUS-01,SYP,1250000,,رصيد افتتاحي من الدفاتر
+GL-CUS-02,USD,340,15000,رصيد افتتاحي من الدفاتر
