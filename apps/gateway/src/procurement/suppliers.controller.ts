@@ -23,6 +23,8 @@ import {
   PROCUREMENT_SUPPLIERS_DEACTIVATE_RPC,
   PROCUREMENT_SUPPLIERS_GET_RPC,
   PROCUREMENT_SUPPLIERS_LIST_RPC,
+  PROCUREMENT_SUPPLIERS_OPENING_BALANCE_RPC,
+  PROCUREMENT_SUPPLIERS_STATEMENT_RPC,
   PROCUREMENT_SUPPLIERS_UPDATE_RPC,
   supplierCreateMessageSchema,
   supplierCreateResponseSchema,
@@ -30,6 +32,10 @@ import {
   supplierDeactivateResponseSchema,
   supplierGetMessageSchema,
   supplierGetResponseSchema,
+  supplierOpeningBalanceMessageSchema,
+  supplierOpeningBalanceResponseSchema,
+  supplierStatementMessageSchema,
+  supplierStatementResponseSchema,
   supplierSnapshotSchema,
   supplierUpdateMessageSchema,
   supplierUpdateResponseSchema,
@@ -42,6 +48,11 @@ import {
   type SupplierDeactivateResponse,
   type SupplierGetMessage,
   type SupplierGetResponse,
+  type SupplierOpeningBalanceMessage,
+  type SupplierOpeningBalanceResponse,
+  type SupplierStatementEntry,
+  type SupplierStatementMessage,
+  type SupplierStatementResponse,
   type SupplierSnapshot,
   type SupplierUpdateMessage,
   type SupplierUpdateResponse,
@@ -92,6 +103,21 @@ const createBodySchema = z
 
 const updateBodySchema = createBodySchema.partial().extend({
   isActive: z.boolean().optional(),
+});
+
+/**
+ * The go-live opening balance (flow 5 of 13-flows.md): signed, positive is
+ * what we owe the supplier. The supplier and the actor come from the path and
+ * the token, never from the body.
+ */
+const openingBalanceBodySchema = supplierOpeningBalanceMessageSchema.omit({
+  actor: true,
+  supplierId: true,
+});
+
+/** The statement window: one currency, optionally bounded by business dates. */
+const statementQuerySchema = supplierStatementMessageSchema.omit({
+  supplierId: true,
 });
 
 @ApiTags('suppliers')
@@ -201,6 +227,76 @@ export class SuppliersController {
       throwRefusal(response.reason);
     }
     return { supplier: response.supplier };
+  }
+
+  @Post(':supplierId/opening-balance')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions('procurement:write')
+  @ApiOperation({
+    summary: 'Enter the go-live opening balance of one currency',
+    description:
+      'One OPENING_BALANCE entry per (supplier, currency) on the go-live ' +
+      'business date — never a fake purchase (02-conventions.md). The amount is ' +
+      'signed: positive is what we owe the supplier. 409 already_opened when it ' +
+      'was entered before, 409 entries_exist when the ledger already moved and ' +
+      'the caller did not say allowNonEmpty.',
+  })
+  @ApiResponse({ status: 201, description: 'The entry' })
+  @ApiResponse({ status: 404, description: 'supplier_not_found' })
+  @ApiResponse({ status: 409, description: 'already_opened / entries_exist' })
+  @ApiResponse({ status: 422, description: 'invalid_currency / invalid_fx_rate' })
+  async openingBalance(
+    @Param('supplierId', new ZodValidationPipe(supplierId)) supplierId: string,
+    @Body(new ZodValidationPipe(openingBalanceBodySchema))
+    body: z.infer<typeof openingBalanceBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<{ entry: SupplierStatementEntry }> {
+    const payload: SupplierOpeningBalanceMessage = {
+      ...body,
+      supplierId,
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<SupplierOpeningBalanceResponse>({
+      queue: PROCUREMENT_SUPPLIERS_OPENING_BALANCE_RPC,
+      request: supplierOpeningBalanceMessageSchema,
+      payload,
+      response: supplierOpeningBalanceResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { entry: response.entry };
+  }
+
+  @Get(':supplierId/statement')
+  @RequirePermissions('procurement:read')
+  @ApiOperation({
+    summary: 'The supplier statement of one currency',
+    description:
+      'openingBalance + the window entries = closingBalance, because the ' +
+      'balance is the sum of the ledger. The go-live reconciliation reads this ' +
+      'after an import (M7.5).',
+  })
+  @ApiResponse({ status: 200, description: 'The statement' })
+  @ApiResponse({ status: 404, description: 'supplier_not_found' })
+  @ApiResponse({ status: 422, description: 'invalid_currency' })
+  async statement(
+    @Param('supplierId', new ZodValidationPipe(supplierId)) supplierId: string,
+    @Query(new ZodValidationPipe(statementQuerySchema))
+    query: z.infer<typeof statementQuerySchema>,
+  ): Promise<Omit<Extract<SupplierStatementResponse, { ok: true }>, 'ok'>> {
+    const payload: SupplierStatementMessage = { ...query, supplierId };
+    const response = await this.rpc.call<SupplierStatementResponse>({
+      queue: PROCUREMENT_SUPPLIERS_STATEMENT_RPC,
+      request: supplierStatementMessageSchema,
+      payload,
+      response: supplierStatementResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    const { ok: _ok, ...statement } = response;
+    return statement;
   }
 
   @Post(':supplierId/deactivate')

@@ -377,6 +377,42 @@ export const categoriesListResponseSchema = z
 
 export type CategoriesListResponse = z.infer<typeof categoriesListResponseSchema>;
 
+/* ─── units ────────────────────────────────────────────────────────────────
+ *
+ * The seeded measurement units (05-inventory.md). An item names one, and the
+ * go-live import (M7.5) has to check a CSV's unit column against this list
+ * before it writes anything — which is why the catalogue is readable.
+ */
+
+export const INVENTORY_UNITS_LIST_RPC = 'inventory.units.list';
+
+export const unitSnapshotSchema = z
+  .object({
+    code: z.string().min(1).max(10),
+    name: z.string().min(1).max(40),
+    nameEn: z.string().max(40).nullable(),
+  })
+  .strict();
+
+export type UnitSnapshot = z.infer<typeof unitSnapshotSchema>;
+
+export const unitsListMessageSchema = z.object({}).strict();
+
+export type UnitsListMessage = z.infer<typeof unitsListMessageSchema>;
+
+export const unitsListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    units: z.array(unitSnapshotSchema),
+  })
+  .strict();
+
+export type UnitsListResponse = z.infer<typeof unitsListResponseSchema>;
+
+export function parseUnitsListMessage(value: unknown): UnitsListMessage {
+  return unitsListMessageSchema.parse(value);
+}
+
 /* ─── stock adjustments (M2.4) ──────────────────────────────────────────────
  *
  * The correction document of docs/design/05-inventory.md ("stock_adjustments",
