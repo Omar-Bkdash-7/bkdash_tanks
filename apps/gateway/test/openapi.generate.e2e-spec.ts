@@ -1,0 +1,348 @@
+/**
+ * Regenerates the frozen /v1 contract (docs/tasks/m7.md M7.6).
+ *
+ * Node cannot import the Nest app directly (the sources are TypeScript with
+ * `.js` specifiers), so the generator is a spec Vitest runs: it boots the
+ * gateway with in-process stores (no Redis, no broker), builds the document
+ * through the SAME function `/docs` uses, and writes it to OPENAPI_OUT.
+ *
+ * Skipped unless OPENAPI_OUT is set, so a normal `npm run test:e2e` run does
+ * not rewrite the contract.
+ */
+
+import { generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Test } from '@nestjs/testing';
+import { ThrottlerStorageService } from '@nestjs/throttler';
+import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import * as contracts from '@bkdash/contracts';
+import { createLogger, type AppConfig } from '@bkdash/common';
+import { collectRouteSchemas } from '../../../scripts/openapi-route-schemas.mjs';
+import { AppModule } from '../src/app.module.js';
+import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
+import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
+import { buildOpenApiDocument, configureGatewayApp } from '../src/gateway.setup.js';
+import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
+import type { INestApplication } from '@nestjs/common';
+
+const OUTPUT = process.env['OPENAPI_OUT'];
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+
+/**
+ * The HTTP body a gateway route answers is the validated service reply MINUS
+ * its `ok` discriminator (every controller strips it). This turns the RPC
+ * success schema into the response schema: pick the `ok: true` branch of a
+ * union, then drop `ok` from `properties`/`required`.
+ *
+ * Returns undefined for a shape it cannot reduce safely — a missing model is
+ * better than a wrong one for the generated client.
+ */
+function successShape(schema: Record<string, unknown>): Record<string, unknown> | undefined {
+  const branches = Array.isArray(schema['anyOf'])
+    ? (schema['anyOf'] as Record<string, unknown>[])
+    : Array.isArray(schema['oneOf'])
+      ? (schema['oneOf'] as Record<string, unknown>[])
+      : undefined;
+
+  /** zod emits `const: true` or `enum: [true]` depending on the literal. */
+  const isOkTrue = (node: Record<string, unknown> | undefined): boolean =>
+    node?.['const'] === true ||
+    (Array.isArray(node?.['enum']) &&
+      (node['enum'] as unknown[]).length === 1 &&
+      (node['enum'] as unknown[])[0] === true);
+
+  let root = schema;
+  if (branches !== undefined) {
+    const success = branches.filter((branch) => {
+      const ok = (branch['properties'] as Record<string, unknown> | undefined)?.['ok'] as
+        Record<string, unknown> | undefined;
+      return ok !== undefined && isOkTrue(ok);
+    });
+    if (success.length !== 1) return undefined;
+    root = success[0] as Record<string, unknown>;
+  }
+
+  const properties = root['properties'] as Record<string, unknown> | undefined;
+  if (properties === undefined || properties['ok'] === undefined) return root;
+
+  const { ok: _ok, ...rest } = properties;
+  const next: Record<string, unknown> = { ...root, properties: rest };
+  if (Array.isArray(root['required'])) {
+    const required = (root['required'] as string[]).filter((name) => name !== 'ok');
+    if (required.length > 0) next['required'] = required;
+    else delete next['required'];
+  }
+  return next;
+}
+
+/** The response content for one operation, when the route's schema is known. */
+type RouteSchemas = Map<
+  string,
+  {
+    schema?: string;
+    returned: { keys: string[]; spread: boolean } | null;
+    body?: {
+      schema?: string;
+      omit?: string[];
+      pick?: string[];
+      partial?: boolean;
+      unresolved?: string;
+    };
+  }
+>;
+
+/**
+ * The response content for one operation, when it can be derived safely.
+ * A route that reshapes its reply (renames or drops fields) is SKIPPED and
+ * reported: its HTTP body is not the service schema minus `ok`, so it needs
+ * an explicit `@ApiResponse`.
+ */
+function responseContentFor(
+  operationId: string | undefined,
+  routeSchemas: RouteSchemas,
+): { content?: { schema: Record<string, unknown> }; skip?: string } {
+  if (operationId === undefined) return { skip: 'no operationId' };
+  const entry = routeSchemas.get(operationId);
+  if (entry?.schema === undefined) {
+    return { skip: 'no response schema on the handler' };
+  }
+
+  const exported = (contracts as Record<string, unknown>)[entry.schema];
+  if (exported === undefined) return { skip: `unknown export ${entry.schema}` };
+
+  const json = z.toJSONSchema(exported as z.ZodType, {
+    io: 'output',
+    target: 'openapi-3.0',
+  }) as Record<string, unknown>;
+  const shape = successShape(json);
+  if (shape === undefined) return { skip: 'union without a single ok branch' };
+
+  const returned = entry.returned;
+  if (returned === null) return { content: { schema: shape } };
+  if (returned.spread) return { skip: 'the handler spreads an object' };
+
+  const properties = shape['properties'] as Record<string, unknown> | undefined;
+  if (properties === undefined) return { skip: 'the schema is not an object' };
+
+  const reshaped = returned.keys.filter((key) => properties[key] === undefined);
+  if (reshaped.length > 0) {
+    return { skip: `the handler returns undocumented keys: ${reshaped.join(', ')}` };
+  }
+
+  // Only what the handler actually returns can be required.
+  if (Array.isArray(shape['required'])) {
+    const required = (shape['required'] as string[]).filter((name) => returned.keys.includes(name));
+    if (required.length > 0) shape['required'] = required;
+    else delete shape['required'];
+  }
+  return { content: { schema: shape } };
+}
+
+/**
+ * The request model: what the handler actually parses, taken from the zod
+ * pipe it validates with. `io: 'input'` keeps the client-side shape (defaults
+ * are not filled in, optional stays optional).
+ */
+function requestBodyFor(
+  operationId: string | undefined,
+  routeSchemas: RouteSchemas,
+): { body?: Record<string, unknown>; skip?: string } {
+  if (operationId === undefined) return {};
+  const descriptor = routeSchemas.get(operationId)?.body;
+  if (descriptor === undefined) return {};
+
+  if (descriptor.unresolved !== undefined) {
+    return {
+      skip: `body is parsed with ${descriptor.unresolved}, which is not a contract export`,
+    };
+  }
+  if (descriptor.schema === undefined) return {};
+
+  const found = (contracts as Record<string, unknown>)[descriptor.schema];
+  if (found === undefined) {
+    return { skip: `unknown body export ${descriptor.schema}` };
+  }
+
+  // `.omit()` / `.pick()` are how a controller drops the fields the gateway
+  // supplies itself (actor, permissions), so the documented body is exactly
+  // what a client must send.
+  const mask = (keys: string[]): Record<string, true> =>
+    Object.fromEntries(keys.map((key) => [key, true as const]));
+  type ObjectSchema = {
+    omit(input: unknown): unknown;
+    pick(input: unknown): unknown;
+    partial(): unknown;
+  };
+  let target: unknown = found;
+  if (descriptor.omit !== undefined) {
+    target = (target as ObjectSchema).omit(mask(descriptor.omit));
+  }
+  if (descriptor.pick !== undefined) {
+    target = (target as ObjectSchema).pick(mask(descriptor.pick));
+  }
+  if (descriptor.partial === true) {
+    target = (target as ObjectSchema).partial();
+  }
+
+  return {
+    body: z.toJSONSchema(target as z.ZodType, {
+      io: 'input',
+      target: 'openapi-3.0',
+    }) as Record<string, unknown>,
+  };
+}
+
+const config: AppConfig = {
+  port: 0,
+  logLevel: 'silent',
+  baseCurrency: 'SYP',
+  secondaryCurrency: 'USD',
+  factoryTimezone: 'Asia/Damascus',
+  payrollOvertimeCoefficient: 1.5,
+};
+
+/** A throwaway key pair: the generator never verifies a token. */
+function generatedPublicKeyPem(): string {
+  const { publicKey }: { publicKey: KeyObject } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  return publicKey.export({ type: 'spki', format: 'pem' }).toString();
+}
+
+describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () => {
+  it('writes the OpenAPI document', async () => {
+    const output = OUTPUT;
+    if (output === undefined) throw new Error('OPENAPI_OUT is required');
+
+    const auth = loadGatewayAuthConfig({
+      GATEWAY_JWT_PUBLIC_KEY: generatedPublicKeyPem(),
+      GATEWAY_JWT_KID: 'contract-generation',
+      GATEWAY_JWT_ISSUER: 'bkdash-auth',
+    });
+    const runtime = loadGatewayRuntimeConfig({});
+    const logger = createLogger({ level: 'silent' });
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        AppModule.forRoot({
+          config,
+          logger,
+          auth,
+          runtime,
+          // No Redis and no broker: the document only needs the routes.
+          throttlerStorage: new ThrottlerStorageService(),
+          revocationStore: new InMemoryRevocationStore(),
+        }),
+      ],
+    }).compile();
+
+    const app: INestApplication = moduleRef.createNestApplication();
+    // Sets the /v1 global prefix, which is what the document must show.
+    configureGatewayApp(app, auth.cors);
+    await app.init();
+
+    // `configureGatewayApp` already built one document for /docs; build the
+    // one we serialize through the same builder so nothing differs.
+    const document = buildOpenApiDocument(app);
+
+    // The contract is the PUBLIC /v1 surface: the probes, /metrics and the
+    // bare root live outside it (they are excluded from the global prefix).
+    // Stable output: sorted paths keep the diff of a route change small.
+    document.paths = Object.fromEntries(
+      Object.entries(document.paths)
+        .filter(([path]) => path.startsWith('/v1/'))
+        .sort(([a], [b]) => a.localeCompare(b)),
+    );
+
+    // Response models: the contract schema each controller validates the
+    // service reply with, minus `ok` (see successShape). A route that already
+    // documents its schema with @ApiResponse keeps that one.
+    const routeSchemas = collectRouteSchemas(
+      resolve(REPO_ROOT, 'apps/gateway/src'),
+    ) as RouteSchemas;
+    let documented = 0;
+    let bodiesDocumented = 0;
+    const skipped: string[] = [];
+    const skippedBodies: string[] = [];
+
+    for (const pathItem of Object.values(document.paths)) {
+      for (const operation of Object.values(pathItem)) {
+        // Request models first: the same zod schema the pipe parses.
+        const derivedBody = requestBodyFor(
+          (operation as { operationId?: string }).operationId,
+          routeSchemas,
+        );
+        const currentBody = (
+          operation as { requestBody?: { content?: Record<string, { schema?: unknown }> } }
+        ).requestBody;
+        if (
+          derivedBody.body !== undefined &&
+          currentBody?.content?.['application/json']?.schema === undefined
+        ) {
+          (operation as { requestBody?: unknown }).requestBody = {
+            required: true,
+            content: { 'application/json': { schema: derivedBody.body } },
+          };
+          bodiesDocumented += 1;
+        } else if (currentBody?.content?.['application/json']?.schema !== undefined) {
+          bodiesDocumented += 1;
+        } else if (derivedBody.skip !== undefined) {
+          skippedBodies.push(
+            `${(operation as { operationId?: string }).operationId}: ${derivedBody.skip}`,
+          );
+        }
+
+        const responses = (operation as { responses?: Record<string, unknown> }).responses;
+        if (responses === undefined) continue;
+
+        const successStatus = Object.keys(responses).find((status) => status.startsWith('2'));
+        if (successStatus === undefined) continue;
+
+        const response = responses[successStatus] as {
+          description?: string;
+          content?: Record<string, unknown>;
+        };
+        if (response.description === '' || response.description === undefined) {
+          response.description = 'The answer';
+        }
+        const derived = responseContentFor(
+          (operation as { operationId?: string }).operationId,
+          routeSchemas,
+        );
+        const existing = response.content?.['application/json'] as { schema?: unknown } | undefined;
+
+        if (derived.content !== undefined && existing?.schema === undefined) {
+          response.content = {
+            ...response.content,
+            'application/json': derived.content,
+          };
+          documented += 1;
+        } else if (existing?.schema !== undefined) {
+          // A hand-written @ApiResponse wins; it is not a gap.
+          documented += 1;
+        } else {
+          skipped.push(`${operation.operationId}: ${derived.skip}`);
+        }
+      }
+    }
+    console.log(`response models: ${documented} documented, ${skipped.length} skipped`);
+    for (const line of skipped) console.log(`  skipped ${line}`);
+    console.log(`request models: ${bodiesDocumented} documented, ${skippedBodies.length} skipped`);
+    for (const line of skippedBodies) console.log(`  skipped body ${line}`);
+    const operationCount = Object.values(document.paths).reduce(
+      (total, item) => total + Object.keys(item).length,
+      0,
+    );
+    expect(operationCount).toBeGreaterThan(100);
+
+    await writeFile(
+      resolve(process.cwd(), output),
+      `${JSON.stringify(document, null, 2)}\n`,
+      'utf8',
+    );
+    await app.close();
+  }, 120_000);
+});

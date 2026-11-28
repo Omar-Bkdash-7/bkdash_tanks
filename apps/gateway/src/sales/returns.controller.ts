@@ -55,6 +55,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The sales returns routes (M4.11 over M4.9): `/v1/returns`.
@@ -230,7 +231,7 @@ export class ReturnsController {
       'left, and RESTOCK or SCRAP. A SCRAP line moves no stock.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: {
       restock: { summary: 'Two cartons back to stock', value: RETURN_EXAMPLE },
     },

@@ -337,7 +337,7 @@ describe('gateway security (e2e)', () => {
       .send({ name: '' })
       .expect(400);
     expect(bad.body).toMatchObject({
-      code: 'BAD_REQUEST',
+      code: 'body_validation',
       message: 'Validation failed',
     });
     // The filter renders the extra response key inside `details`.

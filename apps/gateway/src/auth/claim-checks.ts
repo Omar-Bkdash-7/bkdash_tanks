@@ -24,6 +24,9 @@ export function assertClaim(
   what: string,
 ): void {
   if (claims === undefined || !claims.permissions.includes(permission)) {
-    throw new ForbiddenException(`${what} requires ${permission}`);
+    throw new ForbiddenException({
+      code: 'forbidden',
+      message: `${what} requires ${permission}`,
+    });
   }
 }

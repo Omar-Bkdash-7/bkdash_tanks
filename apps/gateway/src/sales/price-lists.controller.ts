@@ -62,6 +62,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The price-list routes (M4.11, 08-sales.md `price_list_items`):
@@ -170,7 +171,7 @@ export class PriceListsController {
   @RequirePermissions('sales:write')
   @ApiOperation({ summary: 'Create a price list, optionally with its tiers' })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { wholesale: { summary: 'A wholesale list with one tier', value: LIST_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The list with its items' })

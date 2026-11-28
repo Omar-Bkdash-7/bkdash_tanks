@@ -29,9 +29,11 @@ describe('ZodValidationPipe (schema validation of inputs, M1.7)', () => {
     } catch (error) {
       expect(error).toBeInstanceOf(BadRequestException);
       const response = (error as BadRequestException).getResponse() as {
+        code: string;
         message: string;
         issues: Array<{ path: string; message: string }>;
       };
+      expect(response.code).toBe('body_validation');
       expect(response.message).toBe('Validation failed');
       const issues = response.issues;
       expect(issues.map((issue) => issue.path)).toContain('name');
@@ -40,6 +42,23 @@ describe('ZodValidationPipe (schema validation of inputs, M1.7)', () => {
       expect(issues.find((issue) => issue.path === '')?.message).toContain(
         'extra',
       );
+    }
+  });
+
+  it('names the source in the code (query, path) from the argument metadata', () => {
+    const pipe = new ZodValidationPipe(bodySchema);
+    for (const [type, code] of [
+      ['query', 'query_validation'],
+      ['param', 'path_validation'],
+    ] as const) {
+      try {
+        pipe.transform({}, { type, data: undefined, metatype: undefined });
+        expect.unreachable('the pipe must throw');
+      } catch (error) {
+        expect(
+          (error as BadRequestException).getResponse(),
+        ).toMatchObject({ code });
+      }
     }
   });
 

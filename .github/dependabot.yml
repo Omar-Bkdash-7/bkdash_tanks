@@ -28,6 +28,23 @@ updates:
       npm-minor-and-patch:
         patterns: ['*']
         update-types: ['minor', 'patch']
+    # Majors stay out of the automated stream until someone plans them. These
+    # four are a deliberate decision (2026-11-28), not an oversight: each is a
+    # breaking toolchain jump that needs its own migration PR, not a drive-by
+    # bump under a green CI that does not cover the new behaviour (TypeScript 7
+    # is a compiler rewrite, Vitest 5 a runner major, ioredis 6 a client major,
+    # @types/node 26 must match the Node LTS the images run).
+    ignore:
+      - dependency-name: 'typescript'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'vitest'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@vitest/coverage-v8'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'ioredis'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
 
   - package-ecosystem: github-actions
     directory: '/'

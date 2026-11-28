@@ -38,6 +38,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The finance accounts (M5.10): `/v1/accounts`, the read half of the surface
@@ -114,7 +115,7 @@ export class AccountsController {
       'duplicate_default (choosing a default is the update route).',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: {
       cash: { summary: 'A cashbox with its go-live count', value: CREATE_ACCOUNT_EXAMPLE },
     },

@@ -30,6 +30,7 @@ import {
   SALES_ORDERS_LIST_RPC,
   availabilityCheckMessageSchema,
   availabilityCheckResponseSchema,
+  catalogItemSchema,
   catalogItemsMessageSchema,
   catalogItemsResponseSchema,
   customerMeMessageSchema,
@@ -70,6 +71,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 import { statementQuerySchema } from './customers.controller.js';
 
 /**
@@ -113,6 +115,30 @@ export const meOrdersQuerySchema = z
   })
   .strict();
 
+/**
+ * The catalog the gateway composes: sales' priced rows joined with
+ * inventory's availability (ADR-057). The contract schema deliberately has no
+ * availability, so the HTTP body needs its own documented shape or the
+ * generated client cannot read the stock it was served for.
+ */
+const availabilitySchema = z
+  .object({ onHand: z.string(), reserved: z.string(), available: z.string() })
+  .strict();
+
+const catalogResponseSchema = z
+  .object({
+    customerId: z.uuid(),
+    priceListId: z.uuid().nullable(),
+    priceListCode: z.string().nullable(),
+    items: z.array(
+      catalogItemSchema.extend({ availability: availabilitySchema.nullable() }).strict(),
+    ),
+    total: z.int().min(0),
+    limit: z.int().min(1).max(200),
+    offset: z.int().min(0),
+  })
+  .strict();
+
 const createOrderBodySchema = orderCreateMessageSchema.omit({
   actor: true,
   source: true,
@@ -132,11 +158,12 @@ export class MeController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
   /** The customer behind the token; `not_found` when none is linked (M4.3). */
-  private async account(
-    claims: AccessTokenClaims | undefined,
-  ): Promise<CustomerSnapshot> {
+  private async account(claims: AccessTokenClaims | undefined): Promise<CustomerSnapshot> {
     if (claims === undefined) {
-      throw new UnauthorizedException('a signed-in customer is required');
+      throw new UnauthorizedException({
+        code: 'customer_required',
+        message: 'A signed-in customer is required',
+      });
     }
     const payload: CustomerMeMessage = { userId: claims.sub };
     const response = await this.rpc.call<CustomerMeResponse>({
@@ -172,10 +199,7 @@ export class MeController {
     known: Map<string, { onHand: string; reserved: string; available: string }>;
     unknown: Set<string>;
   }> {
-    const known = new Map<
-      string,
-      { onHand: string; reserved: string; available: string }
-    >();
+    const known = new Map<string, { onHand: string; reserved: string; available: string }>();
     const unknown = new Set<string>();
     let pending = items.map((item) => item.itemId);
 
@@ -250,6 +274,7 @@ export class MeController {
       'The catalog: { customerId, priceListId, priceListCode, items, total, ' +
       'limit, offset }, each item carrying `availability` (onHand, reserved, ' +
       'available) or `null` when inventory does not know that item.',
+    schema: zodBodySchema(catalogResponseSchema),
   })
   @ApiResponse({
     status: 502,
@@ -358,7 +383,7 @@ export class MeController {
       'session’s. A manual unitPrice is refused: the catalog prices the line.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createOrderBodySchema),
     examples: { pickup: { summary: 'Three cartons', value: ORDER_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The REQUESTED order' })

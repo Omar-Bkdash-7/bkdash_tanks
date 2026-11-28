@@ -58,6 +58,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The receipt routes (M4.11, 08-sales.md rules 2 and 3, flow 4 of
@@ -168,7 +169,7 @@ export class SalesPaymentsController {
       'stays a customer credit.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: {
       twoCurrencies: { summary: '100 USD settles 1,500,000 SYP', value: PAYMENT_EXAMPLE },
     },

@@ -65,6 +65,7 @@ import type { SessionRevocationStore } from './revocation/revocation.store.js';
 import { RedisRevocationStore } from './revocation/redis-revocation.store.js';
 import { SessionRevocationRunner } from './revocation/session-revocation.runner.js';
 import { ExchangeRateCache } from './finance/exchange-rates.js';
+import { ExchangeRatesController } from './finance/exchange-rates.controller.js';
 import { ExchangeRateRunner } from './finance/exchange-rate.runner.js';
 import { RateDeviationInterceptor } from './finance/rate-deviation.interceptor.js';
 import { ReportsController } from './finance/reports.controller.js';
@@ -279,6 +280,7 @@ export class AppModule implements NestModule {
         FuelUsageController,
         ProductionReportsController,
         AccountsController,
+        ExchangeRatesController,
         ExpenseCategoriesController,
         ExpensesController,
         TransfersController,

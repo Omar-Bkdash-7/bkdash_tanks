@@ -55,6 +55,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The supplier-payment routes (M2.11, 06-procurement.md, flow 4 of
@@ -165,7 +166,7 @@ export class SupplierPaymentsController {
       'credit with the supplier.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: {
       twoCurrencies: {
         summary: '7,500,000 SYP settles 500 USD',

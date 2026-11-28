@@ -1,8 +1,15 @@
-# Contract gate for the frozen /v1 contract (docs/tasks/m7.md M7.6):
-# on every pull request that touches docs/openapi/openapi.json, compare the
-# PR's contract with the one on main and fail on a detected breaking change:
-# a removed path, a removed required field, a type shift, or a new required
-# response field on an existing operation.
+# Contract gate for the frozen /v1 contract (docs/tasks/m7.md M7.6).
+#
+# Two gates on every pull request that can change the contract:
+#
+# 1. Freshness — `docs/openapi/openapi.json` is GENERATED from the gateway's
+#    Swagger decorators (`npm run openapi:generate`). The job regenerates it
+#    and fails when the committed file differs, so a new route cannot land
+#    undocumented.
+# 2. Compatibility — compare the PR's contract with the one on the base
+#    commit and fail on a breaking change: a removed path or method, a removed
+#    parameter, a removed required property, a type shift, a new required
+#    property, or a removed response status.
 #
 # Verification (docs/tasks/m7.md): a pull request that removes a required
 # response field fails this check.
@@ -11,7 +18,12 @@ on:
   pull_request:
     paths:
       - "docs/openapi/openapi.json"
+      - "docs/api/openapi.md"
+      - "apps/gateway/**"
+      - "libs/contracts/**"
       - "scripts/contract-diff.mjs"
+      - "apps/gateway/test/openapi.generate.e2e-spec.ts"
+      - ".github/workflows/contract-check.yml"
 
 permissions:
   contents: read
@@ -22,9 +34,9 @@ concurrency:
 
 jobs:
   contract:
-    name: Contract breaking change
+    name: Contract freshness and breaking change
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -42,26 +54,36 @@ jobs:
       - name: Generate Prisma clients
         run: npm run prisma:generate
 
-      - name: Resolve the contract on main
+      - name: Resolve the contract on the base commit
         run: |
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          # If the contract file did not exist on main at all, there is nothing
-          # to break and the job should pass.
+          # If the contract file did not exist on the base commit at all,
+          # there is nothing to break and the compatibility step should pass.
           if ! git cat-file -e "$BASE_SHA:docs/openapi/openapi.json" 2>/dev/null; then
             echo "CONTRACT_BASE_DOES_NOT_EXIST=1" >> "$GITHUB_ENV"
-            echo "The /v1 contract did not exist on main; nothing to break."
+            echo "The /v1 contract did not exist on the base commit; nothing to break."
             exit 0
           fi
           git show "$BASE_SHA:docs/openapi/openapi.json" \
-            > "openapi-base-${BASE_SHA}.json"
+            > "openapi-base-${BASE_SHA//[^A-Za-z0-9]/_}.json"
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
 
-      - name: Check the contract drift
+      - name: Regenerate the contract
+        run: npm run openapi:generate
+
+      - name: Fail when the committed contract is stale
+        run: |
+          if ! git diff --exit-code -- docs/openapi/openapi.json; then
+            echo "::error::docs/openapi/openapi.json is stale. Run \`npm run openapi:generate\` and commit the result."
+            exit 1
+          fi
+          echo "OK: the committed contract matches the gateway routes."
+
+      - name: Check the contract drift against the base
         if: env.CONTRACT_BASE_DOES_NOT_EXIST != '1'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node scripts/contract-diff.mjs
 
       - name: Pass when the contract is brand new
         if: env.CONTRACT_BASE_DOES_NOT_EXIST == '1'
-        run: echo "OK: no previous contract on main to break"
+        run: |
+          echo "OK: no previous contract on the base commit to break"

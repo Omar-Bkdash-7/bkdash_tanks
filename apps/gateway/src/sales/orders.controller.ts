@@ -62,6 +62,7 @@ import { assertClaim } from '../auth/claim-checks.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The order routes (M4.11, 08-sales.md and flow 1 of 13-flows.md):
@@ -160,7 +161,7 @@ export class OrdersController {
       'customer’s list (or the default one) prices the line.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { pickup: { summary: 'Twelve cartons, pickup', value: ORDER_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The DRAFT order' })

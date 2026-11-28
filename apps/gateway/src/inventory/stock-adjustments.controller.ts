@@ -10,13 +10,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiBody,
-  ApiOperation,
-  ApiResponse,
-  ApiTags,
-} from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   INVENTORY_ADJUSTMENTS_CANCEL_RPC,
@@ -64,6 +58,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe as Pipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The stock-adjustment documents (M2.11, 05-inventory.md, flow 5 of
@@ -153,7 +148,7 @@ export class StockAdjustmentsController {
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Create a DRAFT adjustment' })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { opening: { summary: 'Go-live count', value: OPENING_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The draft' })
@@ -177,6 +172,7 @@ export class StockAdjustmentsController {
     return { adjustment: response.adjustment };
   }
 
+  @ApiBody({ schema: zodBodySchema(updateBodySchema) })
   @Patch(':adjustmentId')
   @ApiOperation({ summary: 'Edit a DRAFT (versioned)' })
   async update(

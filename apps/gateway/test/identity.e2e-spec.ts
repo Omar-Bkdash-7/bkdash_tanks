@@ -334,10 +334,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
         fullName: 'Impostor',
       })
       .expect(409);
-    expect(duplicate.body).toMatchObject({
-      code: 'CONFLICT',
-      details: { reason: 'duplicate_email' },
-    });
+    expect(duplicate.body).toMatchObject({ code: 'duplicate_email' });
   }, 60_000);
 
   it('requests a login code and Mailpit carries exactly that code', async () => {
@@ -422,10 +419,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
       .post('/v1/auth/refresh')
       .send({ refreshToken: state.refreshToken })
       .expect(401);
-    expect(replay.body).toMatchObject({
-      code: 'UNAUTHORIZED',
-      details: { reason: 'revoked' },
-    });
+    expect(replay.body).toMatchObject({ code: 'invalid_token' });
 
     state.accessToken = rotated.body.accessToken as string;
     state.refreshToken = rotated.body.refreshToken as string;
@@ -442,10 +436,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
       .post('/v1/auth/refresh')
       .send({ refreshToken: state.refreshToken })
       .expect(401);
-    expect(afterLogout.body).toMatchObject({
-      code: 'UNAUTHORIZED',
-      details: { reason: 'revoked' },
-    });
+    expect(afterLogout.body).toMatchObject({ code: 'invalid_token' });
   }, 90_000);
 
   it('an ADMIN manages users through the gateway: list, refuse a STAFF-only write, suspend', async () => {

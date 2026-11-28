@@ -61,6 +61,7 @@ import { assertClaim } from '../auth/claim-checks.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The invoice routes (M4.11, 08-sales.md rules 1 and 2, flow 1 of
@@ -112,9 +113,7 @@ const cancelBodySchema = z
 /** A missing Idempotency-Key on a state transition is a client error. */
 function requireKey(value: string | undefined): string {
   if (value === undefined || value.trim().length < 8) {
-    throw new BadRequestException(
-      'an Idempotency-Key header of at least 8 characters is required',
-    );
+    throw new BadRequestException('an Idempotency-Key header of at least 8 characters is required');
   }
   return value.trim();
 }
@@ -123,9 +122,7 @@ const INVOICE_EXAMPLE = {
   customerId: '018f0000-0000-7cc2-9d3e-0000000000c1',
   currency: 'SYP',
   deliveryMethod: 'PICKUP',
-  lines: [
-    { itemId: '018f0000-0000-7cc2-9d3e-0000000000a1', quantity: '6' },
-  ],
+  lines: [{ itemId: '018f0000-0000-7cc2-9d3e-0000000000a1', quantity: '6' }],
 };
 
 @ApiTags('invoices')
@@ -194,7 +191,7 @@ export class InvoicesController {
       '= orderId, whose remaining lines are copied.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { direct: { summary: 'Six cartons, pickup', value: INVOICE_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The DRAFT invoice' })
@@ -225,6 +222,7 @@ export class InvoicesController {
     return { invoice: response.invoice };
   }
 
+  @ApiBody({ schema: zodBodySchema(confirmBodySchema) })
   @Post(':invoiceId/confirm')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('sales:write')
@@ -277,6 +275,7 @@ export class InvoicesController {
     return { invoice: response.invoice };
   }
 
+  @ApiBody({ schema: zodBodySchema(cancelBodySchema) })
   @Post(':invoiceId/cancel')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('sales:write')
@@ -288,8 +287,7 @@ export class InvoicesController {
   })
   @ApiOperation({
     summary: 'Cancel with an INVOICE_CANCEL reversal and a restock event',
-    description:
-      '409 payments_allocated / returns_exist while another document claims it.',
+    description: '409 payments_allocated / returns_exist while another document claims it.',
   })
   async cancel(
     @Param('invoiceId', new ZodValidationPipe(invoiceIdSchema))

@@ -1,27 +1,35 @@
 # /v1 contract (OpenAPI)
 
-The `/v1` contract is frozen on every merge. A `Contract check` GitHub Actions
-job runs on every pull request that touches `docs/openapi/openapi.json` and
-fails on a detected breaking change (see `.github/workflows/contract-check.yml`).
-The machine-readable contract lives in `docs/openapi/openapi.json`.
+The `/v1` contract is frozen on every merge. `docs/openapi/openapi.json` is
+**generated** from the gateway's Swagger decorators by
+`npm run openapi:generate`, and a `Contract check` GitHub Actions job runs on
+every pull request that can change it:
+
+1. it regenerates the contract and fails when the committed file is stale, so a
+   new route cannot land undocumented;
+2. it compares the PR's contract with the one on the base commit and fails on a
+   detected breaking change (see `.github/workflows/contract-check.yml` and
+   `scripts/contract-diff.mjs`).
 
 This document describes the conventions every route follows: how pagination,
 sorting and filtering work, the shared error envelope, the error-code catalog,
-and the versioning and deprecation policy.
+the money representation, and the versioning and deprecation policy.
 
 ## Scope
 
 `/v1` is the only public REST entry of bkdash. It is served by the gateway
 (`apps/gateway`) and reflects exactly the routes the gateway exposes
-(`apps/gateway/src/app.module.ts`). Every route is versioned under `/v1`;
+(`apps/gateway/src/app.module.ts`).
 
 - public identity routes (`/v1/auth/*`) are unauthenticated by design;
 - every other route requires a bearer JWT (`authAccessToken`);
 - roles and permissions narrow individual routes (`@Roles`, `@RequirePermissions`).
 
-Not every internal RPC or service endpoint is in this contract. Only the
-public gateway surface is frozen here; internal service-to-service calls live
-outside this document.
+Not every internal RPC or service endpoint is in this contract. Only the public
+gateway surface is frozen here; internal service-to-service calls live outside
+this document. The probes (`/health/live`, `/health/ready`), `/metrics` and the
+bare root are infrastructure, not contract, and are excluded from
+`openapi.json`.
 
 ## Conventions
 
@@ -32,8 +40,8 @@ outside this document.
   `/suppliers`, `/stock`, `/stock-adjustments`, `/items`, `/workers`,
   `/attendance`, `/wage-adjustments`, `/payroll`, `/equipment`, `/boms`,
   `/production-runs`, `/fuel-usage`, `/production-runs/reports`,
-  `/accounts`, `/expense-categories`, `/expenses`, `/transfers`, `/reports`,
-  `/dashboard`, `/me`, `/auth/*`, `/users/*`.
+  `/accounts`, `/exchange-rates`, `/expense-categories`, `/expenses`,
+  `/transfers`, `/reports`, `/dashboard`, `/me`, `/auth/*`, `/users/*`.
 - A single resource is addressed by its id, e.g. `GET /customers/{customerId}`.
 - Idempotent state transitions — `POST /invoices/{invoiceId}/confirm`,
   `POST /invoices/{invoiceId}/cancel` — require an `Idempotency-Key` header
@@ -50,15 +58,38 @@ outside this document.
 - Field semantics follow the existing contracts:
   - absence means "unchanged" and `null` means "cleared" for update bodies
     (the item-update convention used across customers, items, suppliers, etc.);
-  - money fields are strings of unsigned or signed integers (`^-?\\d+$`),
-    never floats.
+  - money, price, rate and quantity fields are **decimal strings**, never
+    numbers and never floats (see Money).
 
-### Money
+## Money
 
-All money fields are **strings of integers**, in the smallest currency unit
-represented as a signed integer when signed. Examples: `"2000000"`,
-`"-1500"`. Do not model them as numbers in the client: JSON numbers lose the
-exact integer semantics and can round.
+All money-like values are JSON **strings holding a decimal number**, never
+JSON numbers: a JSON number is a float and loses exactness. There is no minor
+unit (no "cents") on the wire and no implicit scaling — `"12500.50"` is
+12,500.50 of its currency, and `"12500"` is the same amount. The services
+serialize them at a fixed scale (`Money.toString()`), so a response is always
+parseable back.
+
+The maximum number of decimals is part of the field's type, matching the
+PostgreSQL column in the design documents:
+
+| Field kind | Column | Decimals | Pattern | Example |
+|---|---|---|---|---|
+| Amount, balance, total, cost, base amount | `dec(18,2)` | 2 | `^\d{1,16}(\.\d{1,2})?$` | `"2000000.00"` |
+| Unit price, exchange rate | `dec(18,6)` | 6 | `^\d{1,12}(\.\d{1,6})?$` | `"12500.000000"` |
+| Quantity | `dec(18,3)` | 3 | `^\d{1,15}(\.\d{1,3})?$` | `"12.500"` |
+
+Rules the validators enforce (`libs/contracts`):
+
+- an amount accepts at most **2** decimals, a price or rate at most **6**, a
+  quantity at most **3**; a request with more is `400` `body_validation`;
+- signed values (a ledger amount, an adjustment) carry a leading `-`; the
+  request schemas that require a positive value use `amountSchema` without the
+  sign, and quantities must be greater than zero;
+- an unknown currency is `422` `invalid_currency`, never silently converted;
+- the client should keep the value as a string (or a decimal type) end to end.
+  Do **not** parse into a Dart `double`: that reintroduces the rounding the
+  string exists to avoid.
 
 ## Pagination
 
@@ -93,6 +124,7 @@ If a list endpoint supports a specific sort, it documents it in its own
 description here; do not assume any unspoken ordering.
 
 Stable default orderings today (from the routes):
+
 - customers: newest updated first;
 - invoices: newest updated first;
 - orders: newest updated first;
@@ -124,8 +156,10 @@ Common filter patterns used across endpoints:
   endpoints.
 - **limit / offset** — pagination parameters as above.
 
-Unknown query parameters are rejected as `422` `invalid_query`. Unknown enum
-values are rejected as `422` with a message naming the bad value.
+Query schemas are strict: **an unknown query parameter is rejected** as `400`
+`query_validation`, and an unknown enum value is rejected the same way with a
+message naming the bad value. Do not send parameters an endpoint does not
+document.
 
 Examples of real filter shapes:
 
@@ -135,84 +169,178 @@ Examples of real filter shapes:
 
 ## Error envelope
 
-Every error response uses the same shape:
+Every error response uses the same shape (the gateway's global
+`AllExceptionsFilter`):
 
 ```json
 {
-  "message": "Human-readable message, in English",
-  "reason": "machine_readable_reason_code"
+  "code": "insufficient_stock",
+  "message": "Insufficient stock",
+  "details": { "issues": [ ... ] },
+  "correlationId": "018f0000-0000-7cc2-9d3e-00000000c001"
 }
 ```
 
-- `message` is the human-readable text. For this contract it is English; the
-  Arabic translation is documented in the error-code catalog below (and is
-  intended for the Flutter app to display).
-- `reason` is the stable machine key. Clients should branch on `reason`, not
-  on `message` text or on HTTP status alone.
+- `code` is the stable machine key. **Clients branch on `code`**, never on
+  HTTP status alone and never on `message` text. It is the service refusal
+  reason (`insufficient_stock`), the validation source (`body_validation`), or
+  an identity/rate-limit code (`invalid_token`, `rate_limited`).
+- `message` is the English human-readable text (for logs, support and
+  fallback display).
+- `details` is optional and code-specific: `details.issues` for schema
+  validation (a list of `{ path, message }`), `details.attemptsLeft` for a
+  wrong OTP, and so on.
+- `correlationId` ties the response to the server logs; quote it in a bug
+  report.
+- The Arabic message for each code is in the catalog below. The app may ship
+  its own copy, but this table is the source of truth and it mirrors
+  `libs/common/src/errors/error-catalog.ts`.
 
-HTTP status still matters for flow control (retry, back off, re-authenticate),
-but the exact business decision is modeled by `reason`.
+HTTP status still matters for flow control (retry, back off, re-authenticate):
+`4xx` is not retryable except `429`, and `5xx` is.
 
-### When errors look different
+### Status rules
 
-- Validation failures (bad body, bad query, bad header) use `400` or `422`
-  with a `reason` that names the problem (`body_validation`, `query_validation`,
-  `invalid_currency`, etc.).
-- Authentication/authorization failures use `401` or `403` with reasons like
-  `invalid_token`, `missing_token`, `forbidden`.
-- Idempotency conflicts use `409` `key_conflict`.
-- Rate-limited routes use `429` with reasons like `rate_limited` or
-  `route_budget_spent`.
-- Business-rule refusals (credit limit, no price, duplicate code, unknown item)
-  use `409` or `422` with a reason that names the rule.
-
-### Common reasons
-
-These reasons appear in the catalog below and are the stable keys the Flutter
-app should handle explicitly.
+- **400** — the request was malformed: body, query, path or header failed its
+  schema. Codes: `body_validation`, `query_validation`, `path_validation`,
+  `header_validation`.
+- **401 / 403** — no token, a bad or revoked token, or a permission the caller
+  does not hold.
+- **404** — the addressed resource does not exist (`*_not_found`).
+- **409** — the request clashes with the stored state: a duplicate code, a
+  version or state conflict, an already-voided document.
+- **422** — the request was well formed but a business rule refuses it:
+  insufficient stock, an unknown item, an invalid currency, an invalid
+  exchange rate.
+- **429** — rate limited; retry after the window.
+- **500 / 503** — internal failure or a dependency that did not answer.
 
 ## Error-code catalog
 
-Each entry: `reason` code, HTTP status, English message, Arabic message, and
-the situation.
+Each entry: the stable `code`, its HTTP status, the English message on the
+wire, the reference Arabic translation for the app, and the situation.
+`message` wording may change; `code` and status may not (see Breaking changes).
 
-| reason | status | English message | Arabic message | notes |
+### Request validation (400)
+
+| code | status | English message | Arabic message | notes |
+|---|---|---|---|---|
+| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | `details.issues` lists `{ path, message }`. |
+| `query_validation` | 400 | Query failed schema validation | فشل معاملات الاستعلام في التحقق | Includes an unknown query parameter (strict schemas). |
+| `path_validation` | 400 | A path parameter is invalid | معامل مسار غير صالح | Mostly a malformed UUID. |
+| `header_validation` | 400 | A required header is missing or invalid | عنوان مطلوب مفقود أو غير صالح | E.g. missing `Idempotency-Key`. |
+
+### Identity and rate limiting
+
+| code | status | English message | Arabic message | notes |
 |---|---|---|---|---|
 | `missing_token` | 401 | Missing bearer token | لم يتم إرسال رمز الوصول | Unauthenticated route reached without a token. |
-| `invalid_token` | 401 | Invalid or revoked access token | رمز الوصول غير صالح أو ملغى | Expired, malformed, or revoked JWT. |
+| `invalid_token` | 401 | Invalid or revoked access token | رمز الوصول غير صالح أو ملغى | Expired, malformed, revoked, or a replayed refresh token. |
 | `expired_token` | 401 | Access token expired | انتهت صلاحية رمز الوصول | Use `/auth/refresh` before retrying. |
+| `invalid_code` | 401 | Invalid or expired code | الرمز غير صالح أو منتهي الصلاحية | Wrong OTP; `details.attemptsLeft` when known. |
+| `customer_required` | 401 | A signed-in customer is required | يلزم تسجيل دخول عميل | A `/me/*` route with a non-customer token. |
 | `forbidden` | 403 | The caller does not have the required permission | ليس لدى المُتصل الصلاحية المطلوبة | Role or permission missing. |
-| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | Field-level error; fix and retry literally. |
-| `query_validation` | 400 | Query failed schema validation | فشل معاملات الاستعلام في التحقق | Fix query parameters and retry. |
-| `header_validation` | 400 | A required header is missing or invalid | عنوان مطلوب مفقود أو غير صالح | E.g. missing `Idempotency-Key`. |
-| `invalid_currency` | 422 | Invalid currency | عملة غير صالحة | Currency not in the allowed set. |
-| `invalid_body` | 422 | Request body was invalid for business rules | جسم الطلب غير صالح لقاعدة تجارية | E.g. unknown item, no price, bad money. |
-| `invalid_query` | 422 | A query parameter value is invalid | قيمة معامل استعلام غير صالحة | E.g. bad UUID, bad enum. |
-| `duplicate_code` | 409 | The code is already used | الرمز مُستخدم بالفعل | Unique code (customer, supplier, item, price list, etc.). |
-| `duplicate_email` | 409 | Email already registered | البريد الإلكتروني مسجّل بالفعل | Identity registration. |
-| `duplicate_phone` | 409 | Phone already registered | رقم الهاتف مسجّل بالفعل | Identity registration. |
-| `duplicate_user` | 409 | A user for this contact already exists | مستخدم لهذه القناة موجود بالفعل | Identity registration. |
-| `key_conflict` | 409 | Idempotency key reused with a different body | إعادة استخدام مفتاح التكرار مع جسم مختلف | Idempotent operation. |
-| `credit_limit_exceeded` | 409 | Credit limit exceeded | تجاوز حد الائتمان | Invoice confirm with exposure. |
-| `state_conflict` | 409 | The document is not in a state that allows this action | المستند ليس في حالة تسمح بهذا الإجراء | Wrong invoice/order/return state. |
-| `payments_allocated` | 409 | Payments are allocated to this document | مبالغ مُخصّصة لهذا المستند | Prevents cancel of an invoice with payments. |
-| `returns_exist` | 409 | Returns exist for this document | إرجاعات موجودة لهذا المستند | Prevents cancel of an invoice with returns. |
-| `exceeds_sold_quantity` | 422 | The return exceeds the sold quantity | الإرجاع يتجاوز الكمية المباعة | Return validation. |
-| `missing_cost` | 422 | The item has no cost attached | للمنتج لا تكلفة مرفقة | Return validation. |
-| `no_price_list` | 422 | No price list is assigned to the customer | لا توجد قائمة أسعار مخصّصة للعميل | Order/invoice creation. |
-| `record_not_found` | 404 | No matching resource | لا يوجد مورد مطابق | Generic not-found reason. |
-| `customer_not_found` | 404 | Customer not found | العميل غير موجود | Customer-specific not-found. |
-| `item_not_found` | 404 | Item not found | الصنف غير موجود | Item-specific not-found. |
-| `invoice_not_found` | 404 | Invoice not found | الفاتورة غير موجودة | Invoice-specific not-found. |
+| `otp_locked` | 429 | Too many attempts, request a new code | محاولات كثيرة جدًا، اطلب رمزًا جديدًا | The attempt budget for this code is spent. |
 | `rate_limited` | 429 | Too many attempts, please try again later | تمّت العديد من المحاولات، حاول لاحقًا | Retryable. |
 | `route_budget_spent` | 429 | Route budget spent for this window | نفدت ميزانية هذا المسار لهذه النافذة | Retryable, per-window. |
 | `registration_budget_spent` | 429 | Registration budget spent for this window | نفدت ميزانية التسجيل لهذه النافذة | Retryable, per-window. |
+
+### Not found (404)
+
+| code | status | English message | Arabic message | notes |
+|---|---|---|---|---|
+| `not_found` | 404 | No matching resource | لا يوجد مورد مطابق | Generic not-found reason. |
+| `record_not_found` | 404 | No matching resource | لا يوجد مورد مطابق | The service-level generic. |
+| `customer_not_found` | 404 | Customer not found | العميل غير موجود | |
+| `supplier_not_found` | 404 | Supplier not found | المورد غير موجود | |
+| `item_not_found` | 404 | Item not found | الصنف غير موجود | |
+| `invoice_not_found` | 404 | Invoice not found | الفاتورة غير موجودة | |
+| `order_not_found` | 404 | Order not found | الطلب غير موجود | |
+| `payment_not_found` | 404 | Payment not found | الدفعة غير موجودة | |
+| `return_not_found` | 404 | Return not found | الإرجاع غير موجود | |
+| `transfer_not_found` | 404 | Transfer not found | التحويل غير موجود | |
+| `worker_not_found` | 404 | Worker not found | العامل غير موجود | |
+| `user_not_found` | 404 | User not found | المستخدم غير موجود | Identity administration. |
+| `period_not_found` | 404 | Payroll period not found | فترة الرواتب غير موجودة | |
+
+### Conflict (409)
+
+| code | status | English message | Arabic message | notes |
+|---|---|---|---|---|
+| `duplicate_sku` | 409 | The SKU is already used | رمز الصنف مُستخدم بالفعل | |
+| `duplicate_barcode` | 409 | The barcode is already used | الباركود مُستخدم بالفعل | |
+| `duplicate_code` | 409 | The code is already used | الرمز مُستخدم بالفعل | Unique code (customer, supplier, account, price list, …). |
+| `duplicate_item` | 409 | The item is already on this document | الصنف موجود بالفعل في هذا المستند | |
+| `duplicate_record` | 409 | The record already exists | السجل موجود بالفعل | E.g. a second attendance row for one day. |
+| `duplicate_period` | 409 | The payroll period overlaps an existing one | فترة الرواتب تتداخل مع فترة موجودة | |
+| `duplicate_default` | 409 | A default already exists for this currency | يوجد حساب افتراضي بالفعل لهذه العملة | |
+| `duplicate_email` | 409 | Email already registered | البريد الإلكتروني مسجّل بالفعل | Identity registration. |
+| `duplicate_phone` | 409 | Phone already registered | رقم الهاتف مسجّل بالفعل | Identity registration. |
+| `duplicate_user` | 409 | A user for this contact already exists | مستخدم لهذه القناة موجود بالفعل | Identity registration. |
+| `not_staff` | 409 | The user is not a staff account | المستخدم ليس حساب موظف | User administration. |
+| `pending_activation` | 409 | The account is still pending activation | الحساب ما زال بانتظار التفعيل | User administration. |
+| `version_conflict` | 409 | The document changed since it was read | تغيّر المستند منذ قراءته | Send the new `version`. |
+| `sku_immutable` | 409 | The SKU cannot be changed after creation | لا يمكن تغيير رمز الصنف بعد إنشائه | |
+| `unit_immutable` | 409 | The unit cannot be changed after creation | لا يمكن تغيير الوحدة بعد إنشائها | |
+| `not_draft` | 409 | The document is not a draft | المستند ليس مسودة | |
+| `not_confirmed` | 409 | The document is not confirmed | المستند غير مؤكد | |
+| `not_failed` | 409 | The document is not in a failed state | المستند ليس في حالة فشل | Retry of a saga step. |
+| `already_voided` | 409 | The document is already voided | المستند ملغى بالفعل | |
+| `already_opened` | 409 | The account is already opened | الحساب مفتوح بالفعل | Go-live opening balance. |
+| `already_paid` | 409 | The document is already paid | المستند مدفوع بالفعل | |
+| `already_applied` | 409 | The adjustment is already applied | التسوية مطبّقة بالفعل | |
+| `already_cancelled` | 409 | The document is already cancelled | المستند ملغى بالفعل | |
+| `partially_recovered` | 409 | Part of this advance was already recovered by payroll | تم استرداد جزء من هذه السلفة عبر الرواتب | |
+| `payments_allocated` | 409 | Payments are allocated to this document | مبالغ مُخصّصة لهذا المستند | Prevents cancel of an invoice with payments. |
+| `entries_exist` | 409 | Ledger entries exist for this document | توجد قيود دفتر لهذا المستند | |
+| `key_conflict` | 409 | Idempotency key reused with a different body | إعادة استخدام مفتاح التكرار مع جسم مختلف | Idempotent operation. |
+| `request_in_progress` | 409 | An identical request is still in progress | طلب مطابق قيد التنفيذ | Retry the same key after a short wait. |
+| `credit_limit_exceeded` | 409 | Credit limit exceeded | تجاوز حد الائتمان | Invoice confirm with exposure. |
+| `state_conflict` | 409 | The document is not in a state that allows this action | المستند ليس في حالة تسمح بهذا الإجراء | Wrong invoice/order/return state. |
+| `returns_exist` | 409 | Returns exist for this document | إرجاعات موجودة لهذا المستند | Prevents cancel of an invoice with returns. |
+| `not_calculated` | 409 | The payroll period has not been calculated | لم تُحسب فترة الرواتب بعد | |
+| `not_approved` | 409 | The payroll period is not approved | فترة الرواتب غير معتمدة | |
+
+### Business refusal (422)
+
+| code | status | English message | Arabic message | notes |
+|---|---|---|---|---|
+| `unknown_unit` | 422 | Unknown unit | وحدة غير معروفة | |
+| `unknown_category` | 422 | Unknown category | فئة غير معروفة | |
+| `unknown_item` | 422 | Unknown item | صنف غير معروف | |
+| `unknown_worker` | 422 | Unknown worker | عامل غير معروف | |
+| `invalid_currency` | 422 | Invalid currency | عملة غير صالحة | Currency not in the allowed set. |
+| `invalid_line` | 422 | A document line is invalid | سطر مستند غير صالح | |
+| `invalid_amount` | 422 | Invalid amount | مبلغ غير صالح | |
+| `invalid_fx_rate` | 422 | Invalid exchange rate | سعر صرف غير صالح | |
+| `invalid_allocation` | 422 | Invalid payment allocation | تخصيص دفعة غير صالح | |
+| `allocation_exceeds_outstanding` | 422 | The allocation exceeds the outstanding amount | التخصيص يتجاوز المبلغ المتبقي | |
+| `allocation_exceeds_payment` | 422 | The allocation exceeds the payment amount | التخصيص يتجاوز مبلغ الدفعة | |
+| `invalid_movement` | 422 | Invalid stock movement | حركة مخزون غير صالحة | |
+| `invalid_body` | 422 | Request body was invalid for business rules | جسم الطلب غير صالح لقاعدة تجارية | |
+| `invalid_query` | 422 | A query parameter value is invalid | قيمة معامل استعلام غير صالحة | A value the schema accepts but a rule does not. |
+| `invalid_range` | 422 | Invalid date range | نطاق تاريخ غير صالح | |
+| `invalid_period` | 422 | Invalid period | فترة غير صالحة | |
+| `insufficient_stock` | 422 | Insufficient stock | المخزون غير كافٍ | Stock cannot go below zero. |
+| `nothing_to_restock` | 422 | Nothing left to restock | لا يوجد ما يُعاد إلى المخزون | |
+| `exceeds_sold_quantity` | 422 | The return exceeds the sold quantity | الإرجاع يتجاوز الكمية المباعة | |
+| `missing_cost` | 422 | The item has no cost attached | للمنتج لا تكلفة مرفقة | Return validation. |
+| `missing_rate` | 422 | A rate is required for this worker | معدل الأجر مطلوب لهذا العامل | |
+| `missing_fx_rate` | 422 | An exchange rate is required | سعر الصرف مطلوب | |
+| `no_price_list` | 422 | No price list is assigned to the customer | لا توجد قائمة أسعار مخصّصة للعميل | Order/invoice creation. |
+| `base_currency` | 422 | The base currency has no exchange rate | العملة الأساسية ليس لها سعر صرف | `POST /exchange-rates` with the base currency. |
+
+### Infrastructure
+
+| code | status | English message | Arabic message | notes |
+|---|---|---|---|---|
 | `internal_error` | 500 | An internal error occurred | حدث خطأ داخلي | Retry once, then contact support. |
 | `service_unavailable` | 503 | A dependent service did not answer | خدمة معتمدة لم ترد | Retry with backoff; the gateway returns `503` for a dead broker. |
 
-Status and reason are both stable. If a message needs to change wording, it
-must not change the `reason` or the HTTP status, and it must keep the same
-semantic meaning.
+Status and code are both stable. If a message needs to change wording, it must
+not change the `code` or the HTTP status, and it must keep the same semantic
+meaning. A new code must be added to this table **and** to
+`libs/common/src/errors/error-catalog.ts`.
 
 ## Breaking changes
 
@@ -223,6 +351,7 @@ A breaking change for the `/v1` contract is any of:
   an existing operation;
 - removing a required property from a request body or response schema;
 - changing a property type (e.g. string → number, object → primitive);
+- making an optional property required;
 - adding a new required property to a request body schema;
 - removing a documented response status from an existing operation.
 
@@ -243,9 +372,9 @@ against this list.
 
 ## Versioning and deprecation policy
 
-Today `docs/openapi/openapi.json` describes the `/v1` contract, version
-`1.0.0` in the document `info.version`. This is the **contract version**, not
-the application release version. The rule is:
+`docs/openapi/openapi.json` describes the `/v1` contract, version `1.0.0` in
+the document `info.version`. This is the **contract version**, not the
+application release version. The rule is:
 
 - Within `/v1`, changes follow the breaking-change rules above. Non-breaking
   additions are allowed. Breaking changes within `/v1` are not released; they
@@ -308,19 +437,19 @@ The generator creates:
 3. Use the generated API:
    ```dart
    import 'package:bkdash_api/api.dart';
-   
+
    final api = DefaultApi(
      basePathOverride: 'https://api.example.com/v1',
    );
-   
+
    // Login
    final otpRequest = OtpRequest(email: 'user@example.com');
    await api.requestOtp(otpRequest);
-   
+
    final otpVerify = OtpVerify(email: 'user@example.com', code: '123456');
    final response = await api.verifyOtp(otpVerify);
    final accessToken = response.data?.accessToken;
-   
+
    // Authenticated request
    final apiWithAuth = DefaultApi(
      basePathOverride: 'https://api.example.com/v1',
@@ -354,22 +483,39 @@ The client regeneration is part of the mobile release cycle, not the backend CI 
 ### Alternatives
 
 - **openapi-generator** (community-maintained): Use the Docker image (`openapitools/openapi-generator-cli`) instead of npm. Same interface, same output.
-- **Hand-written client**: Not recommended. The contract is 982 lines, 30+ endpoints, 50+ models. Manual maintenance will drift.
-- **chopper** or **retrofit** with hand-written annotations: Requires maintaining Dart annotations in sync with `openapi.json`. Generator is simpler.
+- **Hand-written client**: Not recommended. The contract changes with every service milestone; manual maintenance will drift.
+- **chopper** or **retrofit** with hand-written annotations: Requires maintaining Dart annotations in sync with `openapi.json`. The generator is simpler.
 
 ## Update workflow
 
-- A developer changes a route or a schema in the gateway, and updates the
-  corresponding `@Api*` annotations (and, where needed, the explicit schemas
-  in this file's source of truth).
-- The PR that changes the contract must regenerate or update
-  `docs/openapi/openapi.json`. Today that file is the frozen contract; it is
-  updated by hand from the route annotations where the generator hook is not
-  yet automated, and will be automated once the generation step is hooked into
-  CI (planned, deferred).
-- The PR must pass `Contract check`. If the change is non-breaking by the list
-  above, the diff job passes. If it is breaking, the PR must either be
-  reworked into a non-breaking change within `/v1`, or be promoted to a new
-  major contract version with a migration plan.
-- On merge, the frozen contract in `docs/openapi/openapi.json` is updated to
-  reflect the new state of `/v1`.
+`docs/openapi/openapi.json` is generated, not hand-written:
+
+```bash
+npm run openapi:generate   # boots the gateway in-process, writes the contract
+npm run openapi:check      # regenerate, then fail if the file changed
+```
+
+- Models are derived, never typed twice. For every operation the generator
+  reads the handler's `@Body(new ZodValidationPipe(<schema>))` and the contract
+  schema it validates the service reply with. The request model is therefore
+  exactly what the pipe parses (including `.omit({ actor: true })` masks and
+  `.partial()` update bodies), and the response model is the reply schema minus
+  the `ok` discriminant. At the time of writing: **141 operations, 141 response
+  models, 64 request bodies** — every route that takes one.
+- A body declared locally as `z.object({...})` has no contract export to
+  derive; attach `@ApiBody({ schema: zodBodySchema(<that schema>) })` and the
+  model is exact.
+- A handler that reshapes the reply (renames or drops fields, joins another
+  service) is *not* `schema minus ok`; attach
+  `@ApiResponse({ status, schema: zodBodySchema(<composed schema>) })`. The
+  generator reports every route it had to skip, so a gap is visible in the
+  generation log rather than silently missing.
+- A bare `{ type: 'object' }` produces an untyped Dart model; the spec guard
+  fails on it.
+- The PR that changes the contract must include the regenerated
+  `docs/openapi/openapi.json`; the `Contract check` job fails otherwise.
+- The job then diffs the PR's contract against the base commit. A
+  non-breaking change passes; a breaking one must be reworked within `/v1`,
+  or promoted to a new major contract version with a migration plan.
+- On merge, the frozen contract in `docs/openapi/openapi.json` is the new
+  state of `/v1`.

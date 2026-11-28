@@ -12,12 +12,12 @@ export const ERROR_ENVELOPE_SCHEMA = {
   type: 'object',
   required: ['code', 'message', 'correlationId'],
   properties: {
-    code: { type: 'string', example: 'UNAUTHORIZED' },
+    code: { type: 'string', example: 'invalid_token' },
     message: { type: 'string', example: 'Invalid or expired access token' },
     details: {
       type: 'object',
       additionalProperties: true,
-      example: { reason: 'invalid', attemptsLeft: 4 },
+      example: { attemptsLeft: 4 },
     },
     correlationId: { type: 'string', example: '018f0000-0000-7cc2-9d3e-00000000c001' },
   },

@@ -39,8 +39,11 @@ import {
   PRODUCTION_RUNS_REVERSE_RPC,
   PRODUCTION_RUNS_START_RPC,
   PRODUCTION_RUNS_UPDATE_RPC,
+  bomActivateResponseSchema,
   bomCreateMessageSchema,
-  bomSnapshotSchema,
+  bomCreateResponseSchema,
+  bomGetResponseSchema,
+  bomUpdateResponseSchema,
   businessDateSchema,
   bomUpdateMessageSchema,
   bomActivateMessageSchema,
@@ -48,26 +51,37 @@ import {
   bomsListMessageSchema,
   bomsListResponseSchema,
   equipmentCreateMessageSchema,
+  equipmentCreateResponseSchema,
   equipmentGetMessageSchema,
+  equipmentGetResponseSchema,
   equipmentListMessageSchema,
   equipmentListResponseSchema,
-  equipmentSnapshotSchema,
   equipmentUpdateMessageSchema,
+  equipmentUpdateResponseSchema,
   fuelCreateMessageSchema,
+  fuelCreateResponseSchema,
   fuelGetMessageSchema,
-  fuelLogSnapshotSchema,
+  fuelGetResponseSchema,
   fuelLogsListMessageSchema,
   fuelLogsListResponseSchema,
   fuelVoidMessageSchema,
+  fuelVoidResponseSchema,
   runCancelMessageSchema,
+  runCancelResponseSchema,
   runCompleteMessageSchema,
+  runCompleteResponseSchema,
   runCreateMessageSchema,
+  runCreateResponseSchema,
   runGetMessageSchema,
+  runGetResponseSchema,
   runResendMessageSchema,
+  runResendResponseSchema,
   runReverseMessageSchema,
-  runSnapshotSchema,
+  runReverseResponseSchema,
   runStartMessageSchema,
+  runStartResponseSchema,
   runUpdateMessageSchema,
+  runUpdateResponseSchema,
   runsListMessageSchema,
   runsListResponseSchema,
   type AccessTokenClaims,
@@ -217,10 +231,7 @@ export class EquipmentController {
       queue: PRODUCTION_EQUIPMENT_CREATE_RPC,
       request: equipmentCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), equipment: equipmentSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: equipmentCreateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'invalid');
     return { equipment: response.equipment };
@@ -240,10 +251,7 @@ export class EquipmentController {
       queue: PRODUCTION_EQUIPMENT_GET_RPC,
       request: equipmentGetMessageSchema,
       payload: { equipmentId },
-      response: z.union([
-        z.object({ ok: z.literal(true), equipment: equipmentSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: equipmentGetResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { equipment: response.equipment };
@@ -266,10 +274,7 @@ export class EquipmentController {
       queue: PRODUCTION_EQUIPMENT_UPDATE_RPC,
       request: equipmentUpdateMessageSchema,
       payload: { ...body, equipmentId, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), equipment: equipmentSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: equipmentUpdateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { equipment: response.equipment };
@@ -321,10 +326,7 @@ export class BomsController {
       queue: PRODUCTION_BOMS_CREATE_RPC,
       request: bomCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: bomCreateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'invalid');
     return { bom: response.bom };
@@ -342,10 +344,7 @@ export class BomsController {
       queue: PRODUCTION_BOMS_GET_RPC,
       request: bomGetMessageSchema,
       payload: { bomId },
-      response: z.union([
-        z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: bomGetResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { bom: response.bom };
@@ -368,10 +367,7 @@ export class BomsController {
       queue: PRODUCTION_BOMS_UPDATE_RPC,
       request: bomUpdateMessageSchema,
       payload: { ...body, bomId, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: bomUpdateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { bom: response.bom };
@@ -393,10 +389,7 @@ export class BomsController {
       queue: PRODUCTION_BOMS_ACTIVATE_RPC,
       request: bomActivateMessageSchema,
       payload: { bomId, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), bom: bomSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: bomActivateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { bom: response.bom };
@@ -409,10 +402,16 @@ export class BomsController {
 export class ProductionRunsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
+  /**
+   * One run transition. The reply schema is the CONTRACT's, passed by the
+   * caller: a run transition answers a different message per route, and
+   * duplicating the envelope here would let the two drift (M7.6).
+   */
   private async run(
     queue: string,
     request: z.ZodType,
     payload: unknown,
+    reply: z.ZodType,
   ): Promise<unknown> {
     const response = await this.rpc.call<{
       ok: boolean;
@@ -422,10 +421,7 @@ export class ProductionRunsController {
       queue,
       request,
       payload,
-      response: z.union([
-        z.object({ ok: z.literal(true), run: runSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: reply,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return response.run;
@@ -462,10 +458,12 @@ export class ProductionRunsController {
     body: z.infer<typeof runCreateBody>,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_CREATE_RPC, runCreateMessageSchema, {
-        ...body,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_CREATE_RPC,
+        runCreateMessageSchema,
+        { ...body, actor: actorOf(user) },
+        runCreateResponseSchema,
+      ),
     };
   }
 
@@ -474,7 +472,12 @@ export class ProductionRunsController {
   @ApiOperation({ summary: 'One run with materials and outputs' })
   async get(@Param('runId', new ZodValidationPipe(idParam)) runId: string) {
     return {
-      run: await this.run(PRODUCTION_RUNS_GET_RPC, runGetMessageSchema, { runId }),
+      run: await this.run(
+        PRODUCTION_RUNS_GET_RPC,
+        runGetMessageSchema,
+        { runId },
+        runGetResponseSchema,
+      ),
     };
   }
 
@@ -488,11 +491,12 @@ export class ProductionRunsController {
     body: z.infer<typeof runUpdateBody>,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_UPDATE_RPC, runUpdateMessageSchema, {
-        ...body,
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_UPDATE_RPC,
+        runUpdateMessageSchema,
+        { ...body, runId, actor: actorOf(user) },
+        runUpdateResponseSchema,
+      ),
     };
   }
 
@@ -504,10 +508,12 @@ export class ProductionRunsController {
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_START_RPC, runStartMessageSchema, {
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_START_RPC,
+        runStartMessageSchema,
+        { runId, actor: actorOf(user) },
+        runStartResponseSchema,
+      ),
     };
   }
 
@@ -522,11 +528,12 @@ export class ProductionRunsController {
     body: z.infer<typeof runCompleteBody>,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_COMPLETE_RPC, runCompleteMessageSchema, {
-        ...body,
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_COMPLETE_RPC,
+        runCompleteMessageSchema,
+        { ...body, runId, actor: actorOf(user) },
+        runCompleteResponseSchema,
+      ),
     };
   }
 
@@ -540,11 +547,12 @@ export class ProductionRunsController {
     body: z.infer<typeof runCancelBody>,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_CANCEL_RPC, runCancelMessageSchema, {
-        ...body,
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_CANCEL_RPC,
+        runCancelMessageSchema,
+        { ...body, runId, actor: actorOf(user) },
+        runCancelResponseSchema,
+      ),
     };
   }
 
@@ -557,10 +565,12 @@ export class ProductionRunsController {
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_RESEND_RPC, runResendMessageSchema, {
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_RESEND_RPC,
+        runResendMessageSchema,
+        { runId, actor: actorOf(user) },
+        runResendResponseSchema,
+      ),
     };
   }
 
@@ -575,11 +585,12 @@ export class ProductionRunsController {
     body: z.infer<typeof runReverseBody>,
   ) {
     return {
-      run: await this.run(PRODUCTION_RUNS_REVERSE_RPC, runReverseMessageSchema, {
-        ...body,
-        runId,
-        actor: actorOf(user),
-      }),
+      run: await this.run(
+        PRODUCTION_RUNS_REVERSE_RPC,
+        runReverseMessageSchema,
+        { ...body, runId, actor: actorOf(user) },
+        runReverseResponseSchema,
+      ),
     };
   }
 }
@@ -628,10 +639,7 @@ export class FuelUsageController {
       queue: PRODUCTION_FUEL_CREATE_RPC,
       request: fuelCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: fuelCreateResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'invalid');
     return { log: response.log };
@@ -648,10 +656,7 @@ export class FuelUsageController {
       queue: PRODUCTION_FUEL_GET_RPC,
       request: fuelGetMessageSchema,
       payload: { usageId },
-      response: z.union([
-        z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: fuelGetResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { log: response.log };
@@ -675,10 +680,7 @@ export class FuelUsageController {
       queue: PRODUCTION_FUEL_VOID_RPC,
       request: fuelVoidMessageSchema,
       payload: { ...body, usageId, actor: actorOf(user) },
-      response: z.union([
-        z.object({ ok: z.literal(true), log: fuelLogSnapshotSchema }).strict(),
-        z.object({ ok: z.literal(false), reason: z.string() }).strict(),
-      ]),
+      response: fuelVoidResponseSchema,
     });
     if (!response.ok) throwRefusal(response.reason ?? 'not_found');
     return { log: response.log };

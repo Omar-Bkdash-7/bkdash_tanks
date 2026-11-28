@@ -9,6 +9,7 @@ export * from './logging/logger.js';
 export * from './logging/logger.service.js';
 export * from './logging/logging.module.js';
 export * from './errors/exception.filter.js';
+export * from './errors/error-catalog.js';
 export * from './time/business-date.js';
 export * from './db/next-doc-no.js';
 export * from './permissions.js';

@@ -1,10 +1,5 @@
 import { Body, Controller, Get, Inject, Post, Query } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiOperation,
-  ApiResponse,
-  ApiTags,
-} from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   INVENTORY_AVAILABILITY_CHECK_RPC,
@@ -32,6 +27,7 @@ import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
 import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import { zodBodySchema } from '../http/api-schema.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 
@@ -156,6 +152,7 @@ export class StockController {
     });
   }
 
+  @ApiBody({ schema: zodBodySchema(availabilityBodySchema) })
   @Post('availability')
   @RequirePermissions('inventory:read')
   @ApiOperation({

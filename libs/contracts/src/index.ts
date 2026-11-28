@@ -731,6 +731,7 @@ export {
   PRODUCTION_BOMS_LIST_RPC,
   PRODUCTION_BOMS_UPDATE_RPC,
   bomActivateMessageSchema,
+  bomActivateResponseSchema,
   bomCreateMessageSchema,
   bomCreateResponseSchema,
   bomFailureReasonSchema,
