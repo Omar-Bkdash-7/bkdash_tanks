@@ -313,16 +313,37 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
           routeSchemas,
         );
         const existing = response.content?.['application/json'] as { schema?: unknown } | undefined;
+        const existingSchema = existing?.schema as Record<string, unknown> | undefined;
 
-        if (derived.content !== undefined && existing?.schema === undefined) {
+        // A hand-written `{ type: 'object', example }` describes no fields:
+        // the Dart client gets an untyped model from it, so it does not count
+        // as documented. The derived model replaces it, keeping the example.
+        const isBareSchema =
+          existingSchema !== undefined &&
+          !('properties' in existingSchema) &&
+          !('$ref' in existingSchema) &&
+          !('allOf' in existingSchema) &&
+          !('anyOf' in existingSchema) &&
+          !('oneOf' in existingSchema) &&
+          !('items' in existingSchema);
+
+        if (existingSchema !== undefined && !isBareSchema) {
+          // A modelled hand-written @ApiResponse wins; it is not a gap.
+          documented += 1;
+        } else if (derived.content !== undefined) {
+          const example = existingSchema?.['example'];
           response.content = {
             ...response.content,
-            'application/json': derived.content,
+            'application/json': {
+              schema:
+                example === undefined
+                  ? derived.content.schema
+                  : { ...derived.content.schema, example },
+            },
           };
           documented += 1;
-        } else if (existing?.schema !== undefined) {
-          // A hand-written @ApiResponse wins; it is not a gap.
-          documented += 1;
+        } else if (isBareSchema) {
+          skipped.push(`${operation.operationId}: the hand-written schema is a bare object`);
         } else {
           skipped.push(`${operation.operationId}: ${derived.skip}`);
         }
@@ -332,6 +353,11 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     for (const line of skipped) console.log(`  skipped ${line}`);
     console.log(`request models: ${bodiesDocumented} documented, ${skippedBodies.length} skipped`);
     for (const line of skippedBodies) console.log(`  skipped body ${line}`);
+
+    // The gate: a route without a request or response model is a route the
+    // generated Dart client cannot call. Document it instead of shipping it.
+    expect(skipped, 'every operation needs a response model').toEqual([]);
+    expect(skippedBodies, 'every body needs a request model').toEqual([]);
     const operationCount = Object.values(document.paths).reduce(
       (total, item) => total + Object.keys(item).length,
       0,
