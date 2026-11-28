@@ -29,23 +29,36 @@
 # again. The images are already in the host's Docker, so the second `up` skips
 # every build and only recreates the node.
 #
-# The walks are four numbered steps — 1/4 m1+m2, 2/4 m3, 3/4 m4, 4/4 the
-# recreation and m5 — because a step that fails stops the ones after it: the
-# first version of this job ran them in one loop and therefore named one broken
-# walk per fifty-minute run. Each walk step is `continue-on-error` and the
-# "Report the walks" step turns the four recorded outcomes into the job's
-# verdict, as a table in the job summary. The order is still literally
-# m1 -> m5, and each step opens its own Mailpit port-forward through
-# scripts/mailpit-forward.sh — the same wrapper a developer runs — so the step
-# can be re-run on its own.
+# The walks are five numbered steps — 1/5 m1+m2, 2/5 m3, 3/5 m4, 4/5 the
+# recreation and m5, 5/5 the contract acceptance gate — because a step that
+# fails stops the ones after it: the first version of this job ran them in one
+# loop and therefore named one broken walk per fifty-minute run. Each walk step
+# is `continue-on-error` and the "Report the walks" step turns the five
+# recorded outcomes into the job's verdict, as a table in the job summary. The
+# order is still literally m1 -> m5, and each step opens its own Mailpit
+# port-forward through scripts/mailpit-forward.sh — the same wrapper a
+# developer runs — so the step can be re-run on its own.
 #
 # m1 and m2 share a step because they drive different objects (an account and
 # its OTPs; an item, a supplier and a purchase invoice) and the same step still
-# runs m2 after a failed m1. The recreation inside 4/4 is what makes the log
+# runs m2 after a failed m1. The recreation inside 4/5 is what makes the log
 # capture before it necessary: it replaces the node, and with it the evidence a
-# failed 1/4-3/4 left behind.
+# failed 1/5-3/5 left behind.
 #
-# One step after the walks, never before them, runs the M7.4 load scenarios
+# 5/5 is scripts/acceptance.sh, the machine-readable acceptance gate of M7.8:
+# it builds its own master data through the API (category, items, supplier,
+# price list, customer, accounts, BOM, worker), drives purchase -> production ->
+# sale -> payments -> return -> wages -> expense -> exchange, and checks the
+# stock balance, the customer statement and both money reports. It has to run
+# after 4/5 because smoke-m5 asserts the day's profit and loss against a hand
+# table for a day with nothing else on it; the gate reads its own baseline
+# first and asserts deltas, so it tolerates the earlier walks' documents but
+# would still make m5's table wrong if it ran before it. It needs jq (the
+# runner has it, the step installs it if it ever does not) and the same Mailpit
+# port-forward the walks use, because it signs in through the OTP flow.
+#
+# One step after the walks and the gate, never before them, runs the M7.4
+# load scenarios
 # (docs/runbooks/load.md): scripts/k6/run.sh with SCENARIOS="stock-race
 # payments-race otp-limit", inside the same scripts/mailpit-forward.sh wrapper
 # as a walk. It has to come last: the races write stock movements, invoices and
@@ -69,7 +82,7 @@
 # - Mailpit is not published by the cluster, so the walks read the OTP codes
 #   over a port-forward — the same `kubectl port-forward svc/mailpit
 #   8025:8025` the smoke scripts' headers ask a developer for, wrapped by
-#   scripts/mailpit-forward.sh so the four steps share one copy of it.
+#   scripts/mailpit-forward.sh so the five steps share one copy of it.
 # - On failure the pods, events, descriptions and logs of the three namespaces
 #   are uploaded as `kind-logs`: a red deploy test that said only "step failed"
 #   would cost another long run to diagnose.
@@ -136,7 +149,7 @@ jobs:
       # the port-forward, waits for Mailpit, runs the walk and closes it again,
       # so re-running a step alone — the thing a red run asks for — is the one
       # command the step shows.
-      - name: 1/4 — the m1 and m2 walks
+      - name: 1/5 — the m1 and m2 walks
         id: m1m2
         continue-on-error: true
         run: |
@@ -152,17 +165,17 @@ jobs:
           done
           exit "$status"
 
-      - name: 2/4 — the m3 walk
+      - name: 2/5 — the m3 walk
         id: m3
         continue-on-error: true
         run: bash scripts/mailpit-forward.sh scripts/smoke-m3.sh
 
-      - name: 3/4 — the m4 walk
+      - name: 3/5 — the m4 walk
         id: m4
         continue-on-error: true
         run: bash scripts/mailpit-forward.sh scripts/smoke-m4.sh
 
-      # 4/4 replaces the node, so whatever a failed 1/4-3/4 left in it has to
+      # 4/5 replaces the node, so whatever a failed 1/5-3/5 left in it has to
       # be read first — otherwise the artifact describes the second cluster and
       # the walk's own failure becomes unreproducible.
       - name: Save the state a failed walk left behind
@@ -185,7 +198,7 @@ jobs:
       # smoke-m5 runs the M4 walk itself (its step 0), so this single step
       # exercises the whole M4 scenario again on the fresh ledger and then the
       # people-and-money half.
-      - name: 4/4 — recreate the cluster and run the m5 walk
+      - name: 4/5 — recreate the cluster and run the m5 walk
         id: m5
         continue-on-error: true
         run: |
@@ -194,7 +207,39 @@ jobs:
           npm run k8s:up
           bash scripts/mailpit-forward.sh scripts/smoke-m5.sh
 
-      # The load scenarios run against the cluster 4/4 left behind (see the
+      # jq is what scripts/acceptance.sh parses every answer with. The hosted
+      # runner ships it; the guard keeps the step honest if that ever changes.
+      - name: Install jq if the runner lacks it
+        run: command -v jq >/dev/null || { sudo apt-get update && sudo apt-get install -y jq; }
+
+      # The acceptance gate (M7.8) is the one step that proves the *contract*
+      # rather than a milestone: it creates its own master data over HTTP and
+      # checks the figures it produces, so a route that compiles, boots and
+      # answers 200 but writes the wrong balance fails here. GATEWAY_URL is the
+      # gateway's /v1 root and AUTH_EMAIL is the same seeded admin the walks
+      # sign in as; the code comes through the Mailpit port-forward.
+      - name: 5/5 — the acceptance gate
+        id: acceptance
+        continue-on-error: true
+        env:
+          GATEWAY_URL: http://localhost:8080/v1
+          AUTH_EMAIL: admin@bkdash.local
+          MAILPIT_API_URL: http://localhost:8025
+          REPORT_FILE: /tmp/acceptance-report.tsv
+        run: bash scripts/mailpit-forward.sh bash scripts/acceptance.sh
+
+      # The gate's own report is the list of checks it made and the values it
+      # read; it is the first thing to look at when this step is red.
+      - name: Upload the acceptance report
+        if: always() && steps.acceptance.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-report
+          path: /tmp/acceptance-report.tsv
+          retention-days: 7
+          if-no-files-found: warn
+
+      # The load scenarios run against the cluster 4/5 left behind (see the
       # header): run.sh pulls grafana/k6:0.57.0, runs the three scenarios with
       # --network host against the Gateway on 127.0.0.1:8080, then checks the
       # invariants through kubectl exec postgres-0 -- psql. RUN_TAG is short on
@@ -209,7 +254,7 @@ jobs:
           RUN_TAG: ci-${{ github.run_number }}-${{ github.run_attempt }}
         run: bash scripts/mailpit-forward.sh bash scripts/k6/run.sh
 
-      # The one place the job turns red: the four outcomes, in order, as a table
+      # The one place the job turns red: the five outcomes, in order, as a table
       # in the run summary and as the failure that names them in the log.
       - name: Report the walks
         if: always()
@@ -218,6 +263,7 @@ jobs:
           M3: ${{ steps.m3.outcome }}
           M4: ${{ steps.m4.outcome }}
           M5: ${{ steps.m5.outcome }}
+          ACCEPT: ${{ steps.acceptance.outcome }}
           LOAD: ${{ steps.load.outcome }}
         run: |
           set -euo pipefail
@@ -225,7 +271,7 @@ jobs:
             >>"$GITHUB_STEP_SUMMARY"
           printf '%-6s %-9s %s\n' STEP WALKS RESULT
           failed=0
-          for entry in "1/4:m1+m2:$M1_M2" "2/4:m3:$M3" "3/4:m4:$M4" "4/4:m5:$M5" "load:M7.4:$LOAD"; do
+          for entry in "1/5:m1+m2:$M1_M2" "2/5:m3:$M3" "3/5:m4:$M4" "4/5:m5:$M5" "5/5:acceptance:$ACCEPT" "load:M7.4:$LOAD"; do
             step="${entry%%:*}"
             rest="${entry#*:}"
             walks="${rest%%:*}"
