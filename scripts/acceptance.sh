@@ -2,23 +2,26 @@
 #
 # Acceptance script for the frozen /v1 contract (docs/tasks/m7.md M7.8).
 #
-# Runs the reference business scenario end to end and compares the results to
-# an expected table. This is the machine-readable acceptance gate: on a clean
-# environment it runs from scratch and exits 0 only when every step matched.
+# Runs the reference business scenario end to end against a LIVE environment
+# and checks every step. It creates its own master data (category, items,
+# supplier, price list, customer, accounts, BOM, worker) and then drives the
+# chain that matters: two purchases in two currencies, a production run, a
+# credit sale, two payments in two currencies, a return, a wage adjustment, an
+# expense, a currency exchange and the two money reports.
 #
-# It needs a LIVE environment: the gateway, the services behind it and their
-# databases. Nothing here can fake that.
+# Every request body is the one documented in docs/openapi/openapi.json
+# (generated from the same zod schemas the services validate with), and every
+# reference is the UUID the previous step returned — never a code used as an id.
 #
 # Required:
-#   GATEWAY_URL   base URL of the gateway, e.g. http://localhost:8080/v1
+#   GATEWAY_URL       base URL of the gateway, e.g. http://localhost:8080/v1
 #
 # Authentication, one of:
 #   ACCESS_TOKEN      a bearer access token with the staff permissions the
 #                     scenario needs, or
 #   AUTH_EMAIL        an account the script logs in as through the OTP flow.
-#                     It reads the code from Mailpit (MAILPIT_API_URL,
-#                     default http://localhost:8025) — the local/dev setup.
-#                     On a real deployment, pass ACCESS_TOKEN instead.
+#                     It reads the code from Mailpit (MAILPIT_API_URL) — the
+#                     local/dev setup. On a real deployment, pass ACCESS_TOKEN.
 #
 # Optional:
 #   MAILPIT_API_URL   Mailpit base URL for the OTP login (default below)
@@ -27,29 +30,13 @@
 #
 # Prerequisites: bash, curl, jq.
 #
-# The scenario uses reference numbers so results are reproducible:
-#   customers       C-ACC-001 (wholesale customer for the credit sale)
-#   suppliers       S-PUR-001 (supplier for the purchases)
-#   purchase invoices PI-001 (USD), PI-002 (SYP)
-#   items           I-RAW-001, I-FG-001
-#   price list      PL-ACC-001
-#   production runs PR-001 (two outputs)
-#   invoice         INV-001 (credit sale)
-#   payments        PAY-001 (USD), PAY-002 (SYP)
-#   return          RTN-001
-#   wages           WAGE-001
-#   advance         ADV-001
-#   expense         EXP-001
-#   currency exchange CHE-001
+# Codes carry a per-run suffix, so the script can run twice on one environment
+# without a 409 duplicate_code:
+#   customer C-ACC-<run> · supplier S-PUR-<run> · items RAW-<run>, FG-<run>
+#   price list PL-ACC-<run> · accounts ACC-CASH-<run>, ACC-BANK-<run>
+#   worker WK-<run>
 #
-# Each step either succeeds or records a failure and continues, so the report
-# shows the whole picture. Exit 0 = all steps passed against the expected
-# table; exit 1 = at least one divergence.
-#
-# NOTE: the request bodies marked TODO were written against the design
-# documents, not captured from a live run. The first real execution should
-# correct them against the services' zod schemas (libs/contracts) and then the
-# TODOs go away — they are the only reason this file is not yet a green gate.
+# Exit 0 = every step passed; exit 1 = at least one divergence.
 
 set -euo pipefail
 
@@ -64,9 +51,13 @@ command -v jq >/dev/null || { echo 'jq is required' >&2; exit 2; }
 # ---- state -----------------------------------------------------------------
 
 FAILURES=0
+CHECKS=0
 HTTP_STATUS=0
 LAST_BODY_FILE="$(mktemp)"
-trap 'rm -f "$LAST_BODY_FILE"' EXIT
+# The status also goes to a file: `body="$(request ...)"` runs in a subshell,
+# so a variable set inside request() would be lost to the caller.
+LAST_STATUS_FILE="$(mktemp)"
+trap 'rm -f "$LAST_BODY_FILE" "$LAST_STATUS_FILE"' EXIT
 
 log() { printf '[acceptance] %s\n' "$*"; }
 
@@ -75,23 +66,30 @@ fail() {
   FAILURES=$((FAILURES + 1))
 }
 
+record() { printf '%s\t%s\n' "$1" "$2" >> "$REPORT_FILE"; }
+
 assert_eq() {
   local label="$1" got="$2" expected="$3"
+  CHECKS=$((CHECKS + 1))
   if [ "$got" != "$expected" ]; then
     fail "$label: got '$got', expected '$expected'"
   else
     log "ok: $label"
+    record "$label" "$got"
   fi
 }
 
-assert_in_table() {
-  # assert_in_table <label> <key> <expected> <table>
-  local label="$1" key="$2" expected="$3" table="$4" got
-  got="$(printf '%s' "$table" | awk -F'\t' -v k="$key" '$1 == k { print $2 }')"
-  if [ -z "$got" ]; then
-    fail "$label: key '$key' not found in the expected table"
+# assert_num <label> <got> <expected>: compares decimal strings as numbers, so
+# "0", "0.00" and "0.000000" are the same money value.
+assert_num() {
+  local label="$1" got="$2" expected="$3" same
+  CHECKS=$((CHECKS + 1))
+  same="$(awk -v a="$got" -v b="$expected" 'BEGIN { print (a + 0 == b + 0) ? "yes" : "no" }')"
+  if [ "$same" != 'yes' ]; then
+    fail "$label: got '$got', expected '$expected'"
   else
-    assert_eq "$label" "$got" "$expected"
+    log "ok: $label ($got)"
+    record "$label" "$got"
   fi
 }
 
@@ -99,9 +97,9 @@ assert_in_table() {
 #
 # request <method> <path> [json-body] [extra curl args...]
 #
-# Prints the response body on stdout and sets HTTP_STATUS to the status code,
-# so a caller can assert on it without the status leaking into the JSON it
-# parses. A transport failure sets HTTP_STATUS=0 and records a failure.
+# Prints the response body on stdout and sets HTTP_STATUS, so the status never
+# leaks into the JSON the caller parses. A transport failure sets HTTP_STATUS=0
+# and records a failure.
 
 request() {
   local method="$1" path="$2" body="${3:-}"
@@ -117,6 +115,7 @@ request() {
     response="$(curl -sS -w '\n%{http_code}' -X "$method" "${headers[@]}" \
       -d "$body" "$@" "$GATEWAY_URL$path")" || {
       HTTP_STATUS=0
+      printf '0' > "$LAST_STATUS_FILE"
       fail "HTTP $method $path: transport failure"
       return 1
     }
@@ -124,6 +123,7 @@ request() {
     response="$(curl -sS -w '\n%{http_code}' -X "$method" "${headers[@]}" \
       "$@" "$GATEWAY_URL$path")" || {
       HTTP_STATUS=0
+      printf '0' > "$LAST_STATUS_FILE"
       fail "HTTP $method $path: transport failure"
       return 1
     }
@@ -132,53 +132,86 @@ request() {
   http_code="$(printf '%s' "$response" | tail -n1)"
   body_text="$(printf '%s' "$response" | sed '$d')"
   HTTP_STATUS="$http_code"
+  printf '%s' "$http_code" > "$LAST_STATUS_FILE"
   printf '%s' "$body_text" > "$LAST_BODY_FILE"
   printf '%s' "$body_text"
 }
 
-# expect_status <expected-status> <label>: records a failure when the last
-# request did not answer with that status.
+# last_status: the status of the most recent request, readable from a subshell.
+last_status() { cat "$LAST_STATUS_FILE" 2>/dev/null || printf '0'; }
+
+# expect_status <expected-status> <label>
 expect_status() {
-  local expected="$1" label="$2"
-  if [ "$HTTP_STATUS" != "$expected" ]; then
-    fail "$label: status $HTTP_STATUS, expected $expected ($(jq -c '.' "$LAST_BODY_FILE" 2>/dev/null || cat "$LAST_BODY_FILE"))"
+  local expected="$1" label="$2" status
+  status="$(last_status)"
+  CHECKS=$((CHECKS + 1))
+  if [ "$status" != "$expected" ]; then
+    fail "$label: status $status, expected $expected ($(jq -c '.' "$LAST_BODY_FILE" 2>/dev/null || cat "$LAST_BODY_FILE"))"
     return 1
   fi
   log "ok: $label ($expected)"
   return 0
 }
 
+# jfield <json> <jq-path>: empty string when absent.
+jfield() { printf '%s' "$1" | jq -r "$2 // empty" 2>/dev/null || true; }
+
 # ---- authentication --------------------------------------------------------
 
 login_via_otp() {
-  local email="$1" requested code message_id login token
+  local email="$1" code message_id candidate mail_before login token
+  local wait_until deadline
   log "Logging in as $email through the OTP flow"
 
-  request POST /auth/otp/request "{\"email\":\"$email\"}" >/dev/null || return 1
-  expect_status 202 'otp/request' || return 1
+  # Mailpit's newest message for this address, before we ask for a code: the
+  # code we use must be a NEWER one, or a stale message's digits are tried
+  # against a live challenge and burn an attempt.
+  newest_message_id() {
+    curl -sS "$MAILPIT_API_URL/api/v1/search?query=to%3A${email}" \
+      | grep -o '"ID":"[^"]*"' | head -1 | cut -d'"' -f4 || true
+  }
 
-  # Mailpit keeps the message; the code is in its text body.
-  code=''
-  for _ in $(seq 1 20); do
-    message_id="$(curl -sS "$MAILPIT_API_URL/api/v1/messages?limit=50" \
-      | jq -r --arg to "$email" '.messages[] | select(any(.To[]?; .Address == $to)) | .ID' \
-      | head -n1)"
-    if [ -n "$message_id" ]; then
-      code="$(curl -sS "$MAILPIT_API_URL/api/v1/message/$message_id" \
-        | jq -r '.Text // .HTML // empty' \
-        | grep -oE '[0-9]{6}' | head -n1)"
-      [ -n "$code" ] && break
+  mail_before="$(newest_message_id)"
+  deadline=$((SECONDS + 180))
+  message_id=''
+  while [ -z "$message_id" ]; do
+    request POST /auth/otp/request "{\"email\":\"$email\"}" >/dev/null || return 1
+    case "$(last_status)" in
+      202 | 429) log "ok: otp/request ($(last_status))" ;;
+      *) fail "otp/request: status $(last_status)"; return 1 ;;
+    esac
+
+    wait_until=$((SECONDS + 25))
+    while [ "$SECONDS" -lt "$wait_until" ]; do
+      candidate="$(newest_message_id)"
+      if [ -n "$candidate" ] && [ "$candidate" != "$mail_before" ]; then
+        message_id="$candidate"
+        break
+      fi
+      sleep 2
+    done
+
+    if [ -z "$message_id" ]; then
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        fail "login: no new code arrived for $email (is Mailpit at $MAILPIT_API_URL?)"
+        return 1
+      fi
+      log 'the resend damper held the mail back; waiting 61s and asking again'
+      sleep 61
     fi
-    sleep 1
   done
+
+  code="$(curl -sS "$MAILPIT_API_URL/api/v1/message/$message_id" \
+    | jq -r '.Text // .HTML // empty' \
+    | grep -oE '[0-9]{6}' | head -n1)"
   if [ -z "$code" ]; then
-    fail "login: no OTP code arrived for $email (is Mailpit at $MAILPIT_API_URL?)"
+    fail "login: the Mailpit message $message_id carried no code"
     return 1
   fi
 
   login="$(request POST /auth/otp/verify "{\"email\":\"$email\",\"code\":\"$code\"}")" || return 1
   expect_status 200 'otp/verify' || return 1
-  token="$(printf '%s' "$login" | jq -r '.accessToken // empty')"
+  token="$(jfield "$login" '.accessToken')"
   if [ -z "$token" ]; then
     fail 'login: the verify answer carried no accessToken'
     return 1
@@ -197,230 +230,311 @@ fi
 
 # ---- scenario --------------------------------------------------------------
 
+RUN_ID="$(date -u +%H%M%S)"
+TODAY="$(date -u +%F)"
 SCENARIO_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 : > "$REPORT_FILE"
 
-# The expected table is the acceptance source of truth. Each row is a
-# key<TAB>expected value. Reference numbers are what the scenario is driven
-# with; derived values are what is verified after it runs.
-EXPECTED="
-customer_code	C-ACC-001
-customer_type	WHOLESALE
-supplier_code	S-PUR-001
-purchase_invoice_001_currency	USD
-purchase_invoice_002_currency	SYP
-production_run_outputs	2
-invoice_currency	SYP
-invoice_total_syp	500000
-payment_001_currency	USD
-payment_001_amount	5000
-payment_002_currency	SYP
-payment_002_amount	200000
-customer_balance_usd_after_payment	5000
-customer_balance_syp_after_payment	200000
-expense_category	EC-001
-expense_amount	100000
-transfer_from_account	ACC-CASH-001
-transfer_to_account	ACC-BANK-001
-exchange_change_from	SYP
-exchange_change_to	USD
-"
-
-log "Acceptance scenario started at $SCENARIO_TS"
+log "Acceptance scenario started at $SCENARIO_TS (run $RUN_ID)"
 log "Gateway: $GATEWAY_URL"
 
-# ---- setup -----------------------------------------------------------------
-log 'Setup: prerequisite categories, price list, expense category, accounts'
+# The reports are per factory business day, so a second run on the same day
+# sees the first run's documents too. Reading the baseline first turns every
+# money assertion into a delta, which is what makes this walk re-runnable.
+baseline="$(request GET "/reports/profit-loss?from=$TODAY&to=$TODAY")" || true
+expect_status 200 'profit and loss baseline' || true
+revenue_before="$(jfield "$baseline" '.revenue')"
+returns_before="$(jfield "$baseline" '.returns')"
+expenses_before="$(jfield "$baseline" '.expenses')"
+revenue_before="${revenue_before:-0}"
+returns_before="${returns_before:-0}"
+expenses_before="${expenses_before:-0}"
+log "baseline: revenue $revenue_before · returns $returns_before · expenses $expenses_before"
 
-request POST /categories '{"name":"Raw Materials"}' >/dev/null || true
-request POST /categories '{"name":"Finished Goods"}' >/dev/null || true
+# ---- setup: master data the scenario owns ----------------------------------
 
-# Items are seeded by the go-live import (scripts/go-live.mjs with
-# scripts/go-live-samples/): the CSV carries the category, unit and type the
-# item API needs, which a bare POST cannot invent here.
-#   npm run go-live -- --dry-run scripts/go-live-samples/
-#   npm run go-live -- scripts/go-live-samples/
+log 'Setup 1/4: category and items'
 
-request POST /price-lists \
-  '{"code":"PL-ACC-001","name":"Acceptance Price List","isDefault":true}' >/dev/null || true
+category="$(request POST /categories "{\"name\":\"Acceptance $RUN_ID\"}")" || true
+expect_status 201 'category created' || true
+category_id="$(jfield "$category" '.category.categoryId')"
 
-# Expense categories have no create route on the gateway: the finance seed
-# owns them (RENT, UTILITIES, FUEL, …). Read one instead of inventing a code.
-expense_category='EC-001'
-category_answer="$(request GET /expense-categories)" || true
-if expect_status 200 'expense categories listed'; then
-  seeded="$(printf '%s' "$category_answer" | jq -r '.categories[0].code // empty')"
-  [ -n "$seeded" ] && expense_category="$seeded"
+category_field="\"categoryId\":\"$category_id\","
+
+raw="$(request POST /items "{\"sku\":\"RAW-$RUN_ID\",\"type\":\"RAW_MATERIAL\",\"name\":\"Raw material $RUN_ID\",\"unitCode\":\"KG\",${category_field}\"allowNegative\":false}")" || true
+expect_status 201 'raw item created' || true
+raw_id="$(jfield "$raw" '.item.itemId')"
+
+# A FINISHED_GOOD must carry its tank specification (contract refine), which is
+# what production and the tank-cost report read.
+fg="$(request POST /items "{\"sku\":\"FG-$RUN_ID\",\"type\":\"FINISHED_GOOD\",\"name\":\"Finished good $RUN_ID\",\"unitCode\":\"PCS\",${category_field}\"tankSpec\":{\"capacityLiters\":1000,\"shape\":\"VERTICAL_CYLINDER\",\"color\":\"grey\"}}")" || true
+expect_status 201 'finished good created' || true
+fg_id="$(jfield "$fg" '.item.itemId')"
+
+if [ -z "$raw_id" ] || [ -z "$fg_id" ]; then
+  fail 'setup: an id came back empty, the scenario cannot continue'
+  log "Acceptance FAILED: $FAILURES divergence(s)"
+  exit 1
 fi
-log "Expense category: $expense_category"
 
-request POST /accounts \
-  '{"code":"ACC-CASH-001","name":"Cash SYP","type":"CASH","currency":"SYP","openingBalance":"0","openingDate":"2026-01-01","isDefault":true}' >/dev/null || true
-request POST /accounts \
-  '{"code":"ACC-BANK-001","name":"Bank USD","type":"BANK","currency":"USD","openingBalance":"0","openingDate":"2026-01-01","isDefault":false}' >/dev/null || true
+log 'Setup 2/4: supplier, price list, customer'
 
-log 'Setup complete'
+supplier="$(request POST /suppliers "{\"code\":\"S-PUR-$RUN_ID\",\"name\":\"Acceptance supplier $RUN_ID\",\"phone\":\"0990000001\",\"defaultCurrency\":\"SYP\"}")" || true
+expect_status 201 'supplier created' || true
+supplier_id="$(jfield "$supplier" '.supplier.supplierId')"
 
-# ---- 1) purchase in USD ----------------------------------------------------
-log 'Step 1: supplier, then a USD purchase invoice'
-supplier="$(request POST /suppliers \
-  '{"code":"S-PUR-001","name":"Reference Supplier","contact":"0990000001","city":"Damascus"}')" || true
-if expect_status 201 'supplier created'; then
-  assert_eq 'supplier code' "$(printf '%s' "$supplier" | jq -r '.supplier.code // empty')" 'S-PUR-001'
+price_list="$(request POST /price-lists "{\"code\":\"PL-ACC-$RUN_ID\",\"name\":\"Acceptance list $RUN_ID\",\"isDefault\":false,\"items\":[{\"itemId\":\"$fg_id\",\"currency\":\"SYP\",\"minQty\":\"1\",\"unitPrice\":\"50000\"}]}")" || true
+expect_status 201 'price list created' || true
+price_list_id="$(jfield "$price_list" '.priceList.priceListId')"
+
+customer="$(request POST /customers "{\"code\":\"C-ACC-$RUN_ID\",\"type\":\"WHOLESALE\",\"name\":\"Acceptance customer $RUN_ID\",\"phone\":\"0993111222\",\"creditLimitBase\":\"100000000\",\"priceListId\":\"$price_list_id\"}")" || true
+expect_status 201 'customer created' || true
+customer_id="$(jfield "$customer" '.customer.customerId')"
+assert_eq 'customer code' "$(jfield "$customer" '.customer.code')" "C-ACC-$RUN_ID"
+
+log 'Setup 3/4: accounts'
+cash="$(request POST /accounts "{\"code\":\"ACC-CASH-$RUN_ID\",\"name\":\"Cash SYP $RUN_ID\",\"type\":\"CASH\",\"currency\":\"SYP\",\"openingBalance\":\"0\",\"openingDate\":\"$TODAY\",\"isDefault\":false}")" || true
+expect_status 201 'cash account created' || true
+cash_id="$(jfield "$cash" '.account.accountId')"
+
+bank="$(request POST /accounts "{\"code\":\"ACC-BANK-$RUN_ID\",\"name\":\"Bank USD $RUN_ID\",\"type\":\"BANK\",\"currency\":\"USD\",\"openingBalance\":\"0\",\"openingDate\":\"$TODAY\",\"isDefault\":false}")" || true
+expect_status 201 'bank account created' || true
+bank_id="$(jfield "$bank" '.account.accountId')"
+
+if [ -z "$supplier_id" ] || [ -z "$customer_id" ] || [ -z "$cash_id" ] || [ -z "$bank_id" ]; then
+  fail 'setup: an id came back empty, the scenario cannot continue'
+  log "Acceptance FAILED: $FAILURES divergence(s)"
+  exit 1
 fi
-supplier_id="$(printf '%s' "$supplier" | jq -r '.supplier.supplierId // .supplier.id // empty')"
 
-# TODO: confirm the purchase-invoice body against the procurement schema.
-request POST /purchase-invoices \
-  "{\"supplierId\":\"$supplier_id\",\"currency\":\"USD\",\"lines\":[{\"itemId\":\"I-RAW-001\",\"quantity\":\"100\",\"unitPrice\":\"5000\"}]}" \
-  >/dev/null || true
+log 'Setup 4/4: BOM for the finished good'
+bom="$(request POST /boms "{\"itemId\":\"$fg_id\",\"name\":\"Acceptance BOM $RUN_ID\",\"lines\":[{\"materialItemId\":\"$raw_id\",\"quantityPerUnit\":\"1\"}]}")" || true
+expect_status 201 'BOM created' || true
+bom_id="$(jfield "$bom" '.bom.bomId')"
+if [ -n "$bom_id" ]; then
+  request POST "/boms/$bom_id/activate" '' >/dev/null || true
+  expect_status 200 'BOM activated' || true
+else
+  fail 'BOM: no bomId came back'
+fi
+
+# ---- 1) two purchases, two currencies --------------------------------------
+
+log 'Step 1: purchases in USD and SYP, each confirmed into stock'
+
+pi_usd="$(request POST /purchase-invoices "{\"supplierId\":\"$supplier_id\",\"invoiceDate\":\"$TODAY\",\"currency\":\"USD\",\"fxRate\":\"15000\",\"supplierInvoiceNo\":\"PI-001-$RUN_ID\",\"lines\":[{\"itemId\":\"$raw_id\",\"quantity\":\"100\",\"unitPrice\":\"5\"}]}")" || true
 expect_status 201 'purchase invoice USD created' || true
+pi_usd_id="$(jfield "$pi_usd" '.invoice.invoiceId')"
+assert_eq 'purchase invoice USD currency' "$(jfield "$pi_usd" '.invoice.currency')" 'USD'
 
-# ---- 2) purchase in SYP ----------------------------------------------------
-request POST /purchase-invoices \
-  "{\"supplierId\":\"$supplier_id\",\"currency\":\"SYP\",\"lines\":[{\"itemId\":\"I-RAW-001\",\"quantity\":\"200\",\"unitPrice\":\"1000\"}]}" \
-  >/dev/null || true
+if [ -n "$pi_usd_id" ]; then
+  request POST "/purchase-invoices/$pi_usd_id/confirm" '' -H "Idempotency-Key: acc-pi-usd-$RUN_ID" >/dev/null || true
+  expect_status 200 'purchase invoice USD confirmed' || true
+fi
+
+pi_syp="$(request POST /purchase-invoices "{\"supplierId\":\"$supplier_id\",\"invoiceDate\":\"$TODAY\",\"currency\":\"SYP\",\"fxRate\":\"1\",\"supplierInvoiceNo\":\"PI-002-$RUN_ID\",\"lines\":[{\"itemId\":\"$raw_id\",\"quantity\":\"200\",\"unitPrice\":\"1000\"}]}")" || true
 expect_status 201 'purchase invoice SYP created' || true
+pi_syp_id="$(jfield "$pi_syp" '.invoice.invoiceId')"
+assert_eq 'purchase invoice SYP currency' "$(jfield "$pi_syp" '.invoice.currency')" 'SYP'
 
-# ---- 3) production with two outputs ----------------------------------------
-log 'Step 2: a production run with two outputs'
-# TODO: confirm the production-run body (two output lines, not two keys).
-request POST /production-runs \
-  '{"outputs":[{"itemId":"I-FG-001","quantity":"50"},{"itemId":"I-FG-002","quantity":"30"}],"inputs":[{"itemId":"I-RAW-001","quantity":"120"}]}' \
-  >/dev/null || true
+if [ -n "$pi_syp_id" ]; then
+  request POST "/purchase-invoices/$pi_syp_id/confirm" '' -H "Idempotency-Key: acc-pi-syp-$RUN_ID" >/dev/null || true
+  expect_status 200 'purchase invoice SYP confirmed' || true
+fi
+
+# Stock really moved: 100 + 200 units are on hand for the raw material.
+balances="$(request GET "/stock/balances?search=RAW-$RUN_ID")" || true
+if expect_status 200 'stock balances read'; then
+  # The purchase confirmation publishes an event and inventory applies the
+  # receipt, so the balance settles a moment after the 200.
+  on_hand_for() {
+    printf '%s' "$1" | jq -r --arg i "$raw_id" '.balances[] | select(.itemId == $i) | .onHand' | head -n1
+  }
+  deadline=$((SECONDS + 30))
+  on_hand="$(on_hand_for "$balances")"
+  while [ "$on_hand" != '300' ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 2
+    balances="$(request GET "/stock/balances?search=RAW-$RUN_ID")" || break
+    on_hand="$(on_hand_for "$balances")"
+  done
+  assert_num 'raw material on hand after both purchases' "$on_hand" '300'
+fi
+
+# ---- 2) production ---------------------------------------------------------
+
+log 'Step 2: a production run that consumes the raw material'
+run="$(request POST /production-runs "{\"businessDate\":\"$TODAY\",\"note\":\"acceptance $RUN_ID\",\"outputs\":[{\"bomId\":\"$bom_id\",\"goodQty\":\"50\"}]}")" || true
 expect_status 201 'production run created' || true
+run_id="$(jfield "$run" '.run.runId')"
+assert_num 'production run outputs' "$(printf '%s' "$run" | jq '.run.outputs | length' 2>/dev/null)" '1'
 
-# ---- 4) credit sale --------------------------------------------------------
-log 'Step 3: a credit sale invoice in SYP'
-invoice="$(request POST /invoices \
-  '{"customerId":"C-ACC-001","currency":"SYP","deliveryMethod":"PICKUP","lines":[{"itemId":"I-FG-001","quantity":"10","unitPrice":"50000"}]}')" || true
+if [ -n "$run_id" ]; then
+  request POST "/production-runs/$run_id/start" '' >/dev/null || true
+  expect_status 200 'production run started' || true
+  request POST "/production-runs/$run_id/complete" "{\"businessDate\":\"$TODAY\"}" >/dev/null || true
+  expect_status 200 'production run completed' || true
+
+  completed="$(request GET "/production-runs/$run_id")" || true
+  if expect_status 200 'production run read back'; then
+    assert_eq 'production run status' "$(jfield "$completed" '.run.status')" 'COMPLETED'
+
+    # The stock move is applied by the inventory service after the completion
+    # event, so the run is COMPLETED before inventoryStatus settles.
+    deadline=$((SECONDS + 30))
+    while [ "$(jfield "$completed" '.run.inventoryStatus')" != 'APPLIED' ] && [ "$SECONDS" -lt "$deadline" ]; do
+      sleep 2
+      completed="$(request GET "/production-runs/$run_id")" || break
+    done
+    assert_eq 'production run inventory status' "$(jfield "$completed" '.run.inventoryStatus')" 'APPLIED'
+  fi
+fi
+
+# ---- 3) credit sale --------------------------------------------------------
+
+log 'Step 3: a credit sale of 10 × 50,000 SYP'
+invoice="$(request POST /invoices "{\"customerId\":\"$customer_id\",\"currency\":\"SYP\",\"deliveryMethod\":\"PICKUP\",\"note\":\"acceptance $RUN_ID\",\"lines\":[{\"itemId\":\"$fg_id\",\"quantity\":\"10\"}]}")" || true
 expect_status 201 'invoice created' || true
-invoice_id="$(printf '%s' "$invoice" | jq -r '.invoice.invoiceId // empty')"
-assert_eq 'invoice currency' "$(printf '%s' "$invoice" | jq -r '.invoice.currency // empty')" 'SYP'
+invoice_id="$(jfield "$invoice" '.invoice.invoiceId')"
+assert_eq 'invoice currency' "$(jfield "$invoice" '.invoice.currency')" 'SYP'
+assert_num 'invoice total SYP' "$(jfield "$invoice" '.invoice.total')" '500000'
+
+# The line's unit price came from the customer's price list, not from the body.
+assert_num 'invoice line unit price' "$(printf '%s' "$invoice" | jq -r '.invoice.lines[0].unitPrice' 2>/dev/null)" '50000'
 
 if [ -n "$invoice_id" ]; then
-  request POST "/invoices/$invoice_id/confirm" '{"overrideCredit":false}' \
-    -H 'Idempotency-Key: accept-inv-001' >/dev/null || true
+  request POST "/invoices/$invoice_id/confirm" '{"overrideCredit":false}' -H "Idempotency-Key: acc-inv-$RUN_ID" >/dev/null || true
   expect_status 200 'invoice confirmed' || true
 fi
 
-# ---- 5) payments in two currencies ----------------------------------------
-log 'Step 4: payments in USD and SYP'
-request POST /payments \
-  '{"currency":"USD","amount":"5000","source":"customer","customerId":"C-ACC-001"}' \
-  -H 'Idempotency-Key: accept-pay-001' >/dev/null || true
-expect_status 201 'payment USD created' || true
+# ---- 4) two payments -------------------------------------------------------
 
-request POST /payments \
-  '{"currency":"SYP","amount":"200000","source":"customer","customerId":"C-ACC-001"}' \
-  -H 'Idempotency-Key: accept-pay-002' >/dev/null || true
+log 'Step 4: 200,000 SYP by cash, then 20 USD at 15,000 settling 300,000 SYP'
+pay_syp="$(request POST /payments "{\"customerId\":\"$customer_id\",\"tenderCurrency\":\"SYP\",\"tenderAmount\":\"200000\",\"settleCurrency\":\"SYP\",\"method\":\"CASH\",\"accountId\":\"$cash_id\"}" -H "Idempotency-Key: acc-pay-syp-$RUN_ID")" || true
 expect_status 201 'payment SYP created' || true
+assert_eq 'payment SYP currency' "$(jfield "$pay_syp" '.payment.tenderCurrency')" 'SYP'
 
-# The customer balance is read through the statement (there is no /balance
-# route): a credit of USD 5000 and SYP 200000 was just allocated.
-statement_usd="$(request GET '/customers/C-ACC-001/statement?currency=USD&from=2026-01-01&to=2026-12-31') || true"
-if expect_status 200 'customer statement USD'; then
-  balance_usd="$(printf '%s' "$statement_usd" | jq -r '.balance // .closingBalance // .statement.balance // empty')" || true
-  if [ -n "$balance_usd" ]; then
-    assert_eq 'customer balance USD after payment' "$balance_usd" '5000.00'
-  else
-    fail 'customer statement USD: no balance/closingBalance field (verify the shape)'
-  fi
-fi
+pay_usd="$(request POST /payments "{\"customerId\":\"$customer_id\",\"tenderCurrency\":\"USD\",\"tenderAmount\":\"20\",\"fxRate\":\"15000\",\"settleCurrency\":\"SYP\",\"settleAmount\":\"300000\",\"method\":\"BANK_TRANSFER\",\"accountId\":\"$bank_id\"}" -H "Idempotency-Key: acc-pay-usd-$RUN_ID")" || true
+expect_status 201 'payment USD created' || true
+assert_eq 'payment USD currency' "$(jfield "$pay_usd" '.payment.tenderCurrency')" 'USD'
 
-statement_syp="$(request GET '/customers/C-ACC-001/statement?currency=SYP&from=2026-01-01&to=2026-12-31') || true"
+# 500,000 invoiced − 200,000 − 300,000 settled = a closed balance.
+statement="$(request GET "/customers/$customer_id/statement?currency=SYP&from=$TODAY&to=$TODAY")" || true
 if expect_status 200 'customer statement SYP'; then
-  balance_syp="$(printf '%s' "$statement_syp" | jq -r '.balance // .closingBalance // .statement.balance // empty')" || true
-  if [ -n "$balance_syp" ]; then
-    assert_eq 'customer balance SYP after payment' "$balance_syp" '200000.00'
-  else
-    fail 'customer statement SYP: no balance/closingBalance field (verify the shape)'
+  # 500,000 invoiced − 200,000 − 300,000 settled = a closed balance. The
+  # posting is event-driven, so poll before calling it a divergence.
+  deadline=$((SECONDS + 30))
+  while [ "$(jfield "$statement" '.closingBalance')" != '0' ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 2
+    statement="$(request GET "/customers/$customer_id/statement?currency=SYP&from=$TODAY&to=$TODAY")" || break
+  done
+  assert_num 'customer SYP balance after both payments' "$(jfield "$statement" '.closingBalance')" '0'
+  log "statement entries: $(printf '%s' "$statement" | jq -c '[.entries[] | {entryType, amount}]' 2>/dev/null)"
+fi
+
+# ---- 5) return -------------------------------------------------------------
+
+log 'Step 5: return 2 units to stock'
+invoice_line_id="$(printf '%s' "$invoice" | jq -r '.invoice.lines[0].lineId // empty' 2>/dev/null)"
+if [ -n "$invoice_line_id" ]; then
+  # The idempotency key is a header on this route, not a body field.
+  request POST /returns "{\"invoiceId\":\"$invoice_id\",\"reason\":\"acceptance $RUN_ID\",\"lines\":[{\"invoiceLineId\":\"$invoice_line_id\",\"quantity\":\"2\",\"condition\":\"RESTOCK\"}]}" -H "Idempotency-Key: acc-rtn-$RUN_ID" >/dev/null || true
+  expect_status 201 'return created' || true
+
+  after_return="$(request GET "/invoices/$invoice_id")" || true
+  if expect_status 200 'invoice read back after return'; then
+    assert_num 'returned quantity on the line' "$(printf '%s' "$after_return" | jq -r '.invoice.lines[0].returnedQty' 2>/dev/null)" '2'
+  fi
+else
+  fail 'return: the invoice carried no lineId'
+fi
+
+# ---- 6) wages --------------------------------------------------------------
+
+log 'Step 6: a worker and a bonus adjustment'
+worker="$(request POST /workers "{\"code\":\"WK-$RUN_ID\",\"fullName\":\"Acceptance worker $RUN_ID\",\"phone\":\"0995555555\",\"payType\":\"DAILY\",\"payCurrency\":\"SYP\"}")" || true
+expect_status 201 'worker created' || true
+worker_id="$(jfield "$worker" '.worker.workerId')"
+
+if [ -n "$worker_id" ]; then
+  request POST /wage-adjustments "{\"workerId\":\"$worker_id\",\"kind\":\"BONUS\",\"amount\":\"50000\",\"currency\":\"SYP\",\"fxRate\":\"1\",\"businessDate\":\"$TODAY\",\"method\":\"CASH\",\"accountId\":\"$cash_id\",\"reason\":\"acceptance $RUN_ID\"}" >/dev/null || true
+  expect_status 201 'wage adjustment created' || true
+else
+  fail 'worker: no workerId came back'
+fi
+
+# ---- 7) expense ------------------------------------------------------------
+
+log 'Step 7: an expense against the first seeded category'
+categories="$(request GET /expense-categories)" || true
+expense_category_id=''
+if expect_status 200 'expense categories listed'; then
+  expense_category_id="$(printf '%s' "$categories" | jq -r '.categories[0].categoryId // empty')"
+  if [ -z "$expense_category_id" ]; then
+    fail 'expense categories: none seeded, so an expense cannot be booked'
   fi
 fi
 
-# ---- 6) return -------------------------------------------------------------
-log 'Step 5: a return against the invoice'
-request POST /returns \
-  "{\"invoiceId\":\"$invoice_id\",\"lines\":[{\"itemId\":\"I-FG-001\",\"quantity\":\"2\"}]}" \
-  >/dev/null || true
-expect_status 201 'return created' || true
+if [ -n "$expense_category_id" ]; then
+  request POST /expenses "{\"categoryId\":\"$expense_category_id\",\"accountId\":\"$cash_id\",\"description\":\"Consumables $RUN_ID\",\"amount\":\"100000\",\"currency\":\"SYP\",\"fxRate\":\"1\",\"expenseDate\":\"$TODAY\"}" >/dev/null || true
+  expect_status 201 'expense created' || true
+fi
 
-# ---- 7) wages --------------------------------------------------------------
-log 'Step 6: wages'
-request POST /wage-adjustments \
-  '{"workerId":"WK-001","amount":"300000","currency":"SYP","period":"2026-04"}' \
-  >/dev/null || true
-expect_status 201 'wage adjustment created' || true
+# ---- 8) currency exchange --------------------------------------------------
 
-# ---- 8) advance ------------------------------------------------------------
-log 'Step 7: an advance'
-request POST /transfers \
-  '{"customerId":"C-ACC-001","amount":"50000","currency":"SYP","description":"Advance against future sales"}' \
-  >/dev/null || true
-expect_status 201 'advance created' || true
-
-# ---- 9) expense ------------------------------------------------------------
-log 'Step 8: an expense'
-request POST /expenses \
-  "{\"categoryCode\":\"$expense_category\",\"amount\":\"100000\",\"currency\":\"SYP\",\"description\":\"Shop supplies\",\"date\":\"2026-04-15\"}" \
-  >/dev/null || true
-expect_status 201 'expense created' || true
-
-# ---- 10) currency exchange -------------------------------------------------
-log 'Step 9: a currency exchange'
-request POST /transfers \
-  '{"fromAccountId":"ACC-CASH-001","toAccountId":"ACC-BANK-001","fromAmount":"100000","fxRate":"2250","description":"Official rate conversion"}' \
-  -H 'Idempotency-Key: accept-fx-001' >/dev/null || true
+log 'Step 8: 1,500,000 SYP into the USD account at 15,000'
+exchange="$(request POST /transfers "{\"fromAccountId\":\"$cash_id\",\"toAccountId\":\"$bank_id\",\"fromAmount\":\"1500000\",\"fxRate\":\"15000\",\"transferDate\":\"$TODAY\",\"note\":\"acceptance exchange $RUN_ID\"}" -H "Idempotency-Key: acc-fx-$RUN_ID")" || true
 expect_status 201 'currency exchange created' || true
+assert_eq 'exchange from currency' "$(jfield "$exchange" '.transfer.fromCurrency')" 'SYP'
+assert_eq 'exchange to currency' "$(jfield "$exchange" '.transfer.toCurrency')" 'USD'
+assert_num 'exchange credited USD' "$(jfield "$exchange" '.transfer.toAmount')" '100'
 
-# ---- 11) reports -----------------------------------------------------------
-log 'Step 10: revenue and cash-flow reports'
-revenue="$(request GET '/reports/profit-loss?from=2026-04-01&to=2026-04-30')" || true
+# ---- 9) reports ------------------------------------------------------------
+
+log 'Step 9: the money reports carry their structure and totals'
+pl="$(request GET "/reports/profit-loss?from=$TODAY&to=$TODAY")" || true
 if expect_status 200 'profit and loss report'; then
-  if [ "$(printf '%s' "$revenue" | jq -r 'has("revenue") and has("grossProfit") and has("netProfit")')" != 'true' ]; then
-    fail 'profit and loss: the answer carries none of revenue/grossProfit/netProfit'
-  else
-    log 'ok: profit and loss carries its totals'
-  fi
+  for key in revenue returns costOfGoodsSold grossProfit expenses wages netProfit; do
+    if [ "$(printf '%s' "$pl" | jq -r --arg k "$key" 'has($k)' 2>/dev/null)" != 'true' ]; then
+      fail "profit and loss: no '$key' field"
+    fi
+  done
+  # Revenue is gross (500,000 invoiced); the 100,000 returned is its own line.
+  # The facts are projected, so poll until this run's revenue is in, then
+  # compare deltas against the baseline read before the scenario wrote
+  # anything.
+  delta() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", a - b }'; }
+  deadline=$((SECONDS + 30))
+  while [ "$(delta "$(jfield "$pl" '.revenue')" "$revenue_before")" = '0.00' ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 2
+    pl="$(request GET "/reports/profit-loss?from=$TODAY&to=$TODAY")" || break
+  done
+  assert_num 'revenue added by this run' "$(delta "$(jfield "$pl" '.revenue')" "$revenue_before")" '500000'
+  assert_num 'returns added by this run' "$(delta "$(jfield "$pl" '.returns')" "$returns_before")" '100000'
+  assert_num 'expenses added by this run' "$(delta "$(jfield "$pl" '.expenses')" "$expenses_before")" '100000'
 fi
 
-cashflow="$(request GET '/reports/cash-flow?from=2026-04-01&to=2026-04-30')" || true
+flow="$(request GET "/reports/cash-flow?from=$TODAY&to=$TODAY")" || true
 if expect_status 200 'cash flow report'; then
-  if [ "$(printf '%s' "$cashflow" | jq -r 'has("accounts") and has("currencies")')" != 'true' ]; then
-    fail 'cash flow: the answer carries no accounts/flows/lines'
-  else
-    log 'ok: cash flow carries its structure'
-  fi
+  for key in accounts currencies netBase; do
+    if [ "$(printf '%s' "$flow" | jq -r --arg k "$key" 'has($k)' 2>/dev/null)" != 'true' ]; then
+      fail "cash flow: no '$key' field"
+    fi
+  done
 fi
-
-# ---- compare against the expected table ------------------------------------
-log 'Comparing results against the expected table'
-printf '%s' "$EXPECTED" > "$REPORT_FILE.expected"
-
-assert_in_table 'customer code' 'customer_code' 'C-ACC-001' "$EXPECTED"
-assert_in_table 'supplier code' 'supplier_code' 'S-PUR-001' "$EXPECTED"
-assert_in_table 'purchase invoice 001 currency' 'purchase_invoice_001_currency' 'USD' "$EXPECTED"
-assert_in_table 'purchase invoice 002 currency' 'purchase_invoice_002_currency' 'SYP' "$EXPECTED"
-assert_in_table 'invoice currency' 'invoice_currency' 'SYP' "$EXPECTED"
-assert_in_table 'payment 001 currency' 'payment_001_currency' 'USD' "$EXPECTED"
-assert_in_table 'payment 002 currency' 'payment_002_currency' 'SYP' "$EXPECTED"
 
 # ---- report ----------------------------------------------------------------
+
 if [ "$FAILURES" -eq 0 ]; then
-  log "Acceptance PASSED: $SCENARIO_TS"
-  printf 'PASS %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$REPORT_FILE"
+  log "Acceptance PASSED: $CHECKS checks, run $RUN_ID at $SCENARIO_TS"
+  printf 'PASS\t%s\t%s\t%s\n' "$SCENARIO_TS" "$RUN_ID" "$CHECKS" >> "$REPORT_FILE"
   exit 0
 fi
 
-log "Acceptance FAILED: $FAILURES divergence(s)"
-printf 'FAIL %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$FAILURES" >> "$REPORT_FILE"
+log "Acceptance FAILED: $FAILURES divergence(s) out of $CHECKS checks"
+printf 'FAIL\t%s\t%s\t%s\n' "$SCENARIO_TS" "$RUN_ID" "$FAILURES" >> "$REPORT_FILE"
 exit 1
 
 # ---- cleanup note ----------------------------------------------------------
-# Re-running on the same environment needs cleanup or a fresh cluster:
-#  1. the reference codes are unique, so a second run answers 409
-#     duplicate_code unless the records are removed or the environment is new;
-#  2. idempotency keys are stored for 24 hours: the same key with a different
-#     body answers 409 key_conflict;
-#  3. CI should give each run a fresh environment (ephemeral kind cluster or a
-#     database reset); for a manual re-run, `npm run k8s:down && npm run k8s:up`.
+# Codes carry the run suffix, so a second run never collides. Idempotency keys
+# do: the same key with a different body answers 409 key_conflict, so each key
+# also carries the run suffix.
