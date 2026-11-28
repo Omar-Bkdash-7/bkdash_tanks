@@ -94,7 +94,8 @@ export class StockController {
     status: 200,
     description: 'The page',
     schema: {
-      type: 'object',
+      // The model comes from the reply schema minus `ok`; the example stays.
+      ...zodBodySchema(balancesListResponseSchema.omit({ ok: true })),
       example: {
         balances: [
           {
