@@ -179,10 +179,28 @@ log "Setup: creating prerequisite categories, items, price lists"
 http POST /categories '{"name":"Raw Materials"}' >/dev/null 2>&1 || true
 http POST /categories '{"name":"Finished Goods"}' >/dev/null 2>&1 || true
 
-# TODO: Verify actual item creation API shape (fields: sku, type, name, unitCode, categoryId)
 # Items (reference: I-RAW-001, I-FG-001, I-FG-002)
-# For this acceptance script, we assume items exist. If they don't, the script will fail
-# with "unknown item" and that's a valid failure — the environment must have the catalog seeded.
+# Two approaches:
+# A) Pre-seed the environment with items via go-live.mjs CSV import before running acceptance
+# B) Create items here with POST /items (requires knowing categoryId from the previous step)
+#
+# For now, we attempt approach B with TODO for exact body shape:
+# TODO: Verify actual item creation API shape (fields: sku, type, name, unitCode, categoryId, allowNegative)
+# If the API shape is wrong or items endpoint doesn't exist, this will fail and you must use approach A.
+#
+# Attempt to create raw material item:
+# ITEM_RAW_BODY='{"sku":"I-RAW-001","type":"RAW","name":"Raw Material Sample","unitCode":"KG","categoryId":"...","allowNegative":false}'
+# http POST /items "$ITEM_RAW_BODY" >/dev/null 2>&1 || true
+#
+# Attempt to create finished goods items:
+# ITEM_FG1_BODY='{"sku":"I-FG-001","type":"FINISHED","name":"Tank 500L Blue","unitCode":"EA","categoryId":"...","allowNegative":false}'
+# http POST /items "$ITEM_FG1_BODY" >/dev/null 2>&1 || true
+# ITEM_FG2_BODY='{"sku":"I-FG-002","type":"FINISHED","name":"Tank 300L White","unitCode":"EA","categoryId":"...","allowNegative":false}'
+# http POST /items "$ITEM_FG2_BODY" >/dev/null 2>&1 || true
+#
+# Note: Items require categoryId which we don't capture from the category creation above.
+# Production option: run `npm run go-live -- --dry-run scripts/go-live-samples/` before acceptance.sh
+# to seed all catalog data (categories, items, price lists) from CSV, then run acceptance.sh.
 
 # Price list (reference: PL-ACC-001)
 http POST /price-lists '{"code":"PL-ACC-001","name":"Acceptance Price List","isDefault":true}' >/dev/null 2>&1 || true
