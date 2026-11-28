@@ -66,7 +66,10 @@ export class JwtAuthGuard implements CanActivate {
         ? header.slice('Bearer '.length).trim()
         : undefined;
     if (!token) {
-      throw new UnauthorizedException('Missing bearer token');
+      throw new UnauthorizedException({
+        code: 'missing_token',
+        message: 'Missing bearer token',
+      });
     }
 
     try {
@@ -95,7 +98,10 @@ export class JwtAuthGuard implements CanActivate {
           { userIdHash: claims.sub.slice(0, 8), sidHash: claims.sid.slice(0, 8) },
           'gateway.auth.revoked_session',
         );
-        throw new UnauthorizedException('Session revoked');
+        throw new UnauthorizedException({
+          code: 'invalid_token',
+          message: 'Session revoked',
+        });
       }
       // The decorators and the services downstream read the claims here.
       request.auth = claims;
@@ -110,7 +116,10 @@ export class JwtAuthGuard implements CanActivate {
         { reason: error instanceof Error ? error.message : String(error) },
         'gateway.auth.rejected',
       );
-      throw new UnauthorizedException('Invalid or expired access token');
+      throw new UnauthorizedException({
+        code: 'invalid_token',
+        message: 'Invalid or expired access token',
+      });
     }
   }
 

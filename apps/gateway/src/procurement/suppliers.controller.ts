@@ -10,13 +10,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiBody,
-  ApiOperation,
-  ApiResponse,
-  ApiTags,
-} from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   PROCUREMENT_SUPPLIERS_CREATE_RPC,
@@ -66,6 +60,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The supplier master (M2.11, 06-procurement.md): `/v1/suppliers`.
@@ -95,7 +90,11 @@ const createBodySchema = z
     email: z.email().max(254).optional(),
     address: z.string().trim().max(4_000).optional(),
     taxNumber: z.string().trim().min(1).max(40).optional(),
-    defaultCurrency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
+    defaultCurrency: z
+      .string()
+      .trim()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
     paymentTermsDays: z.number().int().min(0).max(365).optional(),
     notes: z.string().trim().max(4_000).optional(),
   })
@@ -169,7 +168,7 @@ export class SuppliersController {
   @RequirePermissions('procurement:write')
   @ApiOperation({ summary: 'Create a supplier' })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: {
       supplier: {
         summary: 'A local supplier',
@@ -203,6 +202,7 @@ export class SuppliersController {
     return { supplier: response.supplier };
   }
 
+  @ApiBody({ schema: zodBodySchema(updateBodySchema) })
   @Patch(':supplierId')
   @RequirePermissions('procurement:write')
   @ApiOperation({ summary: 'Update a supplier (absent = unchanged, null = cleared)' })

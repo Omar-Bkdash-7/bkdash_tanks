@@ -36,6 +36,7 @@ import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The item categories (05-inventory.md): `/v1/categories`. Items name a
@@ -91,7 +92,7 @@ export class CategoriesController {
   @RequirePermissions('inventory:adjust')
   @ApiOperation({ summary: 'Create a category' })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { tanks: { summary: 'A category', value: CREATE_CATEGORY_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The created category' })

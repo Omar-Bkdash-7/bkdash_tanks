@@ -69,6 +69,11 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # Project kit (kept from the initial repository setup)
 .kiro
-docs/
 tools/
 .agents/
+
+# Docs are local working material, EXCEPT the frozen /v1 contract: the
+# contract-check workflow reads it on every pull request and the Flutter app
+# is generated from it, so it must be versioned.
+docs/*
+!docs/openapi/

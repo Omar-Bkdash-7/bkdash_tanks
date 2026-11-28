@@ -1,7 +1,16 @@
 import { Controller, Get } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
-import type { DashboardResponse } from './dashboard.schemas.js';
+import { zodBodySchema } from '../http/api-schema.js';
+import {
+  dashboardResponseSchema,
+  type DashboardResponse,
+} from './dashboard.schemas.js';
 import { DashboardService } from './dashboard.service.js';
 
 /**
@@ -26,6 +35,7 @@ export class DashboardController {
     description:
       'Composed in parallel with a per-service timeout; a missing part is marked in place.',
   })
+  @ApiOkResponse({ schema: zodBodySchema(dashboardResponseSchema) })
   async get(): Promise<DashboardResponse> {
     return this.dashboard.snapshot();
   }

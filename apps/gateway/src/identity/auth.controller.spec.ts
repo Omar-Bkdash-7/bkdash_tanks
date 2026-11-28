@@ -108,8 +108,8 @@ describe('AuthController', () => {
     );
     expect(conflict.status).toBe(409);
     expect(conflict.body).toEqual({
+      code: 'duplicate_email',
       message: 'Email already registered',
-      reason: 'duplicate_email',
     });
 
     const phone = fakeAuth();
@@ -131,7 +131,7 @@ describe('AuthController', () => {
       new AuthController(limited.port).register(body, request),
     );
     expect(tooMany.status).toBe(429);
-    expect(tooMany.body).toMatchObject({ reason: 'rate_limited' });
+    expect(tooMany.body).toMatchObject({ code: 'rate_limited' });
   });
 
   it('otp/request answers the constant { ok: true }', async () => {
@@ -182,8 +182,8 @@ describe('AuthController', () => {
     );
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.body).toEqual({
+      code: 'invalid_code',
       message: 'Invalid or expired code',
-      reason: 'invalid',
       attemptsLeft: 3,
     });
 
@@ -199,7 +199,7 @@ describe('AuthController', () => {
       ),
     );
     expect(tooMany.status).toBe(429);
-    expect(tooMany.body).toMatchObject({ reason: 'locked' });
+    expect(tooMany.body).toMatchObject({ code: 'otp_locked' });
   });
 
   it('otp/verify answers 401 with reason not_found (the contract vocabulary, unchanged)', async () => {
@@ -217,8 +217,8 @@ describe('AuthController', () => {
     );
     expect(failure.status).toBe(401);
     expect(failure.body).toEqual({
+      code: 'invalid_code',
       message: 'Invalid or expired code',
-      reason: 'not_found',
     });
   });
 
@@ -245,8 +245,8 @@ describe('AuthController', () => {
     );
     expect(invalidFailure.status).toBe(401);
     expect(invalidFailure.body).toEqual({
+      code: 'invalid_token',
       message: 'Invalid refresh token',
-      reason: 'invalid',
     });
 
     const revoked = fakeAuth();
@@ -262,8 +262,8 @@ describe('AuthController', () => {
     );
     expect(revokedFailure.status).toBe(401);
     expect(revokedFailure.body).toEqual({
+      code: 'invalid_token',
       message: 'Session revoked, please sign in again',
-      reason: 'revoked',
     });
   });
 

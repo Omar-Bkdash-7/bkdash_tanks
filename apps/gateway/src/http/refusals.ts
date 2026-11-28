@@ -3,20 +3,30 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { errorEntry, errorMessage } from '@bkdash/common';
 
 /**
- * The one place a service refusal becomes an HTTP status (M2.11). The
- * services answer `{ ok: false, reason }`; the mapping is deliberately
- * boring: a missing row is 404, a state/version/duplicate clash is 409, and
- * every other business refusal (invalid money, unknown item, insufficient
- * stock) is 422 — the body was syntactically fine, the request is not
- * acceptable as made.
+ * The one place a service refusal becomes an HTTP status and a stable error
+ * code (M2.11, M7.6). The services answer `{ ok: false, reason }`; the
+ * reason IS the code the Flutter app branches on, so it travels in `code`
+ * instead of being flattened into a status name.
+ *
+ * The mapping is deliberately boring: a missing row is 404, a
+ * state/version/duplicate clash is 409, and every other business refusal
+ * (invalid money, unknown item, insufficient stock) is 422 — the body was
+ * syntactically fine, the request is not acceptable as made.
  */
 const CONFLICT = new Set([
   'duplicate_sku',
   'duplicate_barcode',
   'duplicate_code',
   'duplicate_item',
+  'duplicate_email',
+  'duplicate_phone',
+  'duplicate_user',
+  'credit_limit_exceeded',
+  'state_conflict',
+  'returns_exist',
   'version_conflict',
   'sku_immutable',
   'unit_immutable',
@@ -64,20 +74,40 @@ const UNPROCESSABLE = new Set([
   'missing_fx_rate',
   'invalid_range',
   'invalid_period',
+  // sales (M5.x): return and pricing refusals.
+  'exceeds_sold_quantity',
+  'missing_cost',
+  'no_price_list',
+  // finance (M5.6): the base currency has no quote of its own.
+  'base_currency',
 ]);
 
+/** `customer_not_found`, `record_not_found`, `item_not_found`, … */
+function isNotFoundReason(reason: string): boolean {
+  return reason === 'not_found' || reason.endsWith('_not_found');
+}
+
+/**
+ * Throws the HttpException for `reason`. The exception body carries
+ * `code: reason` so `AllExceptionsFilter` passes it through instead of
+ * deriving a status name (`CONFLICT`, `VALIDATION_FAILED`).
+ *
+ * `message` overrides the catalog message only when a route has something
+ * genuinely more specific to say; the code never changes.
+ */
 export function throwRefusal(reason: string, message?: string): never {
-  const text = message ?? reason.replaceAll('_', ' ');
-  if (reason === 'not_found' || reason === 'supplier_not_found') {
-    throw new NotFoundException(text);
+  const text = message ?? errorMessage(reason);
+
+  if (isNotFoundReason(reason)) {
+    throw new NotFoundException({ code: reason, message: text });
   }
   if (CONFLICT.has(reason)) {
-    throw new ConflictException(text);
+    throw new ConflictException({ code: reason, message: text });
   }
-  if (UNPROCESSABLE.has(reason)) {
-    throw new UnprocessableEntityException(text);
+  if (UNPROCESSABLE.has(reason) || errorEntry(reason)?.status === 422) {
+    throw new UnprocessableEntityException({ code: reason, message: text });
   }
   // An unmapped reason is still a refusal, never a 500: 422 keeps the caller
   // from retrying a request the service will keep rejecting.
-  throw new UnprocessableEntityException(text);
+  throw new UnprocessableEntityException({ code: reason, message: text });
 }

@@ -51,6 +51,7 @@ import { actorOf } from '../identity/identity.request-context.js';
 import { TtlCache } from '../http/ttl-cache.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The catalogue routes (M2.11, 05-inventory.md): `/v1/items`.
@@ -219,7 +220,7 @@ export class ItemsController {
   @ApiBody({
     description: 'The item; the service derives allowNegative from type',
     examples: { tank: { summary: 'A 1000 L tank', value: CREATE_ITEM_EXAMPLE } },
-    schema: { type: 'object' },
+    schema: zodBodySchema(createItemBodySchema),
   })
   @ApiResponse({ status: 201, description: 'The created item' })
   @ApiResponse({ status: 409, description: 'SKU or barcode already used' })

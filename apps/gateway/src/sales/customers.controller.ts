@@ -74,6 +74,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The customer routes (M4.11, 08-sales.md and flow 5 of 13-flows.md):
@@ -204,7 +205,7 @@ export class CustomersController {
       'sales.customers.approve, not this route.',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { wholesaler: { summary: 'A wholesaler with terms', value: CUSTOMER_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The customer' })

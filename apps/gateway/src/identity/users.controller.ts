@@ -121,14 +121,17 @@ export class UsersController {
       return { userId: result.userId };
     }
     if (result.reason === 'forbidden') {
-      throw new ForbiddenException('Admin privileges are required');
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: 'Admin privileges are required',
+      });
     }
     throw new ConflictException({
       message:
         result.reason === 'duplicate_email'
           ? 'Email already registered'
           : 'Phone already registered',
-      reason: result.reason,
+      code: result.reason,
     });
   }
 
@@ -169,7 +172,10 @@ export class UsersController {
       ...query,
     });
     if (!result.ok) {
-      throw new ForbiddenException('Admin privileges are required');
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: 'Admin privileges are required',
+      });
     }
     return {
       users: result.users,
@@ -225,14 +231,20 @@ export class UsersController {
       return { userId: result.userId, permissions: result.permissions };
     }
     if (result.reason === 'forbidden') {
-      throw new ForbiddenException('Admin privileges are required');
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: 'Admin privileges are required',
+      });
     }
     if (result.reason === 'not_found') {
-      throw new NotFoundException('User not found');
+      throw new NotFoundException({
+        code: 'user_not_found',
+        message: 'User not found',
+      });
     }
     throw new ConflictException({
       message: 'Permissions apply to STAFF accounts only',
-      reason: result.reason,
+      code: result.reason,
     });
   }
 
@@ -281,14 +293,20 @@ export class UsersController {
       return { userId: result.userId, status: result.status };
     }
     if (result.reason === 'forbidden') {
-      throw new ForbiddenException('Admin privileges are required');
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: 'Admin privileges are required',
+      });
     }
     if (result.reason === 'not_found') {
-      throw new NotFoundException('User not found');
+      throw new NotFoundException({
+        code: 'user_not_found',
+        message: 'User not found',
+      });
     }
     throw new ConflictException({
       message: 'A PENDING account is activated by its first OTP verification',
-      reason: result.reason,
+      code: result.reason,
     });
   }
 }

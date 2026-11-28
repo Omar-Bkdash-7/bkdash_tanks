@@ -33,9 +33,10 @@ export class RolesGuard implements CanActivate {
 
     const claims = context.switchToHttp().getRequest().auth;
     if (!roles.includes(claims?.role as UserRole)) {
-      throw new ForbiddenException(
-        `This route requires one of the roles: ${roles.join(', ')}`,
-      );
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: `This route requires one of the roles: ${roles.join(', ')}`,
+      });
     }
     return true;
   }

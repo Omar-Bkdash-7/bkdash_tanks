@@ -16,7 +16,7 @@
 # the GitHub Release with them. One owner per ref, so a tag push does not build
 # every image twice.
 
-# Decisions that matter (the full record is docs/adr/022-image-workflow.md):
+# Decisions that matter (the full record is docs/adr/082-image-workflow.md):
 # - ONE image per service from the repository's single Dockerfile: `SERVICE`
 #   is the build argument (ADR-007), so the matrix has no per-service build
 #   logic to drift.

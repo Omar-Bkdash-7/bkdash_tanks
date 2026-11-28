@@ -1,260 +1,345 @@
+#!/usr/bin/env node
 /**
- * Contract diff gate for the frozen /v1 contract.
+ * Contract diff gate for the frozen /v1 contract (docs/tasks/m7.md M7.6).
  *
- * Compare docs/openapi/openapi.json (the PR head) with the contract file on
- * the merge base (main). Fail the job if the diff looks like a breaking
- * change for the Flutter app:
- *   - a required property removed from a schema
- *   - a property type changed (string→number, object→primitive, etc.)
- *   - a path removed that existed before
- *   - a required header/parameter removed from an existing operation
+ * Compares the PR's contract (HEAD) with the contract on the merge base and
+ * exits non-zero when the change is breaking for the Flutter client:
+ *
+ *   - a path or a method removed;
+ *   - a parameter removed, or its type changed;
+ *   - a required request property removed or a new required one added;
+ *   - a response status removed;
+ *   - a property removed, its type changed, or an optional property that
+ *     became required;
+ *   - an object turned into a primitive (or the other way around).
+ *
+ * Usage:
+ *   node scripts/contract-diff.mjs                  # HEAD file vs BASE_SHA
+ *   node scripts/contract-diff.mjs --base a.json --head b.json
+ *
+ * Environment:
+ *   BASE_SHA  the merge-base commit the workflow checked out (default
+ *             `origin/main`); only used to locate the base artifact the
+ *             workflow wrote to `openapi-base-<sha>.json`.
+ *
+ * Exit codes: 0 no breaking drift, 2 breaking drift, 3 could not compare.
  *
  * This is a lightweight static guard, not a full OAS semantic diff. It errs
- * toward flagging anything suspicious; a maintainer can mark a real
- * non-breaking addition as allowed by adding an entry to the allow-list below
- * (or by merging the contract file first before the breaking change lands).
+ * toward flagging anything suspicious; a maintainer can accept a deliberate
+ * non-breaking change by keeping the contract itself backwards compatible.
  */
 
-import { readFile, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { URL, fileURLToPath } from "node:url";
-import { dirname } from "node:path";
+import { readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(__dirname, "..");
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const OPENAPI_PATH = join(ROOT, "docs/openapi/openapi.json");
+const HTTP_METHODS = new Set([
+  'get',
+  'put',
+  'post',
+  'delete',
+  'options',
+  'head',
+  'patch',
+  'trace',
+]);
 
-async function main() {
-  const head = JSON.parse(
-    await readFile(OPENAPI_PATH, "utf8"),
-  );
+function cliArg(name) {
+  const index = process.argv.indexOf(name);
+  return index === -1 ? undefined : process.argv[index + 1];
+}
 
-  // The contract file on main: we resolve it from the merge-base commit so
-  // the job compares against the real frozen contract, not the PR's copy.
-  const baseSha = process.env["BASE_SHA"] || "origin/main";
-  const basePath = join(
-    ROOT,
-    `openapi-base-${baseSha.replace(/[^A-Za-z0-9]/g, "_")}.json`,
-  );
+function baseArtifactPath() {
+  const sha = process.env.BASE_SHA || 'origin/main';
+  const safe = sha.replace(/[^A-Za-z0-9]/g, '_');
+  return join(ROOT, `openapi-base-${safe}.json`);
+}
 
-  let base;
+async function readJson(path, label) {
   try {
-    base = JSON.parse(readFileSync(basePath, "utf8"));
-  } catch {
-    // base file does not exist locally (e.g. first contract check, or the
-    // contract file is brand new on this branch). In that case we treat the
-    // head as non-breaking only when there is no previous contract to break.
-    console.log(
-      `INFO: no base contract artifact at ${basePath}; treating HEAD as non-breaking`,
-    );
-    process.exit(0);
+    return JSON.parse(await readFile(path, 'utf8'));
+  } catch (error) {
+    throw new Error(`cannot read the ${label} contract at ${path}: ${error.message}`);
   }
-
-  const issues = [];
-
-  // 1) Removed paths
-  const headPaths = new Set(Object.keys(head.paths));
-  const basePaths = new Set(Object.keys(base.paths));
-  for (const p of basePaths) {
-    if (!headPaths.has(p)) {
-      issues.push(`path removed: ${p}`);
-    }
-  }
-
-  // 2) Per-path, per-method schema drift
-  for (const p of basePaths) {
-    if (!headPaths.has(p)) continue;
-    const baseOps = base.paths[p];
-    const headOps = head.paths[p];
-    for (const method of new Set([
-      ...Object.keys(baseOps),
-      ...Object.keys(headOps),
-    ])) {
-      if (!baseOps[method] || !headOps[method]) {
-        // method added or removed counts as removed path at operation level
-        if (!headOps[method]) issues.push(`method removed: ${method.toUpperCase()} ${p}`);
-        continue;
-      }
-      const baseOp = baseOps[method];
-      const headOp = headOps[method];
-
-      // removed required header / parameter
-      for (const loc of ["parameters"]) {
-        if (!baseOp[loc] && !headOp[loc]) continue;
-        const baseParams = new Map(
-          (baseOp[loc] || []).map((v) => [v.name, v]),
-        );
-        const headParams = new Map(
-          (headOp[loc] || []).map((v) => [v.name, v]),
-        );
-        for (const [name, baseParam] of baseParams) {
-          if (!headParams.has(name)) {
-            issues.push(
-              `parameter removed: ${loc[0] === "p" ? "query/header" : loc} ${name} on ${method.toUpperCase()} ${p}`,
-            );
-          }
-        }
-      }
-
-      // request body schema
-      const baseReq = baseOp.requestBody?.content?.["application/json"]?.schema;
-      const headReq = headOp.requestBody?.content?.["application/json"]?.schema;
-      if (baseReq && headReq) {
-        const reqDrift = schemaDrift(baseReq, headReq, `#/components/schemas`);
-        for (const d of reqDrift) {
-          issues.push(`request body drift on ${method.toUpperCase()} ${p}: ${d}`);
-        }
-      }
-
-      // response schemas
-      for (const status of Object.keys(baseOp.responses)) {
-        const baseRes = baseOp.responses[status];
-        const headRes = headOp.responses[status];
-        if (!headRes) {
-          issues.push(`response removed: ${status} on ${method.toUpperCase()} ${p}`);
-          continue;
-        }
-        const baseSchema =
-          baseRes.content?.["application/json"]?.schema ??
-          baseRes.content?.["*/*"]?.schema;
-        const headSchema =
-          headRes.content?.["application/json"]?.schema ??
-          headRes.content?.["*/*"]?.schema;
-        if (baseSchema && headSchema) {
-          const resDrift = schemaDrift(baseSchema, headSchema, `#/components/schemas`);
-          for (const d of resDrift) {
-            issues.push(`response drift (${status}) on ${method.toUpperCase()} ${p}: ${d}`);
-          }
-        }
-      }
-    }
-  }
-
-  if (issues.length === 0) {
-    console.log("OK: no detected breaking contract drift");
-    process.exit(0);
-  }
-
-  console.error(
-    "CONTRACT BREAKING CHANGE DETECTED:\n" +
-      issues.map((i) => "- " + i).join("\n"),
-  );
-  process.exit(2);
 }
 
 /**
- * Walk two schemas that MAY contain `$ref`s into `#/components/schemas/*`
- * and report property-level drift. Only reports obvious breakages.
+ * Resolves `#/components/schemas/*` references against ONE document, so the
+ * base side never resolves its pointers against the head's components (the
+ * bug that made the old script compare a schema with itself).
  */
-function schemaDrift(base, head, refPrefix) {
+function makeResolver(document) {
+  const schemas = document.components?.schemas ?? {};
+
+  function resolve(schema, seen = new Set()) {
+    if (schema === null || typeof schema !== 'object') return schema;
+    if (typeof schema.$ref !== 'string') return schema;
+
+    const name = schema.$ref.replace(/^#\/components\/schemas\//, '');
+    if (seen.has(name)) {
+      // A recursive schema: stop unwrapping, the caller keeps the shallow
+      // node and the recursion is bounded by `depth` below.
+      return schemas[name] ?? schema;
+    }
+    const target = schemas[name];
+    if (target === undefined) {
+      throw new Error(`unresolvable $ref "${schema.$ref}"`);
+    }
+    return resolve(target, new Set([...seen, name]));
+  }
+
+  return (schema) => resolve(schema);
+}
+
+function jsonType(schema) {
+  if (schema === null || typeof schema !== 'object') return 'unknown';
+  if (schema.type === 'array') return 'array';
+  if (Array.isArray(schema.type)) return 'union';
+  if (typeof schema.type === 'string') return schema.type;
+  if (schema.properties) return 'object';
+  if (schema.items) return 'array';
+  if (schema.oneOf || schema.anyOf) return 'union';
+  return 'unknown';
+}
+
+function isOpenObject(schema) {
+  return jsonType(schema) === 'object';
+}
+
+/**
+ * Property-level drift between two schemas. `where` names the location for
+ * the report; `depth` bounds recursion through self-referencing schemas.
+ */
+function schemaDrift(baseRaw, headRaw, resolveBase, resolveHead, where, depth = 0) {
   const out = [];
-  const baseResolved = resolveRef(base, refPrefix);
-  const headResolved = resolveRef(head, refPrefix);
-  if (!baseResolved || !headResolved) return out;
+  if (depth > 12) return out;
 
-  if (typeShifted(baseResolved, headResolved)) {
-    out.push(`type shift: ${jsonType(baseResolved)} -> ${jsonType(headResolved)}`);
+  let base;
+  let head;
+  try {
+    base = resolveBase(baseRaw);
+    head = resolveHead(headRaw);
+  } catch (error) {
+    out.push(`${where}: ${error.message}`);
+    return out;
+  }
+  if (base === undefined || head === undefined) return out;
+
+  const baseType = jsonType(base);
+  const headType = jsonType(head);
+
+  if (baseType === 'unknown' || headType === 'unknown') {
+    // A schema we cannot type is compared only for presence; the manual review
+    // in docs/api/openapi.md covers the rest.
     return out;
   }
 
-  if (!headResolved.properties && headResolved.type !== "object") {
-    // object -> non-object
-    if (baseResolved.type === "object" && headResolved.type !== "object") {
-      out.push(`object -> ${jsonType(headResolved)}`);
-    }
+  if (baseType !== headType) {
+    out.push(`${where}: type shifted ${baseType} -> ${headType}`);
     return out;
   }
 
-  if (baseResolved.properties && headResolved.properties) {
-    const baseProps = new Set(Object.keys(baseResolved.properties));
-    const headProps = new Set(Object.keys(headResolved.properties));
-    for (const name of baseProps) {
-      if (!headProps.has(name)) {
-        const required = baseResolved.required?.includes(name);
-        if (required) out.push(`required property removed: ${name}`);
-        else out.push(`optional property removed: ${name}`);
-        continue;
-      }
-      const bp = baseResolved.properties[name];
-      const hp = headResolved.properties[name];
-      if (bp && hp) {
-        if (bp.$ref || hp.$ref) {
-          // ref change is not checked here; leave to the ref-level walk below
-          continue;
-        }
-        const inner = schemaDrift(bp, hp, refPrefix);
-        for (const d of inner) {
-          out.push(`property ${name}: ${d}`);
-        }
-      }
+  if (baseType === 'array') {
+    out.push(
+      ...schemaDrift(
+        base.items ?? {},
+        head.items ?? {},
+        resolveBase,
+        resolveHead,
+        `${where}[]`,
+        depth + 1,
+      ),
+    );
+    return out;
+  }
+
+  if (!isOpenObject(base) || !isOpenObject(head)) return out;
+
+  const baseProps = base.properties ?? {};
+  const headProps = head.properties ?? {};
+  const baseRequired = new Set(Array.isArray(base.required) ? base.required : []);
+  const headRequired = new Set(Array.isArray(head.required) ? head.required : []);
+
+  for (const name of Object.keys(baseProps)) {
+    if (!(name in headProps)) {
+      out.push(
+        `${where}.${name}: ${baseRequired.has(name) ? 'required' : 'optional'} property removed`,
+      );
+      continue;
     }
-    for (const name of headProps) {
-      if (!baseProps.has(name)) {
-        const required = headResolved.required?.includes(name);
-        if (required)
-          out.push(`new required property added: ${name} (may break old clients)`);
-        else out.push(`new optional property added: ${name}`);
-      }
+    if (!baseRequired.has(name) && headRequired.has(name)) {
+      out.push(`${where}.${name}: optional property became required`);
+    }
+    out.push(
+      ...schemaDrift(
+        baseProps[name],
+        headProps[name],
+        resolveBase,
+        resolveHead,
+        `${where}.${name}`,
+        depth + 1,
+      ),
+    );
+  }
+
+  for (const name of Object.keys(headProps)) {
+    if (!(name in baseProps) && headRequired.has(name)) {
+      out.push(`${where}.${name}: new required property added`);
     }
   }
 
   return out;
 }
 
-function resolveRef(schema, refPrefix) {
-  if (!schema || typeof schema !== "object") return schema;
-  if (schema.$ref) {
-    const target = schema.$ref.replace(/^#\/components\/schemas\//, "");
-    try {
-      return requireSchema(target, refPrefix);
-    } catch {
-      return { type: "object", properties: {}, description: "ref-unresolvable" };
+function parameterKey(parameter) {
+  return `${parameter.in ?? 'query'}:${parameter.name ?? '?'}`;
+}
+
+function compareParameters(baseOp, headOp, resolveBase, resolveHead, operation) {
+  const issues = [];
+  const baseParams = new Map(
+    (baseOp.parameters ?? []).map((parameter) => [parameterKey(parameter), parameter]),
+  );
+  const headParams = new Map(
+    (headOp.parameters ?? []).map((parameter) => [parameterKey(parameter), parameter]),
+  );
+
+  for (const [key, baseParam] of baseParams) {
+    const headParam = headParams.get(key);
+    if (headParam === undefined) {
+      issues.push(`${operation}: parameter removed (${key})`);
+      continue;
+    }
+    if (baseParam.required === true && headParam.required !== true) {
+      issues.push(`${operation}: parameter became optional (${key})`);
+    }
+    issues.push(
+      ...schemaDrift(
+        baseParam.schema ?? {},
+        headParam.schema ?? {},
+        resolveBase,
+        resolveHead,
+        `${operation} parameter ${key}`,
+      ),
+    );
+  }
+
+  for (const [key, headParam] of headParams) {
+    if (!baseParams.has(key) && headParam.required === true) {
+      issues.push(`${operation}: new required parameter added (${key})`);
     }
   }
-  return schema;
+
+  return issues;
 }
 
-function requireSchema(name, refPrefix) {
-  // Lazy load the whole components tree once
-  if (!requireSchema._cache) {
-    const openapiPath = join(ROOT, "docs/openapi/openapi.json");
-    const doc = JSON.parse(readFileSync(openapiPath, "utf8"));
-    requireSchema._cache = doc.components?.schemas ?? {};
+function compareOperations(baseDoc, headDoc, path, method) {
+  const issues = [];
+  const operation = `${method.toUpperCase()} ${path}`;
+  const baseOp = baseDoc.paths[path][method];
+  const headOp = headDoc.paths[path][method];
+  const resolveBase = makeResolver(baseDoc);
+  const resolveHead = makeResolver(headDoc);
+
+  issues.push(...compareParameters(baseOp, headOp, resolveBase, resolveHead, operation));
+
+  const baseBody = baseOp.requestBody?.content?.['application/json']?.schema;
+  const headBody = headOp.requestBody?.content?.['application/json']?.schema;
+  if (baseBody !== undefined && headBody === undefined) {
+    issues.push(`${operation}: request body removed`);
+  } else if (baseBody !== undefined && headBody !== undefined) {
+    issues.push(
+      ...schemaDrift(baseBody, headBody, resolveBase, resolveHead, `${operation} request body`),
+    );
   }
-  const target = requireSchema._cache[name];
-  if (!target) throw new Error(`unknown schema ${name}`);
-  return target;
-}
-requireSchema._cache = null;
 
-function typeShifted(base, head) {
-  if (!base || !head) return false;
-  const bt = jsonType(base);
-  const ht = jsonType(head);
-  if (bt !== ht) return true;
-  if (bt === "array") {
-    return schemaDrift(base.items ?? {}, head.items ?? {}, "#/components/schemas").length > 0;
-  }
-  return false;
-}
-
-function jsonType(s) {
-  if (s.$ref) {
-    const target = s.$ref.replace(/^#\/components\/schemas\//, "");
-    try {
-      const schema = requireSchema(target, "#/components/schemas");
-      return schema?.type ?? "object";
-    } catch {
-      return "object";
+  for (const status of Object.keys(baseOp.responses ?? {})) {
+    const baseResponse = baseOp.responses[status];
+    const headResponse = headOp.responses?.[status];
+    if (headResponse === undefined) {
+      issues.push(`${operation}: response ${status} removed`);
+      continue;
+    }
+    const baseSchema =
+      baseResponse.content?.['application/json']?.schema ??
+      baseResponse.content?.['*/*']?.schema;
+    const headSchema =
+      headResponse.content?.['application/json']?.schema ??
+      headResponse.content?.['*/*']?.schema;
+    if (baseSchema !== undefined && headSchema === undefined) {
+      issues.push(`${operation}: response ${status} body removed`);
+    } else if (baseSchema !== undefined && headSchema !== undefined) {
+      issues.push(
+        ...schemaDrift(
+          baseSchema,
+          headSchema,
+          resolveBase,
+          resolveHead,
+          `${operation} response ${status}`,
+        ),
+      );
     }
   }
-  if (s.oneOf || s.anyOf || s.allOf) return "object";
-  if (s.type === "array") return "array";
-  return (s.type as string) ?? "object";
+
+  return issues;
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(3);
-});
+async function main() {
+  const headPath = cliArg('--head') ?? join(ROOT, 'docs/openapi/openapi.json');
+  const basePath = cliArg('--base') ?? baseArtifactPath();
+
+  const head = await readJson(headPath, 'head');
+
+  let base;
+  try {
+    base = await readJson(basePath, 'base');
+  } catch {
+    // No artifact means there is no previous contract to break (the file is
+    // brand new on this branch, or this is the first run). The workflow
+    // detects that case explicitly with `git cat-file`; here it is a pass.
+    console.log(`INFO: no base contract at ${basePath}; nothing to break.`);
+    return 0;
+  }
+
+  if (base === null || typeof base.paths !== 'object' || head?.paths == null) {
+    throw new Error('one of the contracts has no `paths` object');
+  }
+
+  const issues = [];
+  const headPaths = head.paths;
+  const basePaths = base.paths;
+
+  for (const path of Object.keys(basePaths)) {
+    const headOps = headPaths[path];
+    if (headOps === undefined) {
+      issues.push(`path removed: ${path}`);
+      continue;
+    }
+    for (const method of Object.keys(basePaths[path])) {
+      if (!HTTP_METHODS.has(method)) continue;
+      if (typeof headOps[method] !== 'object') {
+        issues.push(`method removed: ${method.toUpperCase()} ${path}`);
+        continue;
+      }
+      issues.push(...compareOperations(base, head, path, method));
+    }
+  }
+
+  if (issues.length === 0) {
+    console.log('OK: no breaking contract drift detected.');
+    return 0;
+  }
+
+  console.error('CONTRACT BREAKING CHANGE DETECTED:');
+  for (const issue of issues) console.error(`- ${issue}`);
+  return 2;
+}
+
+try {
+  process.exitCode = await main();
+} catch (error) {
+  console.error(`contract-diff: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 3;
+}

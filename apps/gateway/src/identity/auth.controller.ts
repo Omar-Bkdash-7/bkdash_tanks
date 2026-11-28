@@ -129,8 +129,8 @@ export class AuthController {
     if (result.reason === 'rate_limited') {
       throw new HttpException(
         {
+          code: 'rate_limited',
           message: 'Too many registration attempts, please try again later.',
-          reason: result.reason,
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );
@@ -140,7 +140,7 @@ export class AuthController {
         result.reason === 'duplicate_email'
           ? 'Email already registered'
           : 'Phone already registered',
-      reason: result.reason,
+      code: result.reason,
     });
   }
 
@@ -208,15 +208,15 @@ export class AuthController {
     if (result.reason === 'locked') {
       throw new HttpException(
         {
+          code: 'otp_locked',
           message: 'Too many attempts, request a new code',
-          reason: result.reason,
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
     throw new UnauthorizedException({
+      code: 'invalid_code',
       message: 'Invalid or expired code',
-      reason: result.reason,
       ...(result.reason === 'invalid' && result.attemptsLeft !== undefined
         ? { attemptsLeft: result.attemptsLeft }
         : {}),
@@ -256,7 +256,7 @@ export class AuthController {
         result.reason === 'revoked'
           ? 'Session revoked, please sign in again'
           : 'Invalid refresh token',
-      reason: result.reason,
+      code: 'invalid_token',
     });
   }
 
@@ -307,7 +307,10 @@ export class AuthController {
   @ApiResponse({ status: 401, ...errorResponse('Missing, invalid or revoked access token') })
   me(@CurrentUser() claims: AccessTokenClaims | undefined): AccessTokenClaims {
     if (!claims) {
-      throw new UnauthorizedException('Missing bearer token');
+      throw new UnauthorizedException({
+        code: 'missing_token',
+        message: 'Missing bearer token',
+      });
     }
     return claims;
   }

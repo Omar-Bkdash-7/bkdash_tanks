@@ -36,9 +36,10 @@ export class PermissionsGuard implements CanActivate {
     const held = new Set<string>(claims?.permissions ?? []);
     const missing = required.filter((permission) => !held.has(permission));
     if (missing.length > 0) {
-      throw new ForbiddenException(
-        `Missing permission: ${missing.join(', ')}`,
-      );
+      throw new ForbiddenException({
+        code: 'forbidden',
+        message: `Missing permission: ${missing.join(', ')}`,
+      });
     }
     return true;
   }

@@ -172,6 +172,8 @@ npm run start:dev -- auth
 | `npm run test:int` | Run integration tests (Testcontainers) |
 | `npm run test:cov` | Run tests with coverage report |
 | `npm run build` | Build all services (production bundles) |
+| `npm run openapi:generate` | Regenerate `docs/openapi/openapi.json` from the gateway routes |
+| `npm run openapi:check` | Regenerate the contract and fail if the committed file is stale |
 
 ### Prisma
 
@@ -216,7 +218,7 @@ The service images use `node:24-slim`, run as the non-root `appuser`
 (uid/gid 10001), listen on port 3000 and use node's own fetch for the
 `/health/live` healthcheck. They contain production dependencies only,
 pruned of development files and unused Prisma/libphonenumber builds
-(ADR-036). On amd64 the service images are about 392–393 MB displayed and
+(ADR-083). On amd64 the service images are about 392–393 MB displayed and
 the migrate image about 476 MB; the five services share most layers, so
 one more service adds about 90 MB of unique disk. `docker images` shows
 uncompressed layer sums, not disk usage — use `docker system df -v` for
@@ -482,9 +484,10 @@ npm run build
 
 - **Design**: `docs/design/` — Service specifications, tables, events, business rules
 - **Tasks**: `docs/tasks/` — Milestone breakdowns (m0 through m7)
-- **ADRs**: `docs/adr/` — Architectural decisions with context and consequences
+- **ADRs**: `docs/adr/` — Architectural decisions with context and consequences (index in `docs/adr/README.md`)
 - **Prompts**: `docs/prompts/` — AI assistant prompts for common tasks
-- **Runbooks**: `docs/runbooks/` — Operational procedures (TBD)
+- **API contract**: `docs/openapi/openapi.json` (generated) and `docs/api/openapi.md` — money conventions, pagination, error-code catalog, versioning
+- **Runbooks**: `docs/runbooks/` — operational procedures: `dlq.md`, `invoice-stuck-confirming.md`, `inventory-event-failed.md`, `failed-backup.md`, `backup-restore.md`, `rotate-jwt-keys.md`, `rotate-database-passwords.md`, `adding-a-new-service.md`, `go-live.md`, `load.md`, `chaos.md`
 
 ## Contributing
 
@@ -546,5 +549,5 @@ For questions or issues:
 
 ---
 
-**Last Updated**: 2026-10-15  
-**Version**: 0.0.1 (M0 Foundation Phase)
+**Last Updated**: 2026-11-28  
+**Version**: 0.1.0 (M7 — hardening and readiness)

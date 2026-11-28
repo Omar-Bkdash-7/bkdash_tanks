@@ -213,7 +213,7 @@ describe('UsersController', () => {
       ),
     );
     expect(conflict.status).toBe(409);
-    expect(conflict.body).toMatchObject({ reason: 'not_staff' });
+    expect(conflict.body).toMatchObject({ code: 'not_staff' });
   });
 
   it('setStatus maps pending_activation to 409 and an unknown user to 404', async () => {
@@ -246,7 +246,7 @@ describe('UsersController', () => {
       ),
     );
     expect(conflict.status).toBe(409);
-    expect(conflict.body).toMatchObject({ reason: 'pending_activation' });
+    expect(conflict.body).toMatchObject({ code: 'pending_activation' });
 
     const missing = fakeAuth();
     missing.fake.setStatus.mockResolvedValue({

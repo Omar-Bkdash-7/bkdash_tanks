@@ -35,7 +35,10 @@ export function actorOf(claims: AccessTokenClaims | undefined): {
   userId: string;
 } {
   if (!claims) {
-    throw new UnauthorizedException('Missing bearer token');
+    throw new UnauthorizedException({
+      code: 'missing_token',
+      message: 'Missing bearer token',
+    });
   }
   return { userId: claims.sub };
 }

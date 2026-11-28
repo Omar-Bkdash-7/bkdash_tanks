@@ -12,7 +12,7 @@
 # libraries materialized into node_modules, and the HEALTHCHECK speaks to
 # /health/live purely with node's own fetch (node:24-slim carries no curl).
 #
-# Size/caching design (ADR-036, docs/OPTIMIZATION-RESULTS.md):
+# Size/caching design (ADR-083, docs/OPTIMIZATION-RESULTS.md):
 # - layers are content-addressed, so every service build already shares the
 #   base and node_modules layers when their content matches; the stages below
 #   are intentionally deterministic to keep that true;

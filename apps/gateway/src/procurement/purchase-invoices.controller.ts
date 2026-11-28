@@ -10,13 +10,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiBody,
-  ApiOperation,
-  ApiResponse,
-  ApiTags,
-} from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   PROCUREMENT_INVOICES_CANCEL_RPC,
@@ -70,6 +64,7 @@ import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
+import { zodBodySchema } from '../http/api-schema.js';
 
 /**
  * The purchase-invoice routes (M2.11, 06-procurement.md, flow 2 of
@@ -102,9 +97,15 @@ export const createBodySchema = z
     supplierInvoiceNo: z.string().trim().min(1).max(60).optional(),
     invoiceDate: businessDateSchema,
     dueDate: businessDateSchema.optional(),
-    currency: z.string().trim().regex(/^[A-Z]{3}$/),
+    currency: z
+      .string()
+      .trim()
+      .regex(/^[A-Z]{3}$/),
     fxRate: z.string().regex(/^\d{1,10}(\.\d{1,6})?$/),
-    taxAmount: z.string().regex(/^\d{1,15}(\.\d{1,2})?$/).optional(),
+    taxAmount: z
+      .string()
+      .regex(/^\d{1,15}(\.\d{1,2})?$/)
+      .optional(),
     note: z.string().trim().max(4_000).optional(),
     lines: z.array(purchaseInvoiceLineInputSchema).min(1).max(500),
   })
@@ -116,9 +117,19 @@ export const updateBodySchema = z
     supplierInvoiceNo: z.string().trim().min(1).max(60).nullable().optional(),
     invoiceDate: businessDateSchema.optional(),
     dueDate: businessDateSchema.nullable().optional(),
-    currency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
-    fxRate: z.string().regex(/^\d{1,10}(\.\d{1,6})?$/).optional(),
-    taxAmount: z.string().regex(/^\d{1,15}(\.\d{1,2})?$/).optional(),
+    currency: z
+      .string()
+      .trim()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
+    fxRate: z
+      .string()
+      .regex(/^\d{1,10}(\.\d{1,6})?$/)
+      .optional(),
+    taxAmount: z
+      .string()
+      .regex(/^\d{1,15}(\.\d{1,2})?$/)
+      .optional(),
     note: z.string().trim().max(4_000).nullable().optional(),
     lines: z.array(purchaseInvoiceLineInputSchema).min(1).max(500).optional(),
   })
@@ -191,7 +202,7 @@ export class PurchaseInvoicesController {
       'with libs/money (lineTotal, total, totalBase, unitCostBase).',
   })
   @ApiBody({
-    schema: { type: 'object' },
+    schema: zodBodySchema(createBodySchema),
     examples: { invoice: { summary: 'Ten units at 100 USD', value: INVOICE_EXAMPLE } },
   })
   @ApiResponse({ status: 201, description: 'The draft' })
@@ -217,6 +228,7 @@ export class PurchaseInvoicesController {
     return { invoice: response.invoice };
   }
 
+  @ApiBody({ schema: zodBodySchema(updateBodySchema) })
   @Patch(':invoiceId')
   @RequirePermissions('procurement:write')
   @ApiOperation({ summary: 'Edit a DRAFT (versioned)' })
@@ -252,7 +264,11 @@ export class PurchaseInvoicesController {
   })
   async confirm(
     @Param('invoiceId', new ZodValidationPipe(invoiceId)) invoiceId: string,
-    @Body(new ZodValidationPipe(z.object({ expectedVersion: z.number().int().min(1).optional() }).strict()))
+    @Body(
+      new ZodValidationPipe(
+        z.object({ expectedVersion: z.number().int().min(1).optional() }).strict(),
+      ),
+    )
     body: { expectedVersion?: number },
     @CurrentUser() claims: AccessTokenClaims | undefined,
   ): Promise<{ invoice: PurchaseInvoiceSnapshot }> {
@@ -282,7 +298,11 @@ export class PurchaseInvoicesController {
   })
   async cancel(
     @Param('invoiceId', new ZodValidationPipe(invoiceId)) invoiceId: string,
-    @Body(new ZodValidationPipe(z.object({ reason: z.string().trim().min(1).max(2_000).optional() }).strict()))
+    @Body(
+      new ZodValidationPipe(
+        z.object({ reason: z.string().trim().min(1).max(2_000).optional() }).strict(),
+      ),
+    )
     body: { reason?: string },
     @CurrentUser() claims: AccessTokenClaims | undefined,
   ): Promise<{ invoice: PurchaseInvoiceSnapshot }> {

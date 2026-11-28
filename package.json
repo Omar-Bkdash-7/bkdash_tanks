@@ -21,6 +21,8 @@
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
+    "openapi:generate": "OPENAPI_OUT=docs/openapi/openapi.json vitest run --config ./vitest.config.e2e.ts apps/gateway/test/openapi.generate.e2e-spec.ts",
+    "openapi:check": "npm run openapi:generate && git diff --exit-code -- docs/openapi/openapi.json",
     "infra:up": "cd deploy/compose && docker compose up -d",
     "infra:down": "cd deploy/compose && docker compose down",
     "infra:reset": "cd deploy/compose && docker compose down -v && docker compose up -d",
