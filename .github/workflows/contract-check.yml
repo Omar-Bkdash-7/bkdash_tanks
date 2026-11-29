@@ -18,7 +18,9 @@ on:
   pull_request:
     paths:
       - "docs/openapi/openapi.json"
+      - "docs/openapi/error-codes.json"
       - "docs/api/openapi.md"
+      - "libs/common/src/errors/**"
       - "apps/gateway/**"
       - "libs/contracts/**"
       - "scripts/contract-diff.mjs"
@@ -78,6 +80,15 @@ jobs:
             exit 1
           fi
           echo "OK: the committed contract matches the gateway routes."
+
+      - name: Fail when the committed error catalog is stale
+        run: |
+          npm run errors:generate
+          if ! git diff --exit-code -- docs/openapi/error-codes.json; then
+            echo "::error::docs/openapi/error-codes.json is stale. Run \`npm run errors:generate\` and commit the result."
+            exit 1
+          fi
+          echo "OK: the committed error catalog matches the gateway's catalog."
 
       - name: Check the contract drift against the base
         if: env.CONTRACT_BASE_DOES_NOT_EXIST != '1'

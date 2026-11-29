@@ -308,6 +308,78 @@ export function collectRouteSchemas(sourceDir) {
   return map;
 }
 
+/**
+ * `@Public` / `@Roles` / `@RequirePermissions` on one class or method.
+ *
+ * The arguments are read as string literals: the decorators are typed with the
+ * `Permission` union from `@bkdash/common`, so every call site passes one.
+ */
+function authOf(node) {
+  const decorators = ts.canHaveDecorators(node) ? (ts.getDecorators(node) ?? []) : [];
+  let isPublic = false;
+  const permissions = [];
+  const roles = [];
+  for (const decorator of decorators) {
+    const call = decorator.expression;
+    const args =
+      ts.isCallExpression(call) && call.arguments.every((arg) => ts.isStringLiteral(arg))
+        ? call.arguments.map((arg) => arg.text)
+        : [];
+    switch (decoratorName(decorator)) {
+      case 'Public':
+        isPublic = true;
+        break;
+      case 'RequirePermissions':
+        permissions.push(...args);
+        break;
+      case 'Roles':
+        roles.push(...args);
+        break;
+      default:
+        break;
+    }
+  }
+  return { isPublic, permissions, roles };
+}
+
+/**
+ * The security metadata of every route, keyed by the Swagger `operationId`
+ * (`ClassName_method`). `openapi.generate.e2e-spec.ts` attaches it as
+ * `x-permission` / `x-roles` and clears `security` for a public route, so the
+ * published contract states exactly what the guards enforce (P0.1) instead of
+ * a hand-kept copy.
+ *
+ * EVERY route is reported (unlike {@link collectRouteSchemas}, which skips a
+ * route without a derivable model): an operation without x-permission would be
+ * indistinguishable from one that forgot it.
+ *
+ * @param {string} sourceDir absolute path of apps/gateway/src
+ * @returns {Map<string, {public: boolean, permissions: string[], roles: string[]}>}
+ */
+export function collectRouteMeta(sourceDir) {
+  const map = new Map();
+  for (const file of walk(sourceDir)) {
+    const text = readFileSync(file, 'utf8');
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    for (const statement of source.statements) {
+      if (!ts.isClassDeclaration(statement) || statement.name === undefined) continue;
+      const className = statement.name.text;
+      const classAuth = authOf(statement);
+      for (const member of statement.members) {
+        if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name)) continue;
+        if (httpVerbs(member).length !== 1) continue;
+        const methodAuth = authOf(member);
+        map.set(`${className}_${member.name.text}`, {
+          public: classAuth.isPublic || methodAuth.isPublic,
+          permissions: [...new Set([...classAuth.permissions, ...methodAuth.permissions])],
+          roles: [...new Set([...classAuth.roles, ...methodAuth.roles])],
+        });
+      }
+    }
+  }
+  return map;
+}
+
 /** The full report (mapped and skipped), for maintenance and diagnostics. */
 export function reportRouteSchemas(sourceDir) {
   const rows = [];

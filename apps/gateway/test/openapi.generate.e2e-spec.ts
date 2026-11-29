@@ -20,13 +20,14 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import * as contracts from '@bkdash/contracts';
 import { createLogger, type AppConfig } from '@bkdash/common';
-import { collectRouteSchemas } from '../../../scripts/openapi-route-schemas.mjs';
+import { collectRouteMeta, collectRouteSchemas } from '../../../scripts/openapi-route-schemas.mjs';
 import { AppModule } from '../src/app.module.js';
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
 import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { buildOpenApiDocument, configureGatewayApp } from '../src/gateway.setup.js';
 import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
 import type { INestApplication } from '@nestjs/common';
+import type { OperationObject } from '@nestjs/swagger';
 
 const OUTPUT = process.env['OPENAPI_OUT'];
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -263,6 +264,49 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     const routeSchemas = collectRouteSchemas(
       resolve(REPO_ROOT, 'apps/gateway/src'),
     ) as RouteSchemas;
+
+    // Security metadata (P0.1): `x-permission` (and `x-roles` when a route
+    // narrows by role) come from the gateway's OWN decorators, so the published
+    // contract cannot drift from what the guards enforce. A public route loses
+    // its inherited `security`, which is what tells the client "no token".
+    const routeMeta = collectRouteMeta(resolve(REPO_ROOT, 'apps/gateway/src'));
+    const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
+    let operationsSeen = 0;
+    let securityDeclared = 0;
+    let failuresDeclared = 0;
+
+    for (const item of Object.values(document.paths)) {
+      for (const method of METHODS) {
+        const operation = item[method];
+        if (operation === undefined) continue;
+        operationsSeen += 1;
+        const target = operation as OperationObject & Record<string, unknown>;
+        const meta = routeMeta.get(target.operationId ?? '') ?? {
+          public: false,
+          permissions: [],
+          roles: [],
+        };
+        target['x-permission'] = meta.permissions;
+        if (meta.roles.length > 0) target['x-roles'] = meta.roles;
+        if (meta.public) target.security = [];
+        if (Array.isArray(target['x-permission'])) securityDeclared += 1;
+
+        const responses = operation.responses;
+        if (
+          responses['400'] !== undefined &&
+          responses['429'] !== undefined &&
+          responses['500'] !== undefined &&
+          responses['503'] !== undefined
+        ) {
+          failuresDeclared += 1;
+        }
+      }
+    }
+    console.log(
+      `security metadata: ${securityDeclared}/${operationsSeen} operations declare x-permission; ` +
+        `${failuresDeclared}/${operationsSeen} document the failure envelope`,
+    );
+
     let documented = 0;
     let bodiesDocumented = 0;
     const skipped: string[] = [];
@@ -358,6 +402,13 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     // generated Dart client cannot call. Document it instead of shipping it.
     expect(skipped, 'every operation needs a response model').toEqual([]);
     expect(skippedBodies, 'every body needs a request model').toEqual([]);
+    expect(securityDeclared, 'every operation declares x-permission').toBe(operationsSeen);
+    expect(failuresDeclared, 'every operation documents 400/429/500/503').toBe(operationsSeen);
+    expect(document.servers?.length, 'the document names its deployment').toBeGreaterThan(0);
+    expect(
+      document.components?.schemas?.['ErrorEnvelope'],
+      'the shared error envelope is one component schema',
+    ).toBeDefined();
     const operationCount = Object.values(document.paths).reduce(
       (total, item) => total + Object.keys(item).length,
       0,

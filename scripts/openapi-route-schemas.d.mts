@@ -21,5 +21,18 @@ export function collectRouteSchemas(
   sourceDir: string,
 ): Map<string, { schema?: string; returned: ReturnedShape | null; body?: string }>;
 
+/** The security metadata of one route, from its decorators. */
+export interface RouteMeta {
+  readonly public: boolean;
+  readonly permissions: string[];
+  readonly roles: string[];
+}
+
+/**
+ * operationId (`ClassName_method`) → what the guards enforce, for every route
+ * (including the ones without a derivable model).
+ */
+export function collectRouteMeta(sourceDir: string): Map<string, RouteMeta>;
+
 /** Every route with its mapping, or the reason it was skipped. */
 export function reportRouteSchemas(sourceDir: string): RouteSchemaRow[];

@@ -1,0 +1,120 @@
+import { Controller, Get, Inject } from '@nestjs/common';
+import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { z } from 'zod';
+import { CONFIG, type AppConfig } from '@bkdash/common';
+import { ORDER_STATE_MATRIX } from '@bkdash/contracts';
+import { Public } from '../auth/public.decorator.js';
+import { CONTRACT_VERSION } from '../gateway.setup.js';
+import { zodBodySchema } from '../http/api-schema.js';
+import { GATEWAY_ACCESS_TOKEN_TTL } from '../tokens.js';
+
+/**
+ * The bootstrap configuration a client reads before it can render a screen
+ * (M7.9, the Flutter contract gap): which currencies this deployment uses,
+ * the factory calendar, and the fixed representation limits of the contract.
+ *
+ * It is `@Public`: an app needs it before the first login, and it contains no
+ * customer data and no secret. Everything it returns is already part of the
+ * `/v1` contract — this route just names it once, so a client never hardcodes
+ * the deployment's currency pair or time zone.
+ */
+const bootstrapConfigSchema = z
+  .object({
+    apiVersion: z.literal('v1'),
+    contractVersion: z.string(),
+    baseCurrency: z.string().length(3),
+    secondaryCurrency: z.string().length(3),
+    /** The only currencies a sales document may use, base first. */
+    currencies: z.array(z.string().length(3)).length(2),
+    factoryTimezone: z.string(),
+    money: z
+      .object({
+        amountDecimals: z.literal(2),
+        priceDecimals: z.literal(6),
+        quantityDecimals: z.literal(3),
+      })
+      .strict(),
+    pagination: z
+      .object({
+        defaultLimit: z.literal(50),
+        maxLimit: z.literal(200),
+      })
+      .strict(),
+    auth: z
+      .object({
+        accessTokenTtlSeconds: z.int().positive(),
+      })
+      .strict(),
+    /**
+     * The order state matrix (ADR-084): the transitions each audience may
+     * perform from each status. The app renders the customer's buttons from
+     * `customer` instead of hardcoding a copy that drifts from the guards.
+     */
+    orderStates: z.record(
+      z.string(),
+      z
+        .object({
+          customer: z.array(z.enum(['confirm', 'cancel', 'reject'])),
+          staff: z.array(z.enum(['confirm', 'cancel', 'reject'])),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+
+export type BootstrapConfig = z.infer<typeof bootstrapConfigSchema>;
+
+/** The matrix as the wire type: mutable copies of the contract's readonly rows. */
+const ORDER_STATES: BootstrapConfig['orderStates'] = Object.fromEntries(
+  Object.entries(ORDER_STATE_MATRIX).map(([status, rule]) => [
+    status,
+    { customer: [...rule.customer], staff: [...rule.staff] },
+  ]),
+);
+
+@ApiTags('config')
+@Controller('config')
+export class ConfigController {
+  constructor(
+    @Inject(CONFIG) private readonly config: AppConfig,
+    @Inject(GATEWAY_ACCESS_TOKEN_TTL) private readonly accessTokenTtlSeconds: number,
+  ) {}
+
+  @Public()
+  @Get()
+  @ApiOperation({
+    summary: 'The deployment bootstrap configuration',
+    description:
+      'Public: the currency pair, the factory time zone and the fixed money and ' +
+      'pagination limits of this `/v1` deployment. Read it once at startup and ' +
+      'cache it; it changes only with a deployment.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The deployment configuration',
+    schema: zodBodySchema(bootstrapConfigSchema),
+  })
+  get(): BootstrapConfig {
+    return {
+      apiVersion: 'v1',
+      contractVersion: CONTRACT_VERSION,
+      baseCurrency: this.config.baseCurrency,
+      secondaryCurrency: this.config.secondaryCurrency,
+      currencies: [this.config.baseCurrency, this.config.secondaryCurrency],
+      factoryTimezone: this.config.factoryTimezone,
+      money: {
+        amountDecimals: 2,
+        priceDecimals: 6,
+        quantityDecimals: 3,
+      },
+      pagination: {
+        defaultLimit: 50,
+        maxLimit: 200,
+      },
+      auth: {
+        accessTokenTtlSeconds: this.accessTokenTtlSeconds,
+      },
+      orderStates: ORDER_STATES,
+    };
+  }
+}

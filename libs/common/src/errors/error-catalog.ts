@@ -165,6 +165,11 @@ export const ERROR_CATALOG = {
     en: 'Payroll period not found',
     ar: 'فترة الرواتب غير موجودة',
   },
+  unknown_customer: {
+    status: 404,
+    en: 'Unknown customer',
+    ar: 'عميل غير معروف',
+  },
 
   // --- Conflict (409): the request clashes with the stored state ----------
   duplicate_sku: {
@@ -332,6 +337,32 @@ export const ERROR_CATALOG = {
     en: 'The payroll period is not approved',
     ar: 'فترة الرواتب غير معتمدة',
   },
+  // --- Orders (M7.9): the state matrix's own refusals ---------------------
+  customer_inactive: {
+    status: 409,
+    en: 'The customer account is not active',
+    ar: 'حساب العميل غير نشط',
+  },
+  not_confirmable: {
+    status: 409,
+    en: 'The order is not in a state that can be confirmed',
+    ar: 'الطلب ليس في حالة تسمح بالتأكيد',
+  },
+  not_cancellable: {
+    status: 409,
+    en: 'The order is not in a state that can be cancelled',
+    ar: 'الطلب ليس في حالة تسمح بالإلغاء',
+  },
+  not_rejectable: {
+    status: 409,
+    en: 'The order is not in a state that can be rejected',
+    ar: 'الطلب ليس في حالة تسمح بالرفض',
+  },
+  empty_order: {
+    status: 409,
+    en: 'The order has no lines',
+    ar: 'الطلب بلا أسطر',
+  },
 
   // --- Business refusals (422): well-formed, not acceptable ---------------
   unknown_unit: {
@@ -348,6 +379,21 @@ export const ERROR_CATALOG = {
     status: 422,
     en: 'Unknown item',
     ar: 'صنف غير معروف',
+  },
+  archived_item: {
+    status: 422,
+    en: 'The item is archived',
+    ar: 'الصنف مؤرشف',
+  },
+  unsupported_currency: {
+    status: 422,
+    en: 'The currency is not supported by this deployment',
+    ar: 'العملة غير مدعومة في هذا النشر',
+  },
+  no_price: {
+    status: 422,
+    en: 'No price applies to this item for this customer',
+    ar: 'لا يوجد سعر ينطبق على هذا الصنف لهذا العميل',
   },
   unknown_worker: {
     status: 422,

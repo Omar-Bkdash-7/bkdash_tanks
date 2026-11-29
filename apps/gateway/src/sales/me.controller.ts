@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
@@ -13,6 +14,7 @@ import {
 import {
   ApiBearerAuth,
   ApiBody,
+  ApiHeader,
   ApiOperation,
   ApiParam,
   ApiQuery,
@@ -25,6 +27,7 @@ import {
   SALES_CATALOG_ITEMS_RPC,
   SALES_CUSTOMERS_ME_RPC,
   SALES_CUSTOMERS_STATEMENT_RPC,
+  SALES_ORDERS_CANCEL_RPC,
   SALES_ORDERS_CREATE_RPC,
   SALES_ORDERS_GET_RPC,
   SALES_ORDERS_LIST_RPC,
@@ -35,6 +38,9 @@ import {
   catalogItemsResponseSchema,
   customerMeMessageSchema,
   customerMeResponseSchema,
+  customerSnapshotSchema,
+  orderCancelMessageSchema,
+  orderCancelResponseSchema,
   orderCreateMessageSchema,
   orderCreateResponseSchema,
   orderGetMessageSchema,
@@ -54,6 +60,8 @@ import {
   type CustomerMeMessage,
   type CustomerMeResponse,
   type CustomerSnapshot,
+  type OrderCancelMessage,
+  type OrderCancelResponse,
   type OrderCreateMessage,
   type OrderCreateResponse,
   type OrderGetMessage,
@@ -72,6 +80,7 @@ import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
+import { optionalKey, requiredKey } from '../http/idempotency-key.js';
 import { statementQuerySchema } from './customers.controller.js';
 
 /**
@@ -115,6 +124,42 @@ export const meOrdersQuerySchema = z
   })
   .strict();
 
+/** The body of a customer cancellation: a reason is optional, nothing else. */
+const customerCancelBodySchema = z
+  .object({ reason: z.string().trim().min(1).max(500).optional() })
+  .strict();
+
+/**
+ * The profile the app reads once, right after login (P0.5): the verified
+ * token claims, plus the sales customer linked to the token's user. It is the
+ * ONE place a client learns who it is; `/v1/auth/me` stays the raw claims.
+ */
+const meProfileResponseSchema = z
+  .object({
+    user: z
+      .object({
+        userId: z.uuid(),
+        role: z.enum(['ADMIN', 'STAFF', 'CUSTOMER']),
+        permissions: z.array(z.string()),
+      })
+      .strict(),
+    /** `null` = no customer is linked yet; the `/me/*` routes answer 404. */
+    customer: customerSnapshotSchema.nullable(),
+  })
+  .strict();
+
+interface MeProfile {
+  user: {
+    userId: string;
+    role: AccessTokenClaims['role'];
+    permissions: string[];
+  };
+  customer: CustomerSnapshot | null;
+}
+
+const KEY_DESCRIPTION =
+  'Same key + same body replays the first answer; a different body with the same key is 409 key_conflict.';
+
 /**
  * The catalog the gateway composes: sales' priced rows joined with
  * inventory's availability (ADR-057). The contract schema deliberately has no
@@ -139,10 +184,12 @@ const catalogResponseSchema = z
   })
   .strict();
 
+// The key travels in the header (`Idempotency-Key`), never in the body.
 const createOrderBodySchema = orderCreateMessageSchema.omit({
   actor: true,
   source: true,
   customerId: true,
+  idempotencyKey: true,
 });
 
 const ORDER_EXAMPLE = {
@@ -157,8 +204,14 @@ const ORDER_EXAMPLE = {
 export class MeController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
 
-  /** The customer behind the token; `not_found` when none is linked (M4.3). */
-  private async account(claims: AccessTokenClaims | undefined): Promise<CustomerSnapshot> {
+  /**
+   * The customer profile behind the token, or `null` when the user has none
+   * linked yet. Only `GET /me` answers with the null (it is a legitimate
+   * state); every other route needs a customer to scope to.
+   */
+  private async accountOrNull(
+    claims: AccessTokenClaims | undefined,
+  ): Promise<CustomerSnapshot | null> {
     if (claims === undefined) {
       throw new UnauthorizedException({
         code: 'customer_required',
@@ -172,10 +225,53 @@ export class MeController {
       payload,
       response: customerMeResponseSchema,
     });
-    if (!response.ok) {
+    return response.ok ? response.customer : null;
+  }
+
+  /** The customer behind the token; `not_found` when none is linked (M4.3). */
+  private async account(claims: AccessTokenClaims | undefined): Promise<CustomerSnapshot> {
+    const customer = await this.accountOrNull(claims);
+    if (customer === null) {
       throwRefusal('not_found', 'no customer account is linked to this user');
     }
-    return response.customer;
+    return customer;
+  }
+
+  @Get()
+  @ApiOperation({
+    summary: 'Who am I: the verified user and the customer linked to them',
+    description:
+      'The one call to make after login. `user` is the token’s verified claims ' +
+      '(no database read); `customer` is the sales record linked to that user, ' +
+      'or `null` when none is linked — in which case `/me/catalog`, ' +
+      '`/me/orders` and `/me/statement` answer `404 not_found` until an admin ' +
+      'links the account. No permission is required beyond being signed in.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The profile: { user, customer } with customer nullable',
+    schema: zodBodySchema(meProfileResponseSchema),
+  })
+  @ApiResponse({ status: 401, description: 'Missing, invalid or revoked access token' })
+  @ApiResponse({ status: 502, description: 'The sales service did not answer' })
+  async me(
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+  ): Promise<MeProfile> {
+    if (claims === undefined) {
+      throw new UnauthorizedException({
+        code: 'missing_token',
+        message: 'Missing bearer token',
+      });
+    }
+    const customer = await this.accountOrNull(claims);
+    return {
+      user: {
+        userId: claims.sub,
+        role: claims.role,
+        permissions: claims.permissions,
+      },
+      customer,
+    };
   }
 
   /**
@@ -339,11 +435,22 @@ export class MeController {
 
   @Get('orders')
   @ApiOperation({
-    summary: "This customer's orders",
-    description: 'Always scoped to the session’s customer, never to a query.',
+    summary: "This customer's orders, newest first, paginated",
+    description:
+      'Always scoped to the session’s customer, never to a query parameter. ' +
+      'The page is `{ orders, total, limit, offset }`: `total` counts every ' +
+      'matching order BEFORE pagination, so `offset + orders.length < total` ' +
+      'means another page exists. The customer’s own action per status is ' +
+      '`cancel` while DRAFT, REQUESTED or CONFIRMED (the full matrix is ' +
+      '`orderStates` in `GET /v1/config`); every other status is terminal.',
   })
-  @ApiQuery({ name: 'status', required: false })
-  @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({
+    name: 'status',
+    required: false,
+    enum: orderStatusSchema.options,
+    description: 'Only orders in this status.',
+  })
+  @ApiQuery({ name: 'search', required: false, description: 'Matches the order number or the customer note.' })
   @ApiQuery({
     name: 'limit',
     required: false,
@@ -366,12 +473,21 @@ export class MeController {
       ...query,
       customerId: customer.customerId,
     };
-    return this.rpc.call<OrdersListResponse>({
+    const page = await this.rpc.call<OrdersListResponse>({
       queue: SALES_ORDERS_LIST_RPC,
       request: ordersListMessageSchema,
       payload,
       response: ordersListResponseSchema,
     });
+    // The HTTP body is the page WITHOUT the RPC's `ok` discriminator: the
+    // documented (and generated) model has no such field, so the wire must not
+    // carry it. Returning the reply directly would leak `ok: true`.
+    return {
+      orders: page.orders,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+    };
   }
 
   @Post('orders')
@@ -386,14 +502,28 @@ export class MeController {
     schema: zodBodySchema(createOrderBodySchema),
     examples: { pickup: { summary: 'Three cartons', value: ORDER_EXAMPLE } },
   })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description:
+      'Strongly recommended, and the app should always send one: the same key ' +
+      'replays the first order instead of placing a second one when a submit ' +
+      'is retried (offline retry, double tap). Optional so a client that omits ' +
+      'it keeps working; ' +
+      KEY_DESCRIPTION,
+    schema: { type: 'string', example: 'order-submit-018f0000-c1' },
+  })
   @ApiResponse({ status: 201, description: 'The REQUESTED order' })
   @ApiResponse({ status: 403, description: 'A manual price without its claim' })
   @ApiResponse({ status: 422, description: 'Unknown item, no price or bad money' })
+  @ApiResponse({ status: 409, description: 'key_conflict or request_in_progress' })
   async createOrder(
     @Body(new ZodValidationPipe(createOrderBodySchema))
     body: z.infer<typeof createOrderBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ order: OrderSnapshot }> {
+    const key = optionalKey(idempotencyKey);
     const customer = await this.account(claims);
     if (body.lines.some((line) => line.unitPrice !== undefined)) {
       assertClaim(claims, 'sales:override-price', 'a manual line price');
@@ -403,12 +533,62 @@ export class MeController {
       source: 'CUSTOMER_APP',
       customerId: customer.customerId,
       actor: actorOf(claims),
+      ...(key === undefined ? {} : { idempotencyKey: key }),
     };
     const response = await this.rpc.call<OrderCreateResponse>({
       queue: SALES_ORDERS_CREATE_RPC,
       request: orderCreateMessageSchema,
       payload,
       response: orderCreateResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return { order: response.order };
+  }
+
+  @Post('orders/:orderId/cancel')
+  @HttpCode(HttpStatus.OK)
+  @ApiParam({ name: 'orderId', format: 'uuid' })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: true,
+    description: KEY_DESCRIPTION,
+    schema: { type: 'string', example: 'order-cancel-018f0000-c1' },
+  })
+  @ApiOperation({
+    summary: 'Cancel one of this customer’s orders',
+    description:
+      'Allowed while the order is DRAFT, REQUESTED or CONFIRMED; anything ' +
+      'later is `409 not_cancellable` (an invoiced order is unwound by a ' +
+      'return, not a cancellation). Another customer’s order id is `404`, ' +
+      'never `403`: the scope is `not_found`. Idempotent on the key.',
+  })
+  @ApiBody({ schema: zodBodySchema(customerCancelBodySchema) })
+  @ApiResponse({ status: 200, description: 'The CANCELLED order' })
+  @ApiResponse({ status: 400, description: 'A missing or malformed Idempotency-Key' })
+  @ApiResponse({ status: 404, description: 'not_found (or not this customer’s order)' })
+  @ApiResponse({ status: 409, description: 'not_cancellable, key_conflict or request_in_progress' })
+  async cancelOrder(
+    @Param('orderId', new ZodValidationPipe(orderIdSchema)) orderId: string,
+    @Body(new ZodValidationPipe(customerCancelBodySchema))
+    body: z.infer<typeof customerCancelBodySchema>,
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ): Promise<{ order: OrderSnapshot }> {
+    const customer = await this.account(claims);
+    const payload: OrderCancelMessage = {
+      orderId,
+      customerId: customer.customerId,
+      ...(body.reason === undefined ? {} : { reason: body.reason }),
+      idempotencyKey: requiredKey(idempotencyKey),
+      actor: actorOf(claims),
+    };
+    const response = await this.rpc.call<OrderCancelResponse>({
+      queue: SALES_ORDERS_CANCEL_RPC,
+      request: orderCancelMessageSchema,
+      payload,
+      response: orderCancelResponseSchema,
     });
     if (!response.ok) {
       throwRefusal(response.reason);
@@ -468,7 +648,7 @@ export class MeController {
     @Query(new ZodValidationPipe(statementQuerySchema))
     query: z.infer<typeof statementQuerySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
-  ): Promise<SalesStatementResponse & { ok: true }> {
+  ): Promise<Omit<Extract<SalesStatementResponse, { ok: true }>, 'ok'>> {
     const customer = await this.account(claims);
     const payload: SalesStatementMessage = {
       ...query,
@@ -483,6 +663,9 @@ export class MeController {
     if (!response.ok) {
       throwRefusal(response.reason);
     }
-    return response;
+    // The HTTP body carries no RPC `ok` discriminator, exactly like
+    // `/me/orders`: the documented model has no such field.
+    const { ok: _ok, ...statement } = response;
+    return statement;
   }
 }

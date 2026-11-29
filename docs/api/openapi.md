@@ -15,6 +15,29 @@ This document describes the conventions every route follows: how pagination,
 sorting and filtering work, the shared error envelope, the error-code catalog,
 the money representation, and the versioning and deprecation policy.
 
+## Start here (the app's first three calls)
+
+1. `GET /v1/config` — **public, no token**. The deployment's bootstrap facts:
+   base and secondary currency, the factory time zone, the money and pagination
+   limits, the access-token lifetime, and `orderStates` (the order state
+   matrix, below). Read it once at startup and cache it; it changes only with
+   a deployment.
+2. `POST /v1/auth/otp/request` then `POST /v1/auth/otp/verify` — the login. The
+   verify answer is the token pair.
+3. `GET /v1/me` — who the token belongs to: `{ user, customer }`. `customer`
+   is `null` when no sales account is linked to the user yet; every `/v1/me/*`
+   route then answers `404 not_found` until an admin links one. Show that as
+   "account not linked yet", not as a crash.
+
+`GET /v1/auth/me` still exists and answers the raw token claims (no database
+read). `GET /v1/me` is the one to use for the profile.
+
+> **The contract file is `docs/openapi/openapi.json`.** If the mobile repo has
+> a `03-api-contract.md` (or any other contract note), point it at this file —
+> and at `docs/openapi/error-codes.json` for the machine-readable code list —
+> instead of restating routes and shapes by hand. Restating them is how the
+> copies drift.
+
 ## Scope
 
 `/v1` is the only public REST entry of bkdash. It is served by the gateway
@@ -31,6 +54,44 @@ this document. The probes (`/health/live`, `/health/ready`), `/metrics` and the
 bare root are infrastructure, not contract, and are excluded from
 `openapi.json`.
 
+## Base URLs (`servers`)
+
+`openapi.json` names the origin that generated it in `servers`:
+
+```json
+"servers": [{ "url": "https://api.example.com", "description": "..." }]
+```
+
+- The URL is the **origin only**; every path in the document already carries
+  `/v1`, so a client appends the path to the server, not `/v1` + path.
+- It is set by `GATEWAY_PUBLIC_URL` when the file is generated. A local
+  generation without that variable documents `http://localhost:3000`.
+- Environment selection is a client configuration concern: a staging build
+  points its base URL at the staging origin, which is expected to serve the
+  same frozen contract. The contract does not branch per environment.
+
+## Permissions (`x-permission`)
+
+Every operation declares `x-permission`, the permission strings the caller's
+`permissions` claim must ALL contain:
+
+```json
+"/v1/customers": { "get": { "x-permission": ["sales:read"] } }
+```
+
+- `[]` means "no permission beyond being signed in" — the `/v1/me/*` and
+  `/v1/auth/me` routes, whose scope comes from the token's own customer, not
+  from a claim.
+- A public operation also has `"security": []` (no token at all):
+  `/v1/config`, `/v1/auth/register`, `/v1/auth/otp/*`, `/v1/auth/refresh`,
+  `/v1/auth/logout`.
+- Where a route narrows the CALLER further (a manual price, a credit-limit
+  override), that narrower claim is checked at the edge and answers `403`
+  even though the route's own `x-permission` may be sufficient. Those claims
+  are named in the operation description.
+- `x-permission` is generated from the gateway's own `@RequirePermissions`
+  decorators, so it cannot drift from what the guards enforce.
+
 ## Conventions
 
 ### Paths
@@ -43,10 +104,10 @@ bare root are infrastructure, not contract, and are excluded from
   `/accounts`, `/exchange-rates`, `/expense-categories`, `/expenses`,
   `/transfers`, `/reports`, `/dashboard`, `/me`, `/auth/*`, `/users/*`.
 - A single resource is addressed by its id, e.g. `GET /customers/{customerId}`.
-- Idempotent state transitions — `POST /invoices/{invoiceId}/confirm`,
-  `POST /invoices/{invoiceId}/cancel` — require an `Idempotency-Key` header
-  (at least 8 characters). Same key + same body returns the first answer; a
-  different body with the same key returns `409` `key_conflict`.
+- Writes that create or transition a document take an `Idempotency-Key`
+  header (8–100 characters). Required on a state transition, optional (but
+  recommended) on `POST /v1/me/orders` so the live contract keeps working for
+  a client that does not send one — see [Idempotency-Key](#idempotency-key).
 
 ### Request and response bodies
 
@@ -167,6 +228,58 @@ Examples of real filter shapes:
 - `GET /invoices?customerId=...&status=CONFIRMED&paymentStatus=PARTIAL&limit=50&offset=0`
 - `GET /customers/{customerId}/statement?currency=SYP&from=2026-01-01&to=2026-04-30&format=JSON`
 
+## The order state matrix
+
+An order moves through these statuses. The matrix is served in `GET /v1/config`
+as `orderStates` (the same object as `ORDER_STATE_MATRIX` in
+`libs/contracts/src/sales.ts`), so the app renders exactly the buttons the
+backend will accept instead of hardcoding a copy:
+
+| status | customer (`/v1/me/orders`) | staff (`/v1/orders`) |
+|---|---|---|
+| `DRAFT` | — | `confirm`, `cancel` |
+| `REQUESTED` | `cancel` | `confirm`, `cancel`, `reject` |
+| `CONFIRMED` | `cancel` | `cancel` |
+| `PARTIALLY_INVOICED` | — | — |
+| `INVOICED` | — | — |
+| `CANCELLED` | — (terminal) | — (terminal) |
+| `REJECTED` | — (terminal) | — (terminal) |
+
+- a customer order is created `REQUESTED` (never `DRAFT`); a staff order is
+  created `DRAFT`;
+- a transition the matrix does not list is refused `409` with the operation's
+  own code — `not_confirmable`, `not_cancellable`, `not_rejectable` — never a
+  silent no-op;
+- `CONFIRMED` can still be cancelled by the customer; once invoiced, an order
+  is unwound by a RETURN, not a cancellation (`returns_exist` / `not_cancellable`);
+- an order id that belongs to someone else is `404`, never `403`: the scope is
+  `not_found`, so the answer leaks nothing about who owns it.
+
+## Idempotency-Key
+
+| operation | header |
+|---|---|
+| `POST /v1/me/orders/{orderId}/cancel` | required |
+| `POST /v1/invoices/{invoiceId}/confirm`, `/cancel` | required |
+| `POST /v1/payments`, `/v1/payments/cash-sales`, `/v1/returns` | required |
+| `POST /v1/me/orders` (place an order) | optional — the app should always send one |
+| `POST /v1/orders` and its `/confirm`, `/cancel`, `/reject` | optional — send one |
+
+- 8 to 100 characters, unique per user intent. A UUID or
+  `<action>-<documentId>-<attempt>` both work; do not reuse a key for a
+  different body.
+- same key + same body → the first answer is replayed (`200`/`201`, no second
+  document, no second event);
+- same key + different body → `409 key_conflict`;
+- same key while the first request is still running → `409
+  request_in_progress`; retry the SAME key after a short pause;
+- a refused request (a `4xx` business refusal) releases the key, so the same
+  key may be retried after the client fixes the data;
+- why `POST /v1/me/orders` is optional rather than required: adding a REQUIRED
+  header to an operation that is already published is a breaking change to
+  `/v1`. The service honours the key when it is present, and the app should
+  send one on every submit — that is what makes a retried submit safe.
+
 ## Error envelope
 
 Every error response uses the same shape (the gateway's global
@@ -262,6 +375,7 @@ wire, the reference Arabic translation for the app, and the situation.
 | `worker_not_found` | 404 | Worker not found | العامل غير موجود | |
 | `user_not_found` | 404 | User not found | المستخدم غير موجود | Identity administration. |
 | `period_not_found` | 404 | Payroll period not found | فترة الرواتب غير موجودة | |
+| `unknown_customer` | 404 | Unknown customer | عميل غير معروف | An order or read naming a customer that does not exist. |
 
 ### Conflict (409)
 
@@ -300,6 +414,11 @@ wire, the reference Arabic translation for the app, and the situation.
 | `returns_exist` | 409 | Returns exist for this document | إرجاعات موجودة لهذا المستند | Prevents cancel of an invoice with returns. |
 | `not_calculated` | 409 | The payroll period has not been calculated | لم تُحسب فترة الرواتب بعد | |
 | `not_approved` | 409 | The payroll period is not approved | فترة الرواتب غير معتمدة | |
+| `customer_inactive` | 409 | The customer account is not active | حساب العميل غير نشط | Order create/confirm for a suspended customer. |
+| `not_confirmable` | 409 | The order is not in a state that can be confirmed | الطلب ليس في حالة تسمح بالتأكيد | See the order state matrix. |
+| `not_cancellable` | 409 | The order is not in a state that can be cancelled | الطلب ليس في حالة تسمح بالإلغاء | Invoiced orders are unwound by a return. |
+| `not_rejectable` | 409 | The order is not in a state that can be rejected | الطلب ليس في حالة تسمح بالرفض | Only a REQUESTED order. |
+| `empty_order` | 409 | The order has no lines | الطلب بلا أسطر | Confirm/cancel of an order with no lines. |
 
 ### Business refusal (422)
 
@@ -329,6 +448,9 @@ wire, the reference Arabic translation for the app, and the situation.
 | `missing_fx_rate` | 422 | An exchange rate is required | سعر الصرف مطلوب | |
 | `no_price_list` | 422 | No price list is assigned to the customer | لا توجد قائمة أسعار مخصّصة للعميل | Order/invoice creation. |
 | `base_currency` | 422 | The base currency has no exchange rate | العملة الأساسية ليس لها سعر صرف | `POST /exchange-rates` with the base currency. |
+| `archived_item` | 422 | The item is archived | الصنف مؤرشف | Order/invoice line naming an archived item. |
+| `unsupported_currency` | 422 | The currency is not supported by this deployment | العملة غير مدعومة في هذا النشر | Only `config.currencies` are accepted. |
+| `no_price` | 422 | No price applies to this item for this customer | لا يوجد سعر ينطبق على هذا الصنف لهذا العميل | No price-list tier and no manual price. |
 
 ### Infrastructure
 
@@ -337,10 +459,26 @@ wire, the reference Arabic translation for the app, and the situation.
 | `internal_error` | 500 | An internal error occurred | حدث خطأ داخلي | Retry once, then contact support. |
 | `service_unavailable` | 503 | A dependent service did not answer | خدمة معتمدة لم ترد | Retry with backoff; the gateway returns `503` for a dead broker. |
 
+### The catalog as data
+
+The same catalog is generated as JSON for the app:
+
+```bash
+npm run errors:generate   # writes docs/openapi/error-codes.json
+npm run errors:check      # fails when the committed file is stale
+```
+
+`docs/openapi/error-codes.json` maps each `code` to `{ status, en, ar }`, so
+the client can bundle one file and translate by code instead of parsing this
+table. It is generated from `libs/common/src/errors/error-catalog.ts`, and a
+unit test (`libs/common/src/errors/error-catalog.spec.ts`) fails when this
+table, the catalog and the JSON disagree — a code cannot be documented but
+unhandled, or handled but undocumented.
+
 Status and code are both stable. If a message needs to change wording, it must
 not change the `code` or the HTTP status, and it must keep the same semantic
 meaning. A new code must be added to this table **and** to
-`libs/common/src/errors/error-catalog.ts`.
+`libs/common/src/errors/error-catalog.ts`, then the JSON regenerated.
 
 ## Breaking changes
 
@@ -500,8 +638,8 @@ npm run openapi:check      # regenerate, then fail if the file changed
   schema it validates the service reply with. The request model is therefore
   exactly what the pipe parses (including `.omit({ actor: true })` masks and
   `.partial()` update bodies), and the response model is the reply schema minus
-  the `ok` discriminant. At the time of writing: **141 operations, 141 response
-  models, 64 request bodies** — every route that takes one.
+  the `ok` discriminant. At the time of writing: **144 operations, 144 response
+  models, 65 request bodies** — every route that takes one.
 - A body declared locally as `z.object({...})` has no contract export to
   derive; attach `@ApiBody({ schema: zodBodySchema(<that schema>) })` and the
   model is exact.
@@ -512,8 +650,15 @@ npm run openapi:check      # regenerate, then fail if the file changed
   generation log rather than silently missing.
 - A bare `{ type: 'object' }` produces an untyped Dart model; the spec guard
   fails on it.
+- `x-permission`, `x-roles`, `servers` and the standard error responses are
+  added by the generator, not by hand: `x-permission`/`x-roles` come from the
+  gateway's decorators (a static scan of the controllers), the rest from
+  `applyContractConventions` in `apps/gateway/src/gateway.setup.ts`.
+- `docs/openapi/error-codes.json` is generated too (`npm run errors:generate`),
+  from the error catalog.
 - The PR that changes the contract must include the regenerated
-  `docs/openapi/openapi.json`; the `Contract check` job fails otherwise.
+  `docs/openapi/openapi.json` (and `error-codes.json` when a code changed); the
+  `Contract check` job fails otherwise.
 - The job then diffs the PR's contract against the base commit. A
   non-breaking change passes; a breaking one must be reworked within `/v1`,
   or promoted to a new major contract version with a migration plan.

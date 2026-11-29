@@ -54,6 +54,7 @@ import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
+import { requiredKey } from '../http/idempotency-key.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
 
@@ -244,16 +245,9 @@ export class ReturnsController {
     @CurrentUser() claims: AccessTokenClaims | undefined,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ salesReturn: SalesReturnSnapshot }> {
-    const key = idempotencyKey?.trim();
-    if (key === undefined || key.length < 8) {
-      throwRefusal(
-        'invalid_key',
-        'an Idempotency-Key header of at least 8 characters is required',
-      );
-    }
     const payload: SalesReturnCreateMessage = {
       ...body,
-      idempotencyKey: key,
+      idempotencyKey: requiredKey(idempotencyKey),
       actor: actorOf(claims),
     };
     const response = await this.rpc.call<SalesReturnCreateResponse>({

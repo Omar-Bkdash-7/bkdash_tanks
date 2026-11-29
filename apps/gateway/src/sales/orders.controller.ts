@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
@@ -12,6 +13,7 @@ import {
 import {
   ApiBearerAuth,
   ApiBody,
+  ApiHeader,
   ApiOperation,
   ApiResponse,
   ApiTags,
@@ -63,6 +65,7 @@ import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
+import { optionalKey } from '../http/idempotency-key.js';
 
 /**
  * The order routes (M4.11, 08-sales.md and flow 1 of 13-flows.md):
@@ -88,18 +91,39 @@ export const ordersListQuerySchema = z
   })
   .strict();
 
+// `idempotencyKey` travels in the header, never in the body: the message
+// schema carries it so the RPC can hand it to the service, and the HTTP body
+// is everything BUT it.
 const createBodySchema = orderCreateMessageSchema.omit({
   actor: true,
   source: true,
+  idempotencyKey: true,
 });
+// `customerId` is the gateway's own hard scope for `/v1/me/orders`: staff may
+// not name it through the body, so it is masked out of this route too.
 const cancelBodySchema = orderCancelMessageSchema.omit({
   actor: true,
   orderId: true,
+  customerId: true,
+  idempotencyKey: true,
 });
 const rejectBodySchema = orderRejectMessageSchema.omit({
   actor: true,
   orderId: true,
+  idempotencyKey: true,
 });
+
+const KEY_DESCRIPTION =
+  'Send one on every write: the same key replays the first answer instead of ' +
+  'performing the transition twice (409 key_conflict for a different body).';
+
+/** The documented `Idempotency-Key` header of an order write. */
+const KEY_HEADER = {
+  name: 'Idempotency-Key',
+  required: false,
+  description: KEY_DESCRIPTION,
+  schema: { type: 'string', example: 'order-confirm-018f0000-c1' },
+} as const;
 
 const ORDER_EXAMPLE = {
   customerId: '018f0000-0000-7cc2-9d3e-0000000000c1',
@@ -164,22 +188,26 @@ export class OrdersController {
     schema: zodBodySchema(createBodySchema),
     examples: { pickup: { summary: 'Twelve cartons, pickup', value: ORDER_EXAMPLE } },
   })
+  @ApiHeader(KEY_HEADER)
   @ApiResponse({ status: 201, description: 'The DRAFT order' })
   @ApiResponse({ status: 422, description: 'Unknown item, no price or bad money' })
   async create(
     @Body(new ZodValidationPipe(createBodySchema))
     body: z.infer<typeof createBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ order: OrderSnapshot }> {
     // A line priced by hand is `sales:override-price`, not `sales:write`: the
     // list price is the promise, and writing over it is a separate decision.
     if (body.lines.some((line) => line.unitPrice !== undefined)) {
       assertClaim(claims, 'sales:override-price', 'a manual line price');
     }
+    const key = optionalKey(idempotencyKey);
     const payload: OrderCreateMessage = {
       ...body,
       source: 'STAFF',
       actor: actorOf(claims),
+      ...(key === undefined ? {} : { idempotencyKey: key }),
     };
     const response = await this.rpc.call<OrderCreateResponse>({
       queue: SALES_ORDERS_CREATE_RPC,
@@ -196,6 +224,7 @@ export class OrdersController {
   @Post(':orderId/confirm')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('sales:write')
+  @ApiHeader(KEY_HEADER)
   @ApiOperation({
     summary: 'Confirm: CONFIRMED + PENDING reservation + sales.order.confirmed',
     description: 'Inventory answers later (M4.5); the order does not wait.',
@@ -203,8 +232,14 @@ export class OrdersController {
   async confirm(
     @Param('orderId', new ZodValidationPipe(orderIdSchema)) orderId: string,
     @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ order: OrderSnapshot }> {
-    const payload: OrderConfirmMessage = { orderId, actor: actorOf(claims) };
+    const key = optionalKey(idempotencyKey);
+    const payload: OrderConfirmMessage = {
+      orderId,
+      actor: actorOf(claims),
+      ...(key === undefined ? {} : { idempotencyKey: key }),
+    };
     const response = await this.rpc.call<OrderConfirmResponse>({
       queue: SALES_ORDERS_CONFIRM_RPC,
       request: orderConfirmMessageSchema,
@@ -220,17 +255,21 @@ export class OrdersController {
   @Post(':orderId/cancel')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('sales:write')
+  @ApiHeader(KEY_HEADER)
   @ApiOperation({ summary: 'Cancel and release the hold' })
   async cancel(
     @Param('orderId', new ZodValidationPipe(orderIdSchema)) orderId: string,
     @Body(new ZodValidationPipe(cancelBodySchema))
     body: z.infer<typeof cancelBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ order: OrderSnapshot }> {
+    const key = optionalKey(idempotencyKey);
     const payload: OrderCancelMessage = {
       ...body,
       orderId,
       actor: actorOf(claims),
+      ...(key === undefined ? {} : { idempotencyKey: key }),
     };
     const response = await this.rpc.call<OrderCancelResponse>({
       queue: SALES_ORDERS_CANCEL_RPC,
@@ -247,17 +286,21 @@ export class OrdersController {
   @Post(':orderId/reject')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('sales:write')
+  @ApiHeader(KEY_HEADER)
   @ApiOperation({ summary: 'Reject a REQUESTED order with a reason' })
   async reject(
     @Param('orderId', new ZodValidationPipe(orderIdSchema)) orderId: string,
     @Body(new ZodValidationPipe(rejectBodySchema))
     body: z.infer<typeof rejectBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ order: OrderSnapshot }> {
+    const key = optionalKey(idempotencyKey);
     const payload: OrderRejectMessage = {
       ...body,
       orderId,
       actor: actorOf(claims),
+      ...(key === undefined ? {} : { idempotencyKey: key }),
     };
     const response = await this.rpc.call<OrderRejectResponse>({
       queue: SALES_ORDERS_REJECT_RPC,

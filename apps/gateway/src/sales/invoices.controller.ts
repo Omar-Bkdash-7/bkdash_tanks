@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -62,6 +61,7 @@ import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
+import { requiredKey } from '../http/idempotency-key.js';
 
 /**
  * The invoice routes (M4.11, 08-sales.md rules 1 and 2, flow 1 of
@@ -109,14 +109,6 @@ const cancelBodySchema = z
     expectedVersion: z.number().int().min(1).optional(),
   })
   .strict();
-
-/** A missing Idempotency-Key on a state transition is a client error. */
-function requireKey(value: string | undefined): string {
-  if (value === undefined || value.trim().length < 8) {
-    throw new BadRequestException('an Idempotency-Key header of at least 8 characters is required');
-  }
-  return value.trim();
-}
 
 const INVOICE_EXAMPLE = {
   customerId: '018f0000-0000-7cc2-9d3e-0000000000c1',
@@ -256,7 +248,7 @@ export class InvoicesController {
     const payload: InvoiceConfirmMessage = {
       ...body,
       invoiceId,
-      idempotencyKey: requireKey(idempotencyKey),
+      idempotencyKey: requiredKey(idempotencyKey),
       actor: actorOf(claims),
       permissions: claims?.permissions ?? [],
     };
@@ -300,7 +292,7 @@ export class InvoicesController {
     const payload: SalesInvoiceCancelMessage = {
       ...body,
       invoiceId,
-      idempotencyKey: requireKey(idempotencyKey),
+      idempotencyKey: requiredKey(idempotencyKey),
       actor: actorOf(claims),
       permissions: claims?.permissions ?? [],
     };

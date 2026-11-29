@@ -25,6 +25,7 @@ import { RolesGuard } from './auth/roles.guard.js';
 import type { GatewayAuthConfig } from './auth/gateway-auth.config.js';
 import type { GatewayRuntimeConfig } from './gateway-runtime.config.js';
 import { AppController } from './app.controller.js';
+import { ConfigController } from './config/config.controller.js';
 import { AuthController } from './identity/auth.controller.js';
 import { AuthRpcClient } from './identity/auth-rpc.client.js';
 import { UsersController } from './identity/users.controller.js';
@@ -253,6 +254,7 @@ export class AppModule implements NestModule {
       ],
       controllers: [
         AppController,
+        ConfigController,
         AuthController,
         UsersController,
         CategoriesController,

@@ -23,6 +23,8 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "openapi:generate": "OPENAPI_OUT=docs/openapi/openapi.json vitest run --config ./vitest.config.e2e.ts apps/gateway/test/openapi.generate.e2e-spec.ts",
     "openapi:check": "npm run openapi:generate && git diff --exit-code -- docs/openapi/openapi.json",
+    "errors:generate": "ERROR_CODES_OUT=docs/openapi/error-codes.json vitest run libs/common/src/errors/error-codes.generate.spec.ts",
+    "errors:check": "npm run errors:generate && git diff --exit-code -- docs/openapi/error-codes.json",
     "infra:up": "cd deploy/compose && docker compose up -d",
     "infra:down": "cd deploy/compose && docker compose down",
     "infra:reset": "cd deploy/compose && docker compose down -v && docker compose up -d",

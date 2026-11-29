@@ -97,14 +97,17 @@ function isNotFoundReason(reason: string): boolean {
  */
 export function throwRefusal(reason: string, message?: string): never {
   const text = message ?? errorMessage(reason);
+  // The catalog is the table of record: a code added there with a status is
+  // mapped from it, so a new refusal never silently falls through to 422.
+  const catalogued = errorEntry(reason)?.status;
 
-  if (isNotFoundReason(reason)) {
+  if (isNotFoundReason(reason) || catalogued === 404) {
     throw new NotFoundException({ code: reason, message: text });
   }
-  if (CONFLICT.has(reason)) {
+  if (CONFLICT.has(reason) || catalogued === 409) {
     throw new ConflictException({ code: reason, message: text });
   }
-  if (UNPROCESSABLE.has(reason) || errorEntry(reason)?.status === 422) {
+  if (UNPROCESSABLE.has(reason) || catalogued === 422) {
     throw new UnprocessableEntityException({ code: reason, message: text });
   }
   // An unmapped reason is still a refusal, never a 500: 422 keeps the caller

@@ -649,6 +649,13 @@ export function parsePriceListItemRemoveMessage(
 
 /* ─── orders ──────────────────────────────────────────────────────────────── */
 
+/**
+ * An `Idempotency-Key` (03-common-tables.md): the row is `VARCHAR(100)`.
+ * Writes that create or transition a document carry it so a retried request
+ * replays the first answer instead of creating a second document.
+ */
+const idempotencyKeySchema = z.string().trim().min(8).max(100);
+
 export const orderStatusSchema = z.enum([
   'DRAFT',
   'REQUESTED',
@@ -662,6 +669,38 @@ export type ContractOrderStatus = z.infer<typeof orderStatusSchema>;
 
 export const orderSourceSchema = z.enum(['STAFF', 'CUSTOMER_APP']);
 export type ContractOrderSource = z.infer<typeof orderSourceSchema>;
+
+/** A state transition an order can undergo, from an allowed state. */
+export const orderActionSchema = z.enum(['confirm', 'cancel', 'reject']);
+export type ContractOrderAction = z.infer<typeof orderActionSchema>;
+
+/**
+ * The ORDER STATE MATRIX: which transitions each audience may perform, from
+ * which status. It is the single source of truth behind the routes
+ * (`/v1/orders/:id/{confirm,cancel,reject}` for staff, and
+ * `/v1/me/orders/:id/cancel` for the customer app) and it is served to the
+ * client in `GET /v1/config` as `orderStates`, so the app renders exactly the
+ * buttons the backend would accept instead of hardcoding a copy that drifts.
+ *
+ * A status absent from an audience's list is a refused transition: the route
+ * answers `409` with the operation's own code (`not_confirmable`,
+ * `not_cancellable`, `not_rejectable`), never a silent no-op. A customer order
+ * is created `REQUESTED` (never `DRAFT`), so `DRAFT` has no customer action.
+ */
+export interface OrderStateRule {
+  readonly customer: readonly ContractOrderAction[];
+  readonly staff: readonly ContractOrderAction[];
+}
+
+export const ORDER_STATE_MATRIX = {
+  DRAFT: { customer: [], staff: ['confirm', 'cancel'] },
+  REQUESTED: { customer: ['cancel'], staff: ['confirm', 'cancel', 'reject'] },
+  CONFIRMED: { customer: ['cancel'], staff: ['cancel'] },
+  PARTIALLY_INVOICED: { customer: [], staff: [] },
+  INVOICED: { customer: [], staff: [] },
+  CANCELLED: { customer: [], staff: [] },
+  REJECTED: { customer: [], staff: [] },
+} as const satisfies Record<ContractOrderStatus, OrderStateRule>;
 
 export const orderSyncStatusSchema = z.enum([
   'NOT_REQUIRED',
@@ -778,6 +817,7 @@ export const orderCreateMessageSchema = z
     taxAmount: amountSchema.optional(),
     customerNote: z.string().trim().max(4_000).optional(),
     internalNote: z.string().trim().max(4_000).optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
     lines: z.array(orderLineInputSchema).min(1).max(100),
   })
   .strict();
@@ -798,6 +838,8 @@ export const orderCreateResponseSchema = z.union([
         'missing_fx_rate',
         'no_price',
         'invalid_line',
+        'key_conflict',
+        'request_in_progress',
       ]),
     })
     .strict(),
@@ -848,7 +890,11 @@ export const ordersListResponseSchema = z
 export type OrdersListResponse = z.infer<typeof ordersListResponseSchema>;
 
 export const orderConfirmMessageSchema = z
-  .object({ actor: actorField, orderId: z.uuid() })
+  .object({
+    actor: actorField,
+    orderId: z.uuid(),
+    idempotencyKey: idempotencyKeySchema.optional(),
+  })
   .strict();
 
 export type OrderConfirmMessage = z.infer<typeof orderConfirmMessageSchema>;
@@ -863,6 +909,8 @@ export const orderConfirmResponseSchema = z.union([
         'not_confirmable',
         'customer_inactive',
         'empty_order',
+        'key_conflict',
+        'request_in_progress',
       ]),
     })
     .strict(),
@@ -874,7 +922,10 @@ export const orderCancelMessageSchema = z
   .object({
     actor: actorField,
     orderId: z.uuid(),
+    /** A hard scope for the customer app: a foreign order is `not_found`. */
+    customerId: z.uuid().optional(),
     reason: z.string().trim().min(1).max(500).optional(),
+    idempotencyKey: idempotencyKeySchema.optional(),
   })
   .strict();
 
@@ -885,7 +936,12 @@ export const orderCancelResponseSchema = z.union([
   z
     .object({
       ok: z.literal(false),
-      reason: z.enum(['not_found', 'not_cancellable']),
+      reason: z.enum([
+        'not_found',
+        'not_cancellable',
+        'key_conflict',
+        'request_in_progress',
+      ]),
     })
     .strict(),
 ]);
@@ -897,6 +953,7 @@ export const orderRejectMessageSchema = z
     actor: actorField,
     orderId: z.uuid(),
     reason: z.string().trim().min(1).max(500),
+    idempotencyKey: idempotencyKeySchema.optional(),
   })
   .strict();
 
@@ -907,7 +964,12 @@ export const orderRejectResponseSchema = z.union([
   z
     .object({
       ok: z.literal(false),
-      reason: z.enum(['not_found', 'not_rejectable']),
+      reason: z.enum([
+        'not_found',
+        'not_rejectable',
+        'key_conflict',
+        'request_in_progress',
+      ]),
     })
     .strict(),
 ]);
@@ -965,13 +1027,6 @@ export const invoiceDeliveryStatusSchema = z.enum([
 export type ContractInvoiceDeliveryStatus = z.infer<
   typeof invoiceDeliveryStatusSchema
 >;
-
-/**
- * An `Idempotency-Key` (03-common-tables.md): the row is `VARCHAR(100)` and
- * the confirmation is a state transition, so the key is required rather than
- * optional — a retried confirm must be able to prove it is the same request.
- */
-const idempotencyKeySchema = z.string().trim().min(8).max(100);
 
 export const invoiceLineSnapshotSchema = z
   .object({

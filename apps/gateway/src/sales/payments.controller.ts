@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -57,6 +56,7 @@ import { DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
+import { requiredKey } from '../http/idempotency-key.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
 
@@ -257,14 +257,9 @@ export class SalesPaymentsController {
     @CurrentUser() claims: AccessTokenClaims | undefined,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<{ invoice: unknown; payment: SalesPaymentSnapshot }> {
-    if (idempotencyKey === undefined || idempotencyKey.trim().length < 8) {
-      throw new BadRequestException(
-        'an Idempotency-Key header of at least 8 characters is required',
-      );
-    }
     const payload: CashSaleCreateMessage = {
       ...body,
-      idempotencyKey: idempotencyKey.trim(),
+      idempotencyKey: requiredKey(idempotencyKey),
       actor: actorOf(claims),
       permissions: claims?.permissions ?? [],
     };

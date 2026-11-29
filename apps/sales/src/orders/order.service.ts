@@ -4,6 +4,10 @@ import {
   SALES_ORDER_REQUESTED_EVENT,
   makeEventEnvelope,
   newEventId,
+  orderCancelResponseSchema,
+  orderConfirmResponseSchema,
+  orderCreateResponseSchema,
+  orderRejectResponseSchema,
   type OrderCancelMessage,
   type OrderCancelResponse,
   type OrderConfirmMessage,
@@ -19,6 +23,7 @@ import {
   type OrdersListResponse,
 } from '@bkdash/contracts';
 import { businessDate, formatDocNo, nextDocNo } from '@bkdash/common';
+import { claim, complete, discard, readLive, requestHash } from '@bkdash/idempotency';
 import { Money, toBase } from '@bkdash/money';
 import type { OutboxService } from '@bkdash/outbox';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -29,6 +34,13 @@ import type { OrderItemsResolver } from '../pricing/order-items-resolver.js';
 import { recordStatus } from '../audit/status-history.js';
 
 type OrderRow = Prisma.SalesOrderGetPayload<{ include: { lines: true } }>;
+
+/** One idempotency scope per order write; the key is the client's header. */
+const CREATE_SCOPE = 'sales.orders.create';
+const CONFIRM_SCOPE = 'sales.orders.confirm';
+const CANCEL_SCOPE = 'sales.orders.cancel';
+const REJECT_SCOPE = 'sales.orders.reject';
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
 
 /**
  * Orders of docs/design/08-sales.md (`sales_orders`):
@@ -76,6 +88,21 @@ export class OrderService {
   }
 
   async create(message: OrderCreateMessage): Promise<OrderCreateResponse> {
+    const { idempotencyKey, ...request } = message;
+    return this.idempotent({
+      key: idempotencyKey,
+      scope: CREATE_SCOPE,
+      request,
+      responseCode: 201,
+      replayed: (body) => orderCreateResponseSchema.parse(body),
+      refused: (reason) => ({ ok: false, reason }),
+      run: () => this.createOrder(message),
+    });
+  }
+
+  private async createOrder(
+    message: OrderCreateMessage,
+  ): Promise<OrderCreateResponse> {
     const customer = await this.prisma.customer.findUnique({
       where: { id: message.customerId },
     });
@@ -287,6 +314,21 @@ export class OrderService {
   async confirm(
     message: OrderConfirmMessage,
   ): Promise<OrderConfirmResponse> {
+    const { idempotencyKey, ...request } = message;
+    return this.idempotent({
+      key: idempotencyKey,
+      scope: CONFIRM_SCOPE,
+      request,
+      responseCode: 200,
+      replayed: (body) => orderConfirmResponseSchema.parse(body),
+      refused: (reason) => ({ ok: false, reason }),
+      run: () => this.confirmOrder(message),
+    });
+  }
+
+  private async confirmOrder(
+    message: OrderConfirmMessage,
+  ): Promise<OrderConfirmResponse> {
     const order = await this.load(message.orderId);
     if (order === null) {
       return { ok: false, reason: 'not_found' };
@@ -353,7 +395,22 @@ export class OrderService {
   }
 
   async cancel(message: OrderCancelMessage): Promise<OrderCancelResponse> {
-    const order = await this.load(message.orderId);
+    const { idempotencyKey, ...request } = message;
+    return this.idempotent({
+      key: idempotencyKey,
+      scope: CANCEL_SCOPE,
+      request,
+      responseCode: 200,
+      replayed: (body) => orderCancelResponseSchema.parse(body),
+      refused: (reason) => ({ ok: false, reason }),
+      run: () => this.cancelOrder(message),
+    });
+  }
+
+  private async cancelOrder(
+    message: OrderCancelMessage,
+  ): Promise<OrderCancelResponse> {
+    const order = await this.load(message.orderId, message.customerId);
     if (order === null) {
       return { ok: false, reason: 'not_found' };
     }
@@ -415,6 +472,21 @@ export class OrderService {
   }
 
   async reject(message: OrderRejectMessage): Promise<OrderRejectResponse> {
+    const { idempotencyKey, ...request } = message;
+    return this.idempotent({
+      key: idempotencyKey,
+      scope: REJECT_SCOPE,
+      request,
+      responseCode: 200,
+      replayed: (body) => orderRejectResponseSchema.parse(body),
+      refused: (reason) => ({ ok: false, reason }),
+      run: () => this.rejectOrder(message),
+    });
+  }
+
+  private async rejectOrder(
+    message: OrderRejectMessage,
+  ): Promise<OrderRejectResponse> {
     const order = await this.load(message.orderId);
     if (order === null) {
       return { ok: false, reason: 'not_found' };
@@ -447,9 +519,92 @@ export class OrderService {
     return { ok: true, order: toSnapshot(rejected) };
   }
 
-  private async load(orderId: string): Promise<OrderRow | null> {
-    return this.prisma.salesOrder.findUnique({
-      where: { id: orderId },
+  /**
+   * Runs an order write behind an `Idempotency-Key` (16-libs.md, HTTP
+   * idempotency; ADR-084). The claim is taken BEFORE the order is read, so a
+   * retried confirm or cancel replays the first answer and never writes a
+   * second `status_history` row or a second `sales.order.*` event.
+   *
+   * - no key: the caller did not ask for a replay guarantee, so the write runs
+   *   exactly as it did before keys existed (an older client, or staff);
+   * - same key + same body: the stored answer, re-validated against the same
+   *   schema, is returned without reading the order again;
+   * - same key + different body: `key_conflict` (409);
+   * - same key while the first request is still running:
+   *   `request_in_progress` (409) — retry the SAME key after a pause.
+   *
+   * A thrown failure (transport, programming) releases the key: it produced no
+   * answer, so it must not poison the next attempt.
+   */
+  private async idempotent<T extends { ok: boolean }>(options: {
+    key: string | undefined;
+    scope: string;
+    /** The client-visible request: the hash of "the same body". */
+    request: unknown;
+    /** HTTP status the success answer carries (201 for a create). */
+    responseCode: number;
+    replayed: (body: unknown) => T;
+    refused: (reason: 'key_conflict' | 'request_in_progress') => T;
+    run: () => Promise<T>;
+  }): Promise<T> {
+    if (options.key === undefined) {
+      return options.run();
+    }
+    const hash = requestHash('POST', options.scope, options.request);
+    const owned = await claim(this.prisma, {
+      scope: options.scope,
+      key: options.key,
+      requestHash: hash,
+      expiresAt: new Date(this.now().getTime() + IDEMPOTENCY_TTL_MS),
+    });
+    if (!owned) {
+      const record = await readLive(this.prisma, options.scope, options.key);
+      if (record === null || record.status !== 'COMPLETED') {
+        return options.refused('request_in_progress');
+      }
+      if (record.requestHash !== hash) {
+        return options.refused('key_conflict');
+      }
+      return options.replayed(record.responseBody);
+    }
+
+    let response: T;
+    try {
+      response = await options.run();
+    } catch (error) {
+      await discard(this.prisma, options.scope, options.key);
+      throw error;
+    }
+    if (response.ok) {
+      await complete(this.prisma, {
+        scope: options.scope,
+        key: options.key,
+        requestHash: hash,
+        responseCode: options.responseCode,
+        responseBody: response,
+      });
+    } else {
+      // A refusal is an answer to THIS request but not one to replay: the
+      // client fixes what it can and retries the same key.
+      await discard(this.prisma, options.scope, options.key);
+    }
+    return response;
+  }
+
+  /**
+   * `customerId` is a hard scope, not a filter: a foreign order is `not_found`
+   * (M4.11), which is what lets the gateway hand a CUSTOMER caller their own
+   * session's id without ever exposing another customer's document.
+   */
+  private async load(
+    orderId: string,
+    customerId?: string,
+  ): Promise<OrderRow | null> {
+    return this.prisma.salesOrder.findFirst({
+      where: {
+        id: orderId,
+        ...(customerId === undefined ? {} : { customerId }),
+      },
       include: { lines: { orderBy: { lineNo: 'asc' } } },
     });
   }
