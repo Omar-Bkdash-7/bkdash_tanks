@@ -72,8 +72,21 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 tools/
 .agents/
 
-# Docs are local working material, EXCEPT the frozen /v1 contract: the
-# contract-check workflow reads it on every pull request and the Flutter app
-# is generated from it, so it must be versioned.
+# Docs: the project's knowledge is versioned — what a contributor or an
+# operator needs to build, review and run the platform (architecture, ADRs,
+# the design specs, the task and verification records, runbooks, the readiness
+# checklist and the frozen /v1 contract the Flutter client is generated from).
+# Everything else stays local: explanation_for_me/ (per-milestone write-ups),
+# _source/ (the original design and task sources), prompts/ (prompt
+# scratchpads), inst.md and any one-off working report.
 docs/*
+!docs/README.md
+!docs/architecture.md
+!docs/working-agreement.md
+!docs/acceptance-checklist.md
+!docs/adr/
+!docs/design/
+!docs/api/
+!docs/runbooks/
+!docs/tasks/
 !docs/openapi/
