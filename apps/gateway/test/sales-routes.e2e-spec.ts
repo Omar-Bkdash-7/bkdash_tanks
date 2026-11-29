@@ -67,8 +67,10 @@ const config: AppConfig = {
  * documents carry them for one who has it (ADR-025's pattern — the service that
  * owns the numbers shapes the answer, the gateway only forwards the claims).
  *
- * The `/me/*` customer routes are the next slice of M4.11 and are not exercised
- * here.
+ * The `/me/*` customer slice is exercised at the end: the profile with and
+ * without a linked customer, the paginated order page (which must NOT carry the
+ * RPC `ok`), and the customer's own cancellation — including its
+ * `Idempotency-Key` contract and the `header_validation` refusal.
  */
 describe('gateway sales routes (e2e)', () => {
   let inventoryDb: StartedPostgres;
@@ -930,6 +932,155 @@ describe('gateway sales routes (e2e)', () => {
       .get('/v1/me/catalog')
       .set('authorization', `Bearer ${readerToken}`);
     expect(unlinked.status).toBe(404);
+  });
+
+  it('answers /v1/me with the linked customer, and null for a user with none', async () => {
+    // The profile is the app's first call after login: the verified claims
+    // plus the sales record linked to them.
+    const linked = await http()
+      .get('/v1/me')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(linked.body).toMatchObject({
+      user: {
+        userId: '0190f0aa-0000-7000-8000-0000000000d2',
+        role: 'CUSTOMER',
+        permissions: [],
+      },
+      customer: { customerId: state.meCustomerId, code: 'E2E-C-ME' },
+    });
+    // The HTTP body is a view of the reply, not the RPC envelope.
+    expect(linked.body).not.toHaveProperty('ok');
+
+    // An unlinked-but-signed-in user is a state the app renders, not an error:
+    // `customer` is null and the scoped routes keep their own 404.
+    const unlinked = await http()
+      .get('/v1/me')
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    expect(unlinked.body.user).toMatchObject({ role: 'STAFF' });
+    expect(unlinked.body.customer).toBeNull();
+
+    // And the route is authenticated: no token, no profile.
+    const anonymous = await http().get('/v1/me');
+    expect(anonymous.status).toBe(401);
+  });
+
+  it('returns the customer order page without the RPC ok field', async () => {
+    const page = await http()
+      .get('/v1/me/orders?limit=1')
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+
+    // Exactly the documented page: an `ok` here would be an undocumented field
+    // in the generated client's model.
+    expect(Object.keys(page.body).sort()).toEqual([
+      'limit',
+      'offset',
+      'orders',
+      'total',
+    ]);
+    expect(page.body.limit).toBe(1);
+    expect(page.body.offset).toBe(0);
+    expect(page.body.total).toBeGreaterThanOrEqual(1);
+    expect(page.body.orders).toHaveLength(1);
+    expect(page.body.orders[0]).not.toHaveProperty('ok');
+    expect(page.body.orders[0].customerId).toBe(state.meCustomerId);
+  });
+
+  it('cancels a customer order behind an Idempotency-Key and replays the same answer', async () => {
+    const placed = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1' }],
+      })
+      .expect(201);
+    const orderId = placed.body.order.orderId as string;
+    expect(placed.body.order.status).toBe('REQUESTED');
+
+    const cancel = await http()
+      .post(`/v1/me/orders/${orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .set('idempotency-key', 'e2e-me-cancel-1')
+      .send({ reason: 'changed my mind' })
+      .expect(200);
+    expect(cancel.body.order).toMatchObject({ orderId, status: 'CANCELLED' });
+    expect(cancel.body).not.toHaveProperty('ok');
+    const cancelledVersion = cancel.body.order.version as number;
+
+    // The SAME key and the SAME body: the first answer, replayed. No second
+    // transition, no second `status_history` row, no different version.
+    const replay = await http()
+      .post(`/v1/me/orders/${orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .set('idempotency-key', 'e2e-me-cancel-1')
+      .send({ reason: 'changed my mind' })
+      .expect(200);
+    expect(replay.body.order).toMatchObject({ orderId, status: 'CANCELLED' });
+    expect(replay.body.order.version).toBe(cancelledVersion);
+
+    // The same key with a DIFFERENT body is a conflict, not a replay.
+    const different = await http()
+      .post(`/v1/me/orders/${orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .set('idempotency-key', 'e2e-me-cancel-1')
+      .send({ reason: 'a different reason' });
+    expect(different.status).toBe(409);
+    expect(different.body.code).toBe('key_conflict');
+  });
+
+  it('refuses a customer cancel without a usable Idempotency-Key', async () => {
+    const placed = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1' }],
+      })
+      .expect(201);
+    const orderId = placed.body.order.orderId as string;
+
+    // A state transition cannot be replayed without a key: the header is part
+    // of the contract, and its absence is the CLIENT's error.
+    const missing = await http()
+      .post(`/v1/me/orders/${orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .send({});
+    expect(missing.status).toBe(400);
+    expect(missing.body).toMatchObject({ code: 'header_validation' });
+    expect(missing.body.message).toContain('Idempotency-Key');
+    expect(typeof missing.body.correlationId).toBe('string');
+
+    // A key outside the table's `VARCHAR(100)` / minimum length is a malformed
+    // header, not a 500 from the store.
+    const malformed = await http()
+      .post(`/v1/me/orders/${orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .set('idempotency-key', 'short')
+      .send({});
+    expect(malformed.status).toBe(400);
+    expect(malformed.body).toMatchObject({ code: 'header_validation' });
+
+    // Neither refusal touched the order.
+    const unchanged = await http()
+      .get(`/v1/me/orders/${orderId}`)
+      .set('authorization', `Bearer ${meToken}`)
+      .expect(200);
+    expect(unchanged.body.order.status).toBe('REQUESTED');
+
+    // The route is scoped by the session: another customer's order is NOT
+    // FOUND here, even with a perfectly valid key.
+    const foreign = await http()
+      .post(`/v1/me/orders/${state.orderId}/cancel`)
+      .set('authorization', `Bearer ${meToken}`)
+      .set('idempotency-key', 'e2e-me-cancel-foreign-1')
+      .send({});
+    expect(foreign.status).toBe(404);
+    expect(foreign.body.code).toBe('not_found');
   });
 
   it('keeps one unknown item beside the rest of the catalog', async () => {
