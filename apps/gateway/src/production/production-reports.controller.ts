@@ -48,7 +48,7 @@ export class ProductionReportsController {
   async waste(
     @Query(new ZodValidationPipe(periodQuery))
     query: z.infer<typeof periodQuery>,
-  ): Promise<ProductionWasteReportResponse> {
+  ): Promise<Omit<ProductionWasteReportResponse, 'ok'>> {
     const payload = {
       from: query.from,
       to: query.to,
@@ -57,7 +57,7 @@ export class ProductionReportsController {
         : { equipmentId: query.equipmentId }),
       ...(query.itemId === undefined ? {} : { itemId: query.itemId }),
     };
-    return this.rpc.call<ProductionWasteReportResponse>({
+    return this.rpc.callWithoutOk<ProductionWasteReportResponse>({
       queue: PRODUCTION_REPORTS_WASTE_RPC,
       request: productionWasteReportMessageSchema,
       payload,
@@ -71,8 +71,8 @@ export class ProductionReportsController {
   async output(
     @Query(new ZodValidationPipe(periodQuery))
     query: z.infer<typeof periodQuery>,
-  ): Promise<ProductionOutputReportResponse> {
-    return this.rpc.call<ProductionOutputReportResponse>({
+  ): Promise<Omit<ProductionOutputReportResponse, 'ok'>> {
+    return this.rpc.callWithoutOk<ProductionOutputReportResponse>({
       queue: PRODUCTION_REPORTS_OUTPUT_RPC,
       request: productionOutputReportMessageSchema,
       payload: {
@@ -92,8 +92,8 @@ export class ProductionReportsController {
   async fuel(
     @Query(new ZodValidationPipe(periodQuery))
     query: z.infer<typeof periodQuery>,
-  ): Promise<ProductionFuelReportResponse> {
-    return this.rpc.call<ProductionFuelReportResponse>({
+  ): Promise<Omit<ProductionFuelReportResponse, 'ok'>> {
+    return this.rpc.callWithoutOk<ProductionFuelReportResponse>({
       queue: PRODUCTION_REPORTS_FUEL_RPC,
       request: productionFuelReportMessageSchema,
       payload: {

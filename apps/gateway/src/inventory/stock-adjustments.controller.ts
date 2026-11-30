@@ -118,7 +118,7 @@ export class StockAdjustmentsController {
     @Query(new Pipe(listQuerySchema)) query: z.infer<typeof listQuerySchema>,
   ): Promise<Omit<AdjustmentListResponse, 'ok'>> {
     const payload: AdjustmentListMessage = query;
-    return this.rpc.call<AdjustmentListResponse>({
+    return this.rpc.callWithoutOk<AdjustmentListResponse>({
       queue: INVENTORY_ADJUSTMENTS_LIST_RPC,
       request: adjustmentListMessageSchema,
       payload,

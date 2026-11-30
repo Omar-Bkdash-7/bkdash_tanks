@@ -79,7 +79,7 @@ export class CategoriesController {
       ...query,
       includeInactive: query.includeInactive ?? false,
     };
-    return this.rpc.call<CategoriesListResponse>({
+    return this.rpc.callWithoutOk<CategoriesListResponse>({
       queue: INVENTORY_CATEGORIES_LIST_RPC,
       request: categoriesListMessageSchema,
       payload,

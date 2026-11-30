@@ -101,7 +101,7 @@ export class WorkersController {
     @Query(new ZodValidationPipe(workersListQuerySchema))
     query: z.infer<typeof workersListQuerySchema>,
   ): Promise<Omit<WorkersListResponse, 'ok'>> {
-    return this.rpc.call<WorkersListResponse>({
+    return this.rpc.callWithoutOk<WorkersListResponse>({
       queue: HR_WORKERS_LIST_RPC,
       request: workersListMessageSchema,
       payload: query,

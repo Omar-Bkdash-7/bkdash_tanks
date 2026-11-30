@@ -50,7 +50,7 @@ export class ExpenseCategoriesController {
     @Query(new ZodValidationPipe(expenseCategoriesListQuerySchema))
     query: ExpenseCategoriesListQuery,
   ): Promise<Omit<ExpenseCategoriesListResponse, 'ok'>> {
-    return this.rpc.call<ExpenseCategoriesListResponse>({
+    return this.rpc.callWithoutOk<ExpenseCategoriesListResponse>({
       queue: FINANCE_CATEGORIES_LIST_RPC,
       request: expenseCategoriesListMessageSchema,
       payload: query,

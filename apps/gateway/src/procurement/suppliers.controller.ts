@@ -136,7 +136,7 @@ export class SuppliersController {
       ...query,
       includeInactive: query.includeInactive ?? false,
     };
-    return this.rpc.call<SuppliersListResponse>({
+    return this.rpc.callWithoutOk<SuppliersListResponse>({
       queue: PROCUREMENT_SUPPLIERS_LIST_RPC,
       request: suppliersListMessageSchema,
       payload,

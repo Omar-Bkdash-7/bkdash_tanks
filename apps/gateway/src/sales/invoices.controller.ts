@@ -138,7 +138,7 @@ export class InvoicesController {
       ...query,
       permissions: claims?.permissions ?? [],
     };
-    return this.rpc.call<InvoicesListResponse>({
+    return this.rpc.callWithoutOk<InvoicesListResponse>({
       queue: SALES_INVOICES_LIST_RPC,
       request: invoicesListMessageSchema,
       payload,

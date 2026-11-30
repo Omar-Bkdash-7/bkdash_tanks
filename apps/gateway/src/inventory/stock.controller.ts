@@ -125,7 +125,7 @@ export class StockController {
       lowStockOnly: query.lowStockOnly ?? false,
       permissions: claims?.permissions ?? [],
     };
-    return this.rpc.call<BalancesListResponse>({
+    return this.rpc.callWithoutOk<BalancesListResponse>({
       queue: INVENTORY_STOCK_BALANCES_LIST_RPC,
       request: balancesListMessageSchema,
       payload,
@@ -145,7 +145,7 @@ export class StockController {
       ...query,
       permissions: claims?.permissions ?? [],
     };
-    return this.rpc.call<LedgerListResponse>({
+    return this.rpc.callWithoutOk<LedgerListResponse>({
       queue: INVENTORY_STOCK_LEDGER_LIST_RPC,
       request: ledgerListMessageSchema,
       payload,

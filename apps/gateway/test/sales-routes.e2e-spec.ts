@@ -877,6 +877,14 @@ describe('gateway sales routes (e2e)', () => {
       source: 'CUSTOMER_APP',
       status: 'REQUESTED',
     });
+    // The staff list body is the page alone: the RPC's `ok` stays in the
+    // service, because the published model has no such field.
+    expect(Object.keys(forStaff.body).sort()).toEqual([
+      'limit',
+      'offset',
+      'orders',
+      'total',
+    ]);
 
     // Their list is theirs only.
     const mine = await http()

@@ -167,7 +167,7 @@ export class CustomersController {
     query: z.infer<typeof customersListQuerySchema>,
   ): Promise<Omit<CustomersListResponse, 'ok'>> {
     const payload: CustomersListMessage = query;
-    return this.rpc.call<CustomersListResponse>({
+    return this.rpc.callWithoutOk<CustomersListResponse>({
       queue: SALES_CUSTOMERS_LIST_RPC,
       request: customersListMessageSchema,
       payload,
@@ -380,7 +380,7 @@ export class CustomersController {
     query: z.infer<typeof statementQuerySchema>,
   ): Promise<Omit<SalesStatementResponse, 'ok'>> {
     const payload: SalesStatementMessage = { ...query, customerId };
-    return this.rpc.call<SalesStatementResponse>({
+    return this.rpc.callWithoutOk<SalesStatementResponse>({
       queue: SALES_CUSTOMERS_STATEMENT_RPC,
       request: salesStatementMessageSchema,
       payload,

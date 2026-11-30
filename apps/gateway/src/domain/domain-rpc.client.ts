@@ -183,4 +183,30 @@ export class DomainRpcClient
     }
     return parsed.data as T;
   }
+
+  /**
+   * As {@link call}, for a route whose documented HTTP body is the reply
+   * WITHOUT its `ok` discriminator.
+   *
+   * `ok` exists so one schema can describe a service answer and a refusal on
+   * the broker alike. The published model for a list or a statement is the
+   * success branch minus `ok`, and a client generated from that model has
+   * nowhere to put the extra field — so returning the raw reply puts on the
+   * wire something the contract does not describe (harmless to a tolerant
+   * parser, a lie to anyone reading the contract).
+   *
+   * Removing it at the seam every route already crosses keeps the rule in one
+   * documented place instead of twenty controllers remembering it, and the
+   * `Omit` return type makes the omission part of the route's own signature.
+   *
+   * Refusals never reach here: a controller maps `{ ok: false, reason }`
+   * through `throwRefusal` first.
+   */
+  async callWithoutOk<T extends { ok: boolean }>(
+    options: DomainRpcCall,
+  ): Promise<Omit<T, 'ok'>> {
+    const reply = await this.call<T>(options);
+    const { ok: _ok, ...body } = reply;
+    return body;
+  }
 }

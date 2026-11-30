@@ -111,7 +111,7 @@ export class PayrollController {
     @Query(new ZodValidationPipe(payrollListQuerySchema))
     query: z.infer<typeof payrollListQuerySchema>,
   ): Promise<Omit<PayrollPeriodsListResponse, 'ok'>> {
-    return this.rpc.call<PayrollPeriodsListResponse>({
+    return this.rpc.callWithoutOk<PayrollPeriodsListResponse>({
       queue: HR_PAYROLL_PERIODS_LIST_RPC,
       request: payrollPeriodsListMessageSchema,
       payload: query,

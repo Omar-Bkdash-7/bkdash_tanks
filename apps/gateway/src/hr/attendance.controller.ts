@@ -72,7 +72,7 @@ export class AttendanceController {
     @Query(new ZodValidationPipe(attendanceListQuerySchema))
     query: z.infer<typeof attendanceListQuerySchema>,
   ): Promise<Omit<AttendanceListResponse, 'ok'>> {
-    return this.rpc.call<AttendanceListResponse>({
+    return this.rpc.callWithoutOk<AttendanceListResponse>({
       queue: HR_ATTENDANCE_LIST_RPC,
       request: attendanceListMessageSchema,
       payload: query,

@@ -96,7 +96,7 @@ export class AccountsController {
     @Query(new ZodValidationPipe(accountsListQuerySchema))
     query: AccountsListQuery,
   ): Promise<Omit<FinanceAccountsListResponse, 'ok'>> {
-    return this.rpc.call<FinanceAccountsListResponse>({
+    return this.rpc.callWithoutOk<FinanceAccountsListResponse>({
       queue: FINANCE_ACCOUNTS_LIST_RPC,
       request: financeAccountsListMessageSchema,
       payload: query,

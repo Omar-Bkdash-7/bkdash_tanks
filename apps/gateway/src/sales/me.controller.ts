@@ -473,21 +473,12 @@ export class MeController {
       ...query,
       customerId: customer.customerId,
     };
-    const page = await this.rpc.call<OrdersListResponse>({
+    return this.rpc.callWithoutOk<OrdersListResponse>({
       queue: SALES_ORDERS_LIST_RPC,
       request: ordersListMessageSchema,
       payload,
       response: ordersListResponseSchema,
     });
-    // The HTTP body is the page WITHOUT the RPC's `ok` discriminator: the
-    // documented (and generated) model has no such field, so the wire must not
-    // carry it. Returning the reply directly would leak `ok: true`.
-    return {
-      orders: page.orders,
-      total: page.total,
-      limit: page.limit,
-      offset: page.offset,
-    };
   }
 
   @Post('orders')
@@ -663,8 +654,8 @@ export class MeController {
     if (!response.ok) {
       throwRefusal(response.reason);
     }
-    // The HTTP body carries no RPC `ok` discriminator, exactly like
-    // `/me/orders`: the documented model has no such field.
+    // A statement's refusal carries a reason, so the narrowing has to happen
+    // here; every other route hands the whole reply to `callWithoutOk`.
     const { ok: _ok, ...statement } = response;
     return statement;
   }

@@ -165,7 +165,7 @@ export class PurchaseInvoicesController {
     query: z.infer<typeof listQuerySchema>,
   ): Promise<Omit<PurchaseInvoicesListResponse, 'ok'>> {
     const payload: PurchaseInvoicesListMessage = query;
-    return this.rpc.call<PurchaseInvoicesListResponse>({
+    return this.rpc.callWithoutOk<PurchaseInvoicesListResponse>({
       queue: PROCUREMENT_INVOICES_LIST_RPC,
       request: purchaseInvoicesListMessageSchema,
       payload,

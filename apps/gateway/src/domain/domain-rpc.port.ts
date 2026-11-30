@@ -34,4 +34,11 @@ export class DomainRpcTimeoutException extends BadGatewayException {
  */
 export interface DomainRpcPort {
   call<T>(options: DomainRpcCall): Promise<T>;
+  /**
+   * `call` for a route whose documented HTTP body omits the reply's `ok`
+   * discriminator (lists and statements) — see `DomainRpcClient`.
+   */
+  callWithoutOk<T extends { ok: boolean }>(
+    options: DomainRpcCall,
+  ): Promise<Omit<T, 'ok'>>;
 }

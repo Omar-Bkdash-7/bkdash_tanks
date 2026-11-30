@@ -173,7 +173,7 @@ export class ReturnsController {
     query: z.infer<typeof returnsListQuerySchema>,
   ): Promise<Omit<SalesReturnsListResponse, 'ok'>> {
     const payload: SalesReturnsListMessage = query;
-    return this.rpc.call<SalesReturnsListResponse>({
+    return this.rpc.callWithoutOk<SalesReturnsListResponse>({
       queue: SALES_RETURNS_LIST_RPC,
       request: salesReturnsListMessageSchema,
       payload,

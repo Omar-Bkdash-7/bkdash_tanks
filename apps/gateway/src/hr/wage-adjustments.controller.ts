@@ -83,7 +83,7 @@ export class WageAdjustmentsController {
     @Query(new ZodValidationPipe(wageAdjustmentsListQuerySchema))
     query: z.infer<typeof wageAdjustmentsListQuerySchema>,
   ): Promise<Omit<WageAdjustmentsListResponse, 'ok'>> {
-    return this.rpc.call<WageAdjustmentsListResponse>({
+    return this.rpc.callWithoutOk<WageAdjustmentsListResponse>({
       queue: HR_ADJUSTMENTS_LIST_RPC,
       request: wageAdjustmentsListMessageSchema,
       payload: query,

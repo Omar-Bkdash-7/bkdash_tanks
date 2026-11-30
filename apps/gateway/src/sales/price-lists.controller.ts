@@ -138,7 +138,7 @@ export class PriceListsController {
     query: z.infer<typeof priceListsListQuerySchema>,
   ): Promise<Omit<PriceListsListResponse, 'ok'>> {
     const payload: PriceListsListMessage = query;
-    return this.rpc.call<PriceListsListResponse>({
+    return this.rpc.callWithoutOk<PriceListsListResponse>({
       queue: SALES_PRICE_LISTS_LIST_RPC,
       request: priceListsListMessageSchema,
       payload,
