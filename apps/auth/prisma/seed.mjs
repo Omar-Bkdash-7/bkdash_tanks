@@ -58,16 +58,22 @@ if (!fullName || fullName.length > 120) {
 // RFC 9562 UUIDv7 — time-ordered, matching the `@default(uuid(7))` convention
 // (docs/.kiro/steering/prisma.md) that Prisma applies on the client side.
 // Layout in hex: 12 unix_ts_ms + 1 version(7) + 3 rand_a + 1 variant(10x)
-// + 15 rand_b = 32.
+// + 15 rand_b = 32, written in the canonical 8-4-4-4-12 form.
+//
+// `crypto.randomUUID()` is the CSPRNG source on purpose: it is 122 random bits
+// from the same OpenSSL generator, and Node ships no v7, so the layout is
+// rebuilt from its bytes — all 74 of the RFC's optional bits stay random (no
+// counter, so ordering is by millisecond only). The offsets matter: index 12 of
+// a v4 UUID is its constant version nibble and must not be copied into rand_a,
+// and index 16 is its variant nibble.
 function uuidV7() {
-  const timestamp = Date.now();
-  const bytes = randomUUID().replaceAll('-', '');
+  const hex = randomUUID().replaceAll('-', '');
+  const timestamp = Date.now().toString(16).padStart(12, '0').slice(-12);
   return (
-    timestamp.toString(16).padStart(12, '0').slice(-12) +
-    '7' +
-    bytes.slice(12, 15) +
-    ((parseInt(bytes[15], 16) & 0x3) | 0x8).toString(16) +
-    bytes.slice(17, 32)
+    `${timestamp.slice(0, 8)}-${timestamp.slice(8, 12)}` +
+    `-7${hex.slice(13, 16)}` +
+    `-${((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}` +
+    `-${hex.slice(20, 32)}`
   );
 }
 

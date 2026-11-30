@@ -72,15 +72,22 @@ if (WALKIN.code.length > 20 || WALKIN.name.length > 160) {
 // that Prisma applies on the client side; the database itself has no default
 // on `id` and `updated_at`, so a raw INSERT supplies both (the auth seed's
 // helper, repeated here because a seed has no shared module to import).
+//
+// `crypto.randomUUID()` is the CSPRNG source here on purpose: it is 122 random
+// bits from the same OpenSSL generator, and Node ships no v7, so the layout is
+// rebuilt from its bytes — 48-bit timestamp, version 7, 12 rand_a bits, `10`
+// variant, 62 rand_b bits (all 74 of the RFC's optional bits stay random; no
+// counter, so ordering is by millisecond only, which is what the seed needs).
+// The offsets matter: index 12 of a v4 UUID is its constant version nibble and
+// must not be copied into rand_a, and index 16 is its variant nibble.
 function uuidV7() {
-  const timestamp = Date.now();
-  const bytes = randomUUID().replaceAll('-', '');
+  const hex = randomUUID().replaceAll('-', '');
+  const timestamp = Date.now().toString(16).padStart(12, '0').slice(-12);
   return (
-    timestamp.toString(16).padStart(12, '0').slice(-12) +
-    '7' +
-    bytes.slice(12, 15) +
-    ((parseInt(bytes[15], 16) & 0x3) | 0x8).toString(16) +
-    bytes.slice(17, 32)
+    `${timestamp.slice(0, 8)}-${timestamp.slice(8, 12)}` +
+    `-7${hex.slice(13, 16)}` +
+    `-${((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}` +
+    `-${hex.slice(20, 32)}`
   );
 }
 
