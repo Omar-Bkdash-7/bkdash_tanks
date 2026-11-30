@@ -214,4 +214,4 @@ structurally:
 ---
 
 **Date**: 2026-11-04
-**Participants**: GLM (OpenCode agent, implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

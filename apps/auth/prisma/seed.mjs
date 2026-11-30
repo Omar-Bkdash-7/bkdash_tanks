@@ -56,7 +56,7 @@ if (!fullName || fullName.length > 120) {
 }
 
 // RFC 9562 UUIDv7 — time-ordered, matching the `@default(uuid(7))` convention
-// (docs/.kiro/steering/prisma.md) that Prisma applies on the client side.
+// (`.kit/steering/prisma.md`) that Prisma applies on the client side.
 // Layout in hex: 12 unix_ts_ms + 1 version(7) + 3 rand_a + 1 variant(10x)
 // + 15 rand_b = 32, written in the canonical 8-4-4-4-12 form.
 //

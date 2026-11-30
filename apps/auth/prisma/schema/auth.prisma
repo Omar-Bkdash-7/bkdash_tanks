@@ -80,7 +80,7 @@ model UserPermission {
 
   // Cascade delete (docs/design/04-auth.md). The composite PK's leftmost
   // column is user_id, so the "index every foreign key" rule
-  // (.kiro/steering/prisma.md) is covered by the primary key itself.
+  // (.kit/steering/prisma.md) is covered by the primary key itself.
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   // STAFF only (docs/design/04-auth.md); ADMIN holds everything implicitly.

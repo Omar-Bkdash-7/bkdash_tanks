@@ -10,7 +10,7 @@ M0.6 establishes the database access pattern every later service copies
 (design: `docs/design/02-conventions.md`, `03-common-tables.md`). The installed
 stack is **Prisma 7.10.1** on Node 24 ESM inside the Nest 12 monorepo (ADR-001,
 ADR-003). Prisma 7 differs enough from the sketch in the spec design
-(`.kiro/specs/m0-foundation/design.md`, Component 6) that the exact pattern had
+(`.kit/specs/m0-foundation/design.md`, Component 6) that the exact pattern had
 to be pinned down: `prisma.config.ts` replaces the schema-embedded URL, the
 `prisma-client` generator emits no `index.ts` (its main entry is `client.ts`),
 and the driver-adapter architecture replaces the engine singleton. This record is
@@ -167,4 +167,4 @@ RETURNING next_value
 ---
 
 **Date**: 2026-10-29
-**Participants**: Kiro (implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

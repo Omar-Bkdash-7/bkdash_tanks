@@ -240,4 +240,4 @@ target on this host.
 ---
 
 **Date**: 2026-11-18
-**Participants**: OpenCode agent (implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

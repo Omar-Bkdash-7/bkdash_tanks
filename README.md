@@ -264,13 +264,13 @@ bkdash/
 ├── docs/
 │   ├── design/               # Service-by-service design docs (source of truth)
 │   ├── tasks/                # Milestone task breakdowns (m0 - m7)
-│   ├── prompts/              # Ready-to-paste prompts for AI assistants
+│   ├── prompts/              # Ready-to-paste prompts for common tasks
 │   ├── adr/                  # Architecture Decision Records
 │   └── runbooks/             # Operational procedures
 ├── tools/                     # Build and development scripts
-├── .kiro/
-│   ├── steering/             # Context for Kiro AI assistant
-│   └── specs/                # Kiro spec sessions
+├── .kit/                      # Local project kit (untracked)
+│   ├── steering/             # Engineering conventions for contributors
+│   └── specs/                # Spec-driven task sessions
 ├── .github/
 │   └── workflows/            # CI/CD workflows
 ├── package.json              # Single root package.json (no workspaces)
@@ -485,7 +485,7 @@ npm run build
 - **Design**: `docs/design/` — Service specifications, tables, events, business rules
 - **Tasks**: `docs/tasks/` — Milestone breakdowns (m0 through m7)
 - **ADRs**: `docs/adr/` — Architectural decisions with context and consequences (index in `docs/adr/README.md`)
-- **Prompts**: `docs/prompts/` — AI assistant prompts for common tasks
+- **Prompts**: `docs/prompts/` — ready-to-paste prompts for common tasks
 - **API contract**: `docs/openapi/openapi.json` (generated) and `docs/api/openapi.md` — money conventions, pagination, error-code catalog, versioning
 - **Runbooks**: `docs/runbooks/` — operational procedures: `dlq.md`, `invoice-stuck-confirming.md`, `inventory-event-failed.md`, `failed-backup.md`, `backup-restore.md`, `rotate-jwt-keys.md`, `rotate-database-passwords.md`, `adding-a-new-service.md`, `go-live.md`, `load.md`, `chaos.md`
 
@@ -493,7 +493,7 @@ npm run build
 
 1. Read the relevant design document in `docs/design/`
 2. Check existing ADRs in `docs/adr/`
-3. Follow the coding conventions in `.kiro/steering/structure.md`
+3. Follow the coding conventions in `.kit/steering/structure.md`
 4. Write tests first (TDD for domain logic)
 5. Run all checks before committing
 6. Write clear commit messages (conventional commits)
@@ -544,7 +544,7 @@ UNLICENSED - Private project
 For questions or issues:
 1. Check `docs/design/` for specifications
 2. Review `docs/adr/` for architectural context
-3. Consult `.kiro/steering/` for development guidelines
+3. Consult `.kit/steering/` for development guidelines
 4. Ask in the team channel
 
 ---

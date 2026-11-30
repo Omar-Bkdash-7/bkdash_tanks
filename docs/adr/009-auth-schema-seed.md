@@ -28,7 +28,7 @@ below.
   added, removed or renamed relative to 04-auth.md.
 - Enums are native Prisma enums (`Role`, `UserStatus`, `Locale` with values
   `ar`/`en`, `AuthEventType` with the 13 design values) — closed sets are
-  enums per `.kiro/steering/prisma.md`.
+  enums per `.kit/steering/prisma.md`.
 - Foreign keys ONLY where the design says: `user_permissions.userId` →
   users (`onDelete: Cascade`), `refresh_tokens.userId` → users (default
   `Restrict` — the design marks cascade on user_permissions only).
@@ -48,7 +48,7 @@ below.
 
 ### 2. `Timestamptz(6)` bancassurance: the accepted ADR wins over the steering sketch
 
-`.kiro/steering/prisma.md` says "Timestamps @db.Timestamptz(3)" while
+`.kit/steering/prisma.md` says "Timestamps @db.Timestamptz(3)" while
 ADR-002 — the accepted pattern of record — and every M0 table use
 `@db.Timestamptz(6)`. Consistency with the existing six tables won: the auth
 tables use `Timestamptz(6)`. The steering line predates M0.6 and should be
@@ -147,10 +147,10 @@ specifies.
   (real output)
 - `docs/adr/002-prisma-pattern.md` (per-service Prisma pattern, generated
   client layout), `docs/adr/007-service-scaffolding.md` (generator)
-- `.kiro/steering/prisma.md` (naming, uuid(7), enums), ADR-008
+- `.kit/steering/prisma.md` (naming, uuid(7), enums), ADR-008
   (the CI gate that now runs the new integration test)
 
 ---
 
 **Date**: 2026-11-09
-**Participants**: GLM (OpenCode agent, implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

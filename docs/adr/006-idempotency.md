@@ -228,4 +228,4 @@ forever.
 ---
 
 **Date**: 2026-11-06
-**Participants**: GLM (OpenCode agent, implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

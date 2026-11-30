@@ -68,7 +68,7 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 /deploy/k8s/overlays/dev/secrets.yaml
 
 # Project kit (kept from the initial repository setup)
-.kiro
+.kit
 tools/
 .agents/
 

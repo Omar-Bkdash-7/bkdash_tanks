@@ -156,4 +156,4 @@ a thrown error instead of a hung request; the store implements
 ---
 
 **Date**: 2026-11-11
-**Participants**: GLM (OpenCode agent, implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

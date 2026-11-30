@@ -87,4 +87,4 @@ design's scripts keeps the workflow diff-literal to the task text.
 ---
 
 **Date**: 2026-11-08
-**Participants**: GLM (OpenCode agent, implementation), lab owner (approval)
+**Participants**: implementation session, lab owner (approval)

@@ -2,7 +2,7 @@
 # compiled tree out of the image build (the Dockerfile runs the build itself).
 .git
 .github
-.kiro
+.kit
 .agents
 .vscode
 .idea
