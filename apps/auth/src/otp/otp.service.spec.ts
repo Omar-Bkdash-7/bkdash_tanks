@@ -168,10 +168,10 @@ describe('OtpService (fake timers + in-memory store)', () => {
   });
 
   it('canonicalizes the email before hashing', async () => {
-    const { code } = await issue('  Omar@BKDash.LOCAL  ');
+    const { code } = await issue('  Omar@Bkdash.LOCAL  ');
     expect(store.records.has(recordKeyOf('omar@bkdash.local'))).toBe(true);
-    expect(store.records.has(recordKeyOf('Omar@BKDash.LOCAL'))).toBe(false);
-    await expect(verify('Omar@BKDash.LOCAL', code)).resolves.toEqual({
+    expect(store.records.has(recordKeyOf('Omar@Bkdash.LOCAL'))).toBe(false);
+    await expect(verify('Omar@Bkdash.LOCAL', code)).resolves.toEqual({
       status: 'ok',
     });
   });

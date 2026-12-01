@@ -256,7 +256,7 @@ describe('OtpRpcHandlers — auth.otp.request', () => {
   it('issues, publishes the ephemeral command and audits for an existing account', async () => {
     const publish = vi.fn().mockResolvedValue(undefined) as unknown as OtpCommandPublisher;
     const { handlers } = makeHandlers({ db, publish });
-    const response = await handlers.handleRequest({ email: 'Admin@BKDash.local' });
+    const response = await handlers.handleRequest({ email: 'Admin@Bkdash.local' });
 
     expect(response).toEqual({ ok: true });
     // The lookup and the send use the canonical address.
@@ -333,7 +333,7 @@ describe('OtpRpcHandlers — auth.otp.request', () => {
       rateLimitConfig: RATE_LIMIT_CONFIG,
     });
 
-    await handlers.handleRequest({ email: 'Admin@BKDash.local' });
+    await handlers.handleRequest({ email: 'Admin@Bkdash.local' });
 
     expect(store.hits).toHaveLength(1);
     expect(store.hits[0]?.scope).toBe('otp-email');
