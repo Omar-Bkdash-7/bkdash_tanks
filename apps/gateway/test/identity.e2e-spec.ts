@@ -380,7 +380,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
 
   it('/me refuses an anonymous caller, and the OTP request reveals nothing for an unknown account', async () => {
     const unauthenticated = await http().get('/v1/auth/me').expect(401);
-    expect(unauthenticated.body).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(unauthenticated.body).toMatchObject({ code: 'missing_token' });
 
     const unknown = await http()
       .post('/v1/auth/otp/request')
@@ -394,7 +394,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
       .get('/v1/users')
       .set('Authorization', `Bearer ${state.accessToken}`)
       .expect(403);
-    expect(refused.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(refused.body).toMatchObject({ code: 'forbidden' });
   }, 60_000);
 
   it('refresh rotates the pair: the new access token works and the old refresh token dies', async () => {
@@ -474,7 +474,7 @@ describe('gateway identity routes (e2e — auth behind RabbitMQ, Mailpit for the
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ permissions: ['sales:read'] })
       .expect(409);
-    expect(notStaff.body).toMatchObject({ details: { reason: 'not_staff' } });
+    expect(notStaff.body).toMatchObject({ code: 'not_staff' });
 
     const suspended = await http()
       .patch(`/v1/users/${customer!.id}/status`)

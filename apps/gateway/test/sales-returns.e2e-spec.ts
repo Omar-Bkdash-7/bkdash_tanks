@@ -364,7 +364,7 @@ describe('gateway returns retry (e2e)', () => {
       .post(`/v1/returns/${state.returnId}/retry`)
       .set('authorization', `Bearer ${readerToken}`);
     expect(response.status).toBe(403);
-    expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(response.body).toMatchObject({ code: 'forbidden' });
 
     const salesPrisma = salesApp.get(SalesPrisma);
     expect(
@@ -437,6 +437,6 @@ describe('gateway returns retry (e2e)', () => {
       .post(`/v1/returns/${state.returnId}/retry`)
       .set('authorization', `Bearer ${adminToken}`);
     expect(again.status).toBe(409);
-    expect(again.body).toMatchObject({ code: 'CONFLICT' });
+    expect(again.body).toMatchObject({ code: 'not_failed' });
   });
 });
