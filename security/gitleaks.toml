@@ -40,3 +40,12 @@ paths = ['''^deploy/k8s/overlays/dev/secrets\.example\.yaml$''']
 [[allowlists]]
 description = "NestJS boilerplate badge: the shields.io URL carries ?token=abc123def456, a public badge placeholder that arrives with the framework's README."
 paths = ['''^README\.md$''']
+
+[[allowlists]]
+description = "The committed OpenAPI document is generated documentation, and every credential-shaped value in it is elided: the refresh-token example is the JWT header prefix followed by an ellipsis, and identifiers are 018f… UUIDs. It holds examples, never a usable token."
+paths = ['''^docs/openapi/openapi\.json$''']
+
+[[allowlists]]
+description = "The quick-start's Idempotency-Key is the literal example my-unique-key-12345. Match the placeholder rather than the whole README, so a real key added there later still fails."
+regexTarget = "match"
+regexes = ['''Idempotency-Key: my-unique-key-12345''']
