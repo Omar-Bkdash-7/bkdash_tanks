@@ -147,6 +147,12 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: bkdash/gateway:security
+          # The base-runtime stage upgrades Debian packages. Its layer is
+          # cacheable but must not be reused: a security fix published after
+          # the layer was cached would otherwise be scanned as absent (this is
+          # how CVE-2026-85091 slipped past the first run). Rebuild only that
+          # stage; the npm and compile layers stay cached.
+          no-cache-filters: base-runtime
           cache-from: type=gha,scope=bkdash-images
 
       - name: Install Trivy (pinned)

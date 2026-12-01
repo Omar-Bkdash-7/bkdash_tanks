@@ -109,6 +109,10 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
+          # The base-runtime stage upgrades Debian packages. Rebuild it on
+          # every push so a published security fix is in the image that gets
+          # deployed, while the npm and compile layers stay cached.
+          no-cache-filters: base-runtime
           cache-from: type=gha,scope=bkdash-images
           cache-to: type=gha,mode=max,scope=bkdash-images
 
