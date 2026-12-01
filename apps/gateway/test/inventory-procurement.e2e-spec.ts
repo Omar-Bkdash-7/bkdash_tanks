@@ -344,7 +344,7 @@ describe('gateway inventory and procurement routes (e2e)', () => {
       .set('authorization', `Bearer ${staffToken}`)
       .send({})
       .expect(409);
-    expect(second.body).toMatchObject({ code: 'CONFLICT' });
+    expect(second.body).toMatchObject({ code: 'not_draft' });
   });
 
   it('reads the balance and the average through /v1/stock/balances', async () => {

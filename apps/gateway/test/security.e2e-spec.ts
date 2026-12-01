@@ -184,7 +184,7 @@ describe('gateway security (e2e)', () => {
       .get('/v1/probe/auth')
       .expect(401);
     expect(response.body).toMatchObject({
-      code: 'UNAUTHORIZED',
+      code: 'missing_token',
       message: 'Missing bearer token',
     });
     expect(response.body.correlationId).toBe(response.headers['x-correlation-id']);
@@ -199,7 +199,7 @@ describe('gateway security (e2e)', () => {
       .get('/v1/probe/auth')
       .set('Authorization', `Bearer ${token}`)
       .expect(401);
-    expect(response.body).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(response.body).toMatchObject({ code: 'invalid_token' });
   });
 
   it('a token minted for another kid gives 401 (key selection fails at the guard)', async () => {
@@ -238,7 +238,7 @@ describe('gateway security (e2e)', () => {
       .set('Authorization', `Bearer ${token}`)
       .expect(403);
     expect(response.body).toMatchObject({
-      code: 'FORBIDDEN',
+      code: 'forbidden',
       message: 'This route requires one of the roles: ADMIN',
     });
   });
@@ -254,7 +254,7 @@ describe('gateway security (e2e)', () => {
       .set('Authorization', `Bearer ${token}`)
       .expect(403);
     expect(response.body).toMatchObject({
-      code: 'FORBIDDEN',
+      code: 'forbidden',
       message: 'Missing permission: sales:write',
     });
   });
@@ -289,7 +289,7 @@ describe('gateway security (e2e)', () => {
       .expect(200)
       .expect('Content-Type', /json/);
     expect(schema.body.openapi).toMatch(/^3\.0\.\d+/);
-    expect(schema.body.info.title).toBe('bkdash gateway');
+    expect(schema.body.info.title).toBe('bkdash API — /v1 contract');
     // The bearer scheme the API documents (rule 4).
     expect(schema.body.components.securitySchemes).toMatchObject({
       authAccessToken: { type: 'http', scheme: 'bearer' },
