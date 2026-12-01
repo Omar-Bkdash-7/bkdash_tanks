@@ -8,7 +8,7 @@ import {
 
 const valid = {
   code: '483920',
-  toAddress: 'Omar@BKDash.LOCAL',
+  toAddress: 'Omar@Bkdash.LOCAL',
   locale: 'ar',
   ttlSeconds: 300,
   correlationId: '018f3a2b-7c1d-7cc2-9d3e-4f5a6b7c8d90',
@@ -24,7 +24,7 @@ describe('otpSendCommandSchema', () => {
     // The address is canonicalized upstream (auth); the contract does not
     // lowercase it silently — validators validate, canonicalizers live with
     // their producers.
-    expect(parsed.toAddress).toBe('Omar@BKDash.LOCAL');
+    expect(parsed.toAddress).toBe('Omar@Bkdash.LOCAL');
   });
 
   it('accepts an optional sourceEventId', () => {

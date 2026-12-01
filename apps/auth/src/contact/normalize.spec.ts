@@ -19,7 +19,7 @@ const throwsWithMessage = (
 
 describe('normalizeEmail', () => {
   it('trims and lowercases the address', () => {
-    expect(normalizeEmail('  Omar@BKDash.LOCAL ')).toBe('omar@bkdash.local');
+    expect(normalizeEmail('  Omar@Bkdash.LOCAL ')).toBe('omar@bkdash.local');
   });
 
   it('keeps plus-tags and dots as given', () => {
