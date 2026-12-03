@@ -6,7 +6,7 @@ import { ORDER_STATE_MATRIX } from '@bkdash/contracts';
 import { Public } from '../auth/public.decorator.js';
 import { CONTRACT_VERSION } from '../gateway.setup.js';
 import { zodBodySchema } from '../http/api-schema.js';
-import { GATEWAY_ACCESS_TOKEN_TTL } from '../tokens.js';
+import { GATEWAY_ACCESS_TOKEN_TTL, OTP_RESEND_INTERVAL } from '../tokens.js';
 
 /**
  * The bootstrap configuration a client reads before it can render a screen
@@ -43,6 +43,18 @@ const bootstrapConfigSchema = z
     auth: z
       .object({
         accessTokenTtlSeconds: z.int().positive(),
+        /**
+         * The seconds a client must wait between two OTP requests — auth's
+         * `AUTH_OTP_RESEND_INTERVAL_SECONDS` (rule 1). The app counts down
+         * this value instead of a second default of its own.
+         *
+         * Optional in the schema, always sent: a new required response
+         * property is a breaking change (`docs/api/openapi.md`, "Breaking
+         * changes"), the same trade ADR-084 made for `Idempotency-Key`. A
+         * client that does not find it is talking to a gateway older than
+         * the field, whose auth enforced auth's old default of 60 s.
+         */
+        otpResendIntervalSeconds: z.int().positive().optional(),
       })
       .strict(),
     /**
@@ -78,6 +90,7 @@ export class ConfigController {
   constructor(
     @Inject(CONFIG) private readonly config: AppConfig,
     @Inject(GATEWAY_ACCESS_TOKEN_TTL) private readonly accessTokenTtlSeconds: number,
+    @Inject(OTP_RESEND_INTERVAL) private readonly otpResendIntervalSeconds: number,
   ) {}
 
   @Public()
@@ -113,6 +126,7 @@ export class ConfigController {
       },
       auth: {
         accessTokenTtlSeconds: this.accessTokenTtlSeconds,
+        otpResendIntervalSeconds: this.otpResendIntervalSeconds,
       },
       orderStates: ORDER_STATES,
     };

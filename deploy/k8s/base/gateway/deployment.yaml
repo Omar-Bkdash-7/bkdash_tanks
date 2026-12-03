@@ -70,6 +70,12 @@ spec:
             - name: GATEWAY_JWT_ISSUER
               value: "bkdash-auth"
 
+            # --- auth's OTP policy, published in /v1/config ---
+            # The same variable auth itself reads: the client counts down the
+            # seconds the server enforces, not a second default here.
+            - name: AUTH_OTP_RESEND_INTERVAL_SECONDS
+              value: "60"
+
             # --- cache (the shared throttle and revocation store) and broker ---
             - name: REDIS_PASSWORD
               valueFrom:

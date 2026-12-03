@@ -19,9 +19,12 @@ the money representation, and the versioning and deprecation policy.
 
 1. `GET /v1/config` — **public, no token**. The deployment's bootstrap facts:
    base and secondary currency, the factory time zone, the money and pagination
-   limits, the access-token lifetime, and `orderStates` (the order state
-   matrix, below). Read it once at startup and cache it; it changes only with
-   a deployment.
+   limits, the access-token lifetime, the OTP resend interval
+   (`auth.otpResendIntervalSeconds`, the seconds between two requests for a
+   code — optional in the schema, always sent, like the `Idempotency-Key`
+   ADR-084 made optional; absent means a gateway older than the field), and
+   `orderStates` (the order state matrix, below). Read it once at
+   startup and cache it; it changes only with a deployment.
 2. `POST /v1/auth/otp/request` then `POST /v1/auth/otp/verify` — the login. The
    verify answer is the token pair.
 3. `GET /v1/me` — who the token belongs to: `{ user, customer }`. `customer`

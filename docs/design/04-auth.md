@@ -84,6 +84,18 @@ Indexes (userId, createdAt) and (type, createdAt).
 6. Self-registration creates a CUSTOMER in `PENDING`, activated by the first successful OTP. STAFF accounts are created by an ADMIN with email and phone.
 7. The phone is mandatory and unique (E.164) and is not verified in v1. OTP delivery goes through an abstract channel so SMS or WhatsApp can be added without schema changes.
 
+### What the client reads about the cooldown
+
+`GET /v1/config` publishes two auth facts: `accessTokenTtlSeconds` and
+`otpResendIntervalSeconds` (optional in the schema — a new required response
+property is a breaking change — but always sent). The second is
+`AUTH_OTP_RESEND_INTERVAL_SECONDS`
+itself — the gateway reads the same variable the auth service does, not a
+`GATEWAY_*` copy with a default of its own, so the countdown the app shows
+cannot disagree with the 429 auth answers. The cooldown is still enforced on
+the issued record (fail closed); the published number only tells the user when
+to ask again.
+
 ### Permission catalog (constants in code)
 
 | Module | Permissions |
