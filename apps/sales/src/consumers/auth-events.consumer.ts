@@ -1,6 +1,8 @@
 import {
+  AUTH_USER_DELETED_EVENT,
   AUTH_USER_REGISTERED_EVENT,
   AUTH_USER_STATUS_CHANGED_EVENT,
+  authUserDeletedDataSchema,
   authUserRegisteredDataSchema,
   authUserStatusChangedDataSchema,
   newEventId,
@@ -28,6 +30,11 @@ export const SALES_AUTH_DLQ = 'sales.auth.dlq';
  *   ACTIVE unblocks a BLOCKED one. A `PENDING_APPROVAL` customer is left
  *   alone: activating the account is not staff approval of the registration,
  *   and a `MERGED` tombstone is never touched.
+ * - `auth.user.deleted.v1` → the customer master row is anonymised in place:
+ *   PII columns cleared, a non-PII name derived from the stable customer
+ *   code, credit terms dropped and the row BLOCKED. Orders, invoices,
+ *   payments and ledger entries are NOT touched — the financial history must
+ *   survive the erasure (P0.8).
  *
  * `processed_messages` deduplicates a redelivery; both statements are
  * idempotent on their own too.
@@ -82,11 +89,38 @@ export class AuthEventsConsumer extends IdempotentConsumer {
         data.userId,
         data.to,
       );
+      return;
+    }
+
+    if (envelope.type === AUTH_USER_DELETED_EVENT) {
+      const data = authUserDeletedDataSchema.parse(envelope.data);
+      // In place, never a delete: every document points at this row. The
+      // name keeps the customer CODE (business data, not PII) so two erased
+      // rows stay distinguishable in a ledger screen.
+      await tx.$executeRawUnsafe(
+        `UPDATE customers
+            SET name = 'Deleted customer ' || code,
+                contact_name = NULL,
+                phone = NULL,
+                email = NULL,
+                address = NULL,
+                city = NULL,
+                notes = NULL,
+                tax_number = NULL,
+                price_list_id = NULL,
+                credit_limit_base = 0,
+                payment_terms_days = NULL,
+                status = 'BLOCKED'::"CustomerStatus",
+                updated_at = now()
+          WHERE user_id = $1::uuid AND status <> 'MERGED'`,
+        data.userId,
+      );
     }
   }
 
   static readonly patterns = [
     AUTH_USER_REGISTERED_EVENT,
     AUTH_USER_STATUS_CHANGED_EVENT,
+    AUTH_USER_DELETED_EVENT,
   ] as const;
 }

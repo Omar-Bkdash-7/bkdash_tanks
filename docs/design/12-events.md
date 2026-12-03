@@ -43,6 +43,7 @@ flowchart LR
 | `auth.user.registered.v1` | auth | sales, notification | userId, email, phone, fullName (customer self-registration) |
 | `auth.user.created.v1` | auth | notification | userId, email, role, locale (staff invitation) |
 | `auth.user.status-changed.v1` | auth | sales, gateway | userId, from, to |
+| `auth.user.deleted.v1` | auth | sales | userId (self-service erasure; sales anonymises the customer master row) |
 | `auth.session.revoked.v1` | auth | gateway | sid or userId (immediate revocation) |
 | `inventory.item.changed.v1` | inventory | sales, gateway | itemId, changeType (CREATED, UPDATED, ARCHIVED), sku, name, type, unitCode |
 | `inventory.movements-applied.v1` | inventory | sales, procurement, production, finance | sourceType, sourceId, lines (lineId, itemId, quantity, unitCostBase, valueBase), totalValueBase. For a production run it also carries the costed outputs. |

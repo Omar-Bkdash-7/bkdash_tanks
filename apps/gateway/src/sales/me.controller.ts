@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpCode,
@@ -9,6 +10,7 @@ import {
   Param,
   Post,
   Query,
+  Req,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -25,6 +27,7 @@ import { z } from 'zod';
 import {
   INVENTORY_AVAILABILITY_CHECK_RPC,
   SALES_CATALOG_ITEMS_RPC,
+  SALES_CUSTOMERS_DELETION_CHECK_RPC,
   SALES_CUSTOMERS_ME_RPC,
   SALES_CUSTOMERS_STATEMENT_RPC,
   SALES_ORDERS_CANCEL_RPC,
@@ -36,6 +39,8 @@ import {
   catalogItemSchema,
   catalogItemsMessageSchema,
   catalogItemsResponseSchema,
+  customerDeletionCheckMessageSchema,
+  customerDeletionCheckResponseSchema,
   customerMeMessageSchema,
   customerMeResponseSchema,
   customerSnapshotSchema,
@@ -59,6 +64,8 @@ import {
   type CatalogItemsMessage,
   type CustomerMeMessage,
   type CustomerMeResponse,
+  type CustomerDeletionCheckMessage,
+  type CustomerDeletionCheckResponse,
   type CustomerSnapshot,
   type OrderCancelMessage,
   type OrderCancelResponse,
@@ -72,11 +79,13 @@ import {
   type SalesStatementMessage,
   type SalesStatementResponse,
 } from '@bkdash/contracts';
+import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import { assertClaim } from '../auth/claim-checks.js';
-import { DOMAIN_RPC } from '../tokens.js';
+import { AUTH_RPC, DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
-import { actorOf } from '../identity/identity.request-context.js';
+import type { AuthRpcPort } from '../identity/auth-rpc.port.js';
+import { actorOf, requestContext } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
@@ -202,7 +211,10 @@ const ORDER_EXAMPLE = {
 @ApiBearerAuth('authAccessToken')
 @Controller('me')
 export class MeController {
-  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+  constructor(
+    @Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort,
+    @Inject(AUTH_RPC) private readonly auth: AuthRpcPort,
+  ) {}
 
   /**
    * The customer profile behind the token, or `null` when the user has none
@@ -333,6 +345,78 @@ export class MeController {
     }
 
     return { known, unknown };
+  }
+
+  /**
+   * P0.8: erase the caller's account. The sales service answers first — the
+   * ledger and the order table decide whether the account can go — then auth
+   * anonymises the user and revokes every session atomically, and publishes
+   * the event that anonymises the customer master row. The response carries
+   * no data: the token that asked is dead immediately afterwards.
+   */
+  @Delete()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Delete my account (anonymise it, keep the financial history)',
+    description:
+      'Refused with `409 balance_not_zero` while the customer owes or is owed ' +
+      'in any currency, and with `409 open_orders` while an order is still ' +
+      'DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. On success the user row ' +
+      'is anonymised and SUSPENDED, every session is revoked, the customer ' +
+      'master row loses its PII and becomes BLOCKED, and every ledger entry, ' +
+      'order, invoice and payment stays as the financial record. ' +
+      '`403 account_not_deletable` for STAFF/ADMIN accounts, which are ' +
+      'retired through user management. The same token answers 401 on the ' +
+      'next request.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The account is erased; the session is already revoked',
+    schema: zodBodySchema(z.object({ ok: z.literal(true) }).strict()),
+    example: { ok: true },
+  })
+  @ApiResponse({ status: 401, description: 'Missing, invalid or revoked access token' })
+  @ApiResponse({
+    status: 403,
+    description: 'account_not_deletable (a STAFF or ADMIN account)',
+  })
+  @ApiResponse({
+    status: 409,
+    description:
+      'balance_not_zero (the customer has a non-zero balance in some ' +
+      'currency) or open_orders (an order is still in flight)',
+  })
+  @ApiResponse({ status: 502, description: 'A service did not answer' })
+  async deleteMe(
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Req() request: Request,
+  ): Promise<{ ok: true }> {
+    if (claims === undefined) {
+      throw new UnauthorizedException({
+        code: 'missing_token',
+        message: 'Missing bearer token',
+      });
+    }
+
+    const payload: CustomerDeletionCheckMessage = { userId: claims.sub };
+    const check = await this.rpc.call<CustomerDeletionCheckResponse>({
+      queue: SALES_CUSTOMERS_DELETION_CHECK_RPC,
+      request: customerDeletionCheckMessageSchema,
+      payload,
+      response: customerDeletionCheckResponseSchema,
+    });
+    if (!check.ok) {
+      throwRefusal(check.reason);
+    }
+
+    const deleted = await this.auth.deleteAccount({
+      userId: claims.sub,
+      ...requestContext(request),
+    });
+    if (!deleted.ok) {
+      throwRefusal(deleted.reason === 'forbidden' ? 'account_not_deletable' : deleted.reason);
+    }
+    return { ok: true };
   }
 
   @Get('catalog')

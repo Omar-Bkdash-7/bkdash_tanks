@@ -83,6 +83,11 @@ export const ERROR_CATALOG = {
     en: 'The caller does not have the required permission',
     ar: 'ليس لدى المُتصل الصلاحية المطلوبة',
   },
+  account_not_deletable: {
+    status: 403,
+    en: 'This account cannot be deleted from the customer app',
+    ar: 'لا يمكن حذف هذا الحساب من تطبيق العميل',
+  },
   rate_limited: {
     status: 429,
     en: 'Too many attempts, please try again later',
@@ -342,6 +347,16 @@ export const ERROR_CATALOG = {
     status: 409,
     en: 'The customer account is not active',
     ar: 'حساب العميل غير نشط',
+  },
+  balance_not_zero: {
+    status: 409,
+    en: 'The account cannot be deleted while a balance is not zero',
+    ar: 'لا يمكن حذف الحساب مع وجود رصيد غير صفري',
+  },
+  open_orders: {
+    status: 409,
+    en: 'The account cannot be deleted while orders are open',
+    ar: 'لا يمكن حذف الحساب مع وجود طلبات مفتوحة',
   },
   not_confirmable: {
     status: 409,

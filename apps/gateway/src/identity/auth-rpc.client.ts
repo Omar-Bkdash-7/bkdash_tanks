@@ -16,6 +16,7 @@ import {
   AUTH_REFRESH_RPC,
   AUTH_REGISTER_RPC,
   AUTH_USER_CREATE_RPC,
+  AUTH_USER_DELETE_RPC,
   AUTH_USER_SET_PERMISSIONS_RPC,
   AUTH_USER_SET_STATUS_RPC,
   AUTH_USERS_LIST_RPC,
@@ -31,6 +32,8 @@ import {
   authRegisterResponseSchema,
   authUserCreateMessageSchema,
   authUserCreateResponseSchema,
+  authUserDeleteMessageSchema,
+  authUserDeleteResponseSchema,
   authUserSetPermissionsMessageSchema,
   authUserSetPermissionsResponseSchema,
   authUserSetStatusMessageSchema,
@@ -49,6 +52,8 @@ import {
   type AuthRegisterResponse,
   type AuthUserCreateMessage,
   type AuthUserCreateResponse,
+  type AuthUserDeleteMessage,
+  type AuthUserDeleteResponse,
   type AuthUserSetPermissionsMessage,
   type AuthUserSetPermissionsResponse,
   type AuthUserSetStatusMessage,
@@ -249,6 +254,15 @@ export class AuthRpcClient
       request: authUserCreateMessageSchema,
       payload: message,
       response: authUserCreateResponseSchema,
+    });
+  }
+
+  async deleteAccount(message: AuthUserDeleteMessage): Promise<AuthUserDeleteResponse> {
+    return this.call({
+      queue: AUTH_USER_DELETE_RPC,
+      request: authUserDeleteMessageSchema,
+      payload: message,
+      response: authUserDeleteResponseSchema,
     });
   }
 

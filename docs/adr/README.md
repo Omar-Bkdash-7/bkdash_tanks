@@ -166,6 +166,12 @@ Parallel CI, deployment smoke, security scans, load tests, contract freeze, go-l
 
 M7.5–M7.8 deliverables are runbooks, explanations, OpenAPI contract freeze, ADR index (this file), architecture diagrams, and acceptance script — documented in `docs/runbooks/`, `docs/explanation_for_me/`, `docs/api/`, `docs/architecture.md`, and `scripts/acceptance.sh`.
 
+### P0: Mobile-readiness gates (ADR 085)
+
+| ADR | Title | Summary |
+|-----|-------|---------|
+| 085 | Self-service account deletion | `DELETE /v1/me` anonymises the auth user and the sales customer in place, revokes every session, refuses on a non-zero balance or an open order, and retains the ledger/documents as the financial record |
+
 ## Cross-Cutting Themes
 
 ### Events and Saga

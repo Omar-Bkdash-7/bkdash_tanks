@@ -1,4 +1,5 @@
 import {
+  customerDeletionCheckMessageSchema,
   customerMeMessageSchema,
   parseCustomerApproveMessage,
   parseCustomerCreateMessage,
@@ -8,6 +9,7 @@ import {
   parseCustomerUpdateMessage,
   type CustomerApproveResponse,
   type CustomerCreateResponse,
+  type CustomerDeletionCheckResponse,
   type CustomerGetResponse,
   type CustomerMeResponse,
   type CustomerMergeResponse,
@@ -42,6 +44,10 @@ export class CustomerRpcHandlers {
 
   async handleMe(raw: unknown): Promise<CustomerMeResponse> {
     return this.customers.me(customerMeMessageSchema.parse(raw));
+  }
+
+  async handleDeletionCheck(raw: unknown): Promise<CustomerDeletionCheckResponse> {
+    return this.customers.deletionCheck(customerDeletionCheckMessageSchema.parse(raw));
   }
 
   async handleList(raw: unknown): Promise<CustomersListResponse> {

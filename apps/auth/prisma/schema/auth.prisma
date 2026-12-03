@@ -42,6 +42,7 @@ enum AuthEventType {
   ROLE_CHANGED
   PERMISSIONS_CHANGED
   STATUS_CHANGED
+  ACCOUNT_DELETED
 }
 
 model User {

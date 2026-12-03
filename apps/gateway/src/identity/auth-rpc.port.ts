@@ -11,6 +11,8 @@ import type {
   AuthRegisterResponse,
   AuthUserCreateMessage,
   AuthUserCreateResponse,
+  AuthUserDeleteMessage,
+  AuthUserDeleteResponse,
   AuthUserSetPermissionsMessage,
   AuthUserSetPermissionsResponse,
   AuthUserSetStatusMessage,
@@ -39,6 +41,7 @@ export interface AuthRpcPort {
   refresh(message: AuthRefreshMessage): Promise<AuthRefreshResponse>;
   logout(message: AuthLogoutMessage): Promise<AuthLogoutResponse>;
   createUser(message: AuthUserCreateMessage): Promise<AuthUserCreateResponse>;
+  deleteAccount(message: AuthUserDeleteMessage): Promise<AuthUserDeleteResponse>;
   setPermissions(
     message: AuthUserSetPermissionsMessage,
   ): Promise<AuthUserSetPermissionsResponse>;

@@ -57,7 +57,7 @@ Indexes on userId, familyId, expiresAt.
 | id | uuid PK | |
 | userId | uuid? | |
 | email | str(254)? | As entered, lowercase. |
-| type | enum AuthEventType | OTP_REQUESTED, OTP_VERIFIED, OTP_FAILED, OTP_LOCKED, LOGIN, LOGOUT, TOKEN_REFRESHED, TOKEN_REUSE_DETECTED, USER_REGISTERED, USER_CREATED, ROLE_CHANGED, PERMISSIONS_CHANGED, STATUS_CHANGED |
+| type | enum AuthEventType | OTP_REQUESTED, OTP_VERIFIED, OTP_FAILED, OTP_LOCKED, LOGIN, LOGOUT, TOKEN_REFRESHED, TOKEN_REUSE_DETECTED, USER_REGISTERED, USER_CREATED, ROLE_CHANGED, PERMISSIONS_CHANGED, STATUS_CHANGED, ACCOUNT_DELETED |
 | ip | str(45)? | |
 | userAgent | str(300)? | |
 | metadata | json? | Never contains an OTP. |
@@ -83,6 +83,23 @@ Indexes (userId, createdAt) and (type, createdAt).
 5. The refresh token rotates on every use. Reusing a revoked token means possible theft: the whole family is revoked and `TOKEN_REUSE_DETECTED` is logged.
 6. Self-registration creates a CUSTOMER in `PENDING`, activated by the first successful OTP. STAFF accounts are created by an ADMIN with email and phone.
 7. The phone is mandatory and unique (E.164) and is not verified in v1. OTP delivery goes through an abstract channel so SMS or WhatsApp can be added without schema changes.
+
+### Account deletion (P0.8)
+
+`DELETE /v1/me` anonymises a CUSTOMER account instead of deleting the row:
+the id stays (documents reference it), `email`/`phone` become reserved
+non-routable placeholders, `fullName` becomes `Deleted user`, verification and
+last-login timestamps are cleared, the status becomes `SUSPENDED`, every
+refresh token is revoked and its device fields are cleared, and past
+`auth_events.email` values are scrubbed. The `ACCOUNT_DELETED` audit row and
+`auth.user.deleted.v1` event are written in the same transaction.
+
+The customer master row in sales is anonymised on that event (PII cleared,
+status `BLOCKED`, credit terms dropped); ledger entries, orders, invoices,
+payments, returns and their immutable snapshots are retained as the financial
+record. Sales refuses the erasure (`balance_not_zero`, `open_orders`) before
+auth runs; STAFF/ADMIN accounts are retired through user management, not the
+customer app.
 
 ### Permission catalog (constants in code)
 

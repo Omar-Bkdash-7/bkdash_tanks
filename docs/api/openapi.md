@@ -353,6 +353,7 @@ wire, the reference Arabic translation for the app, and the situation.
 | `invalid_code` | 401 | Invalid or expired code | الرمز غير صالح أو منتهي الصلاحية | Wrong OTP; `details.attemptsLeft` when known. |
 | `customer_required` | 401 | A signed-in customer is required | يلزم تسجيل دخول عميل | A `/me/*` route with a non-customer token. |
 | `forbidden` | 403 | The caller does not have the required permission | ليس لدى المُتصل الصلاحية المطلوبة | Role or permission missing. |
+| `account_not_deletable` | 403 | This account cannot be deleted from the customer app | لا يمكن حذف هذا الحساب من تطبيق العميل | STAFF/ADMIN accounts are retired through user management. |
 | `otp_locked` | 429 | Too many attempts, request a new code | محاولات كثيرة جدًا، اطلب رمزًا جديدًا | The attempt budget for this code is spent. |
 | `rate_limited` | 429 | Too many attempts, please try again later | تمّت العديد من المحاولات، حاول لاحقًا | Retryable. |
 | `route_budget_spent` | 429 | Route budget spent for this window | نفدت ميزانية هذا المسار لهذه النافذة | Retryable, per-window. |
@@ -415,6 +416,8 @@ wire, the reference Arabic translation for the app, and the situation.
 | `not_calculated` | 409 | The payroll period has not been calculated | لم تُحسب فترة الرواتب بعد | |
 | `not_approved` | 409 | The payroll period is not approved | فترة الرواتب غير معتمدة | |
 | `customer_inactive` | 409 | The customer account is not active | حساب العميل غير نشط | Order create/confirm for a suspended customer. |
+| `balance_not_zero` | 409 | The account cannot be deleted while a balance is not zero | لا يمكن حذف الحساب مع وجود رصيد غير صفري | `DELETE /v1/me`; any currency with a non-zero ledger sum. |
+| `open_orders` | 409 | The account cannot be deleted while orders are open | لا يمكن حذف الحساب مع وجود طلبات مفتوحة | `DELETE /v1/me`; order in DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. |
 | `not_confirmable` | 409 | The order is not in a state that can be confirmed | الطلب ليس في حالة تسمح بالتأكيد | See the order state matrix. |
 | `not_cancellable` | 409 | The order is not in a state that can be cancelled | الطلب ليس في حالة تسمح بالإلغاء | Invoiced orders are unwound by a return. |
 | `not_rejectable` | 409 | The order is not in a state that can be rejected | الطلب ليس في حالة تسمح بالرفض | Only a REQUESTED order. |
@@ -479,6 +482,52 @@ Status and code are both stable. If a message needs to change wording, it must
 not change the `code` or the HTTP status, and it must keep the same semantic
 meaning. A new code must be added to this table **and** to
 `libs/common/src/errors/error-catalog.ts`, then the JSON regenerated.
+
+## Account deletion and retention (P0.8)
+
+`DELETE /v1/me` accepts no body and no id: the scope is the token's `sub`.
+Sales answers first (`sales.customers.deletion-check`), then auth performs the
+erasure in one transaction. Two refusals are stable:
+
+| code | when |
+|---|---|
+| `409 balance_not_zero` | the customer's ledger sums to a non-zero amount in **any** currency. Currency sums are not netted against each other. |
+| `409 open_orders` | an order is still `DRAFT`, `REQUESTED`, `CONFIRMED` or `PARTIALLY_INVOICED`. |
+
+The check is a pre-flight, not a distributed transaction: the session is
+revoked in the same transaction that anonymises the account, so no further
+self-service write can arrive afterwards.
+
+**Anonymised or removed**
+
+- `users.email` → `deleted-<userId>@deleted.invalid` (RFC 2606 reserved TLD)
+- `users.phone` → `+0` + digits (not a routable E.164 number)
+- `users.fullName` → `Deleted user`; `status` → `SUSPENDED`; verification and
+  last-login timestamps cleared
+- every refresh token: revoked, with `ip`, `userAgent` and `deviceName`
+  cleared; every past `auth_events.email` cleared
+- the customer master row: `contactName`, `phone`, `email`, `address`, `city`,
+  `notes`, `taxNumber` cleared; name → `Deleted customer <code>`; price list
+  and payment terms cleared, credit limit set to `0` (cash only); status →
+  `BLOCKED`
+
+**Retained (financial record)**
+
+The `users.id`, the customer `id`/`code`, every `customer_ledger_entries` row,
+every order, invoice, payment and return, and the `audit_trail` rows stay
+exactly as they were. Document snapshots (`Invoice.customerName`,
+`customerPhone`) are part of the immutable document and are retained with it.
+The ledger is the authoritative financial history and is never rewritten by an
+erasure.
+
+Financial documents and their snapshots are kept for the statutory accounting
+period (indefinitely in v1; no purge job is scheduled). Auth security audit
+rows are kept without the email address; revoked refresh-token rows expire on
+their original `expiresAt`. A re-registration creates a NEW user and customer:
+the erased row remains as the historical counterparty and is never re-linked.
+Notification delivery rows (`notifications`) are a send ledger and keep the
+address they were sent to; they are not linked to `userId` in v1, so this
+erasure does not rewrite them (ADR-085).
 
 ## Breaking changes
 
