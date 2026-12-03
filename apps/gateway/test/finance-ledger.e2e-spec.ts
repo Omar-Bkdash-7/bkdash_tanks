@@ -15,8 +15,10 @@ import {
   FINANCE_ACCOUNTS_LIST_RPC,
   FINANCE_CATEGORIES_LIST_RPC,
   FINANCE_EXPENSES_CREATE_RPC,
+  FINANCE_EXPENSES_LIST_RPC,
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
+  FINANCE_TRANSFERS_LIST_RPC,
 } from '@bkdash/contracts';
 
 import { AppModule } from '../src/app.module.js';
@@ -248,6 +250,56 @@ describe('gateway finance ledger routes (e2e)', () => {
       type: 'CASH',
       isActive: true,
       limit: 100,
+      offset: 0,
+    });
+  });
+
+  // P0.6: both lists existed in finance, with no way for the app to ask.
+  it('lists the expenses with finance:read and forwards the filters', async () => {
+    transport.reply(FINANCE_EXPENSES_LIST_RPC, () => ({
+      ok: true,
+      expenses: [expense],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    }));
+
+    const response = await http()
+      .get('/v1/expenses?status=CONFIRMED&categoryId=' + CATEGORY_ID)
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(200);
+
+    expect(response.body.expenses).toHaveLength(1);
+    expect(response.body.total).toBe(1);
+    expect(response.body.ok).toBeUndefined();
+    expect(transport.calls.at(-1)?.payload).toMatchObject({
+      status: 'CONFIRMED',
+      categoryId: CATEGORY_ID,
+      limit: 50,
+      offset: 0,
+    });
+  });
+
+  it('lists the transfers with finance:read, newest first by request', async () => {
+    transport.reply(FINANCE_TRANSFERS_LIST_RPC, () => ({
+      ok: true,
+      transfers: [transfer],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    }));
+
+    const response = await http()
+      .get(`/v1/transfers?fromAccountId=${transfer.fromAccountId}&status=CONFIRMED`)
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(200);
+
+    expect(response.body.transfers).toHaveLength(1);
+    expect(response.body.total).toBe(1);
+    expect(transport.calls.at(-1)?.payload).toMatchObject({
+      fromAccountId: transfer.fromAccountId,
+      status: 'CONFIRMED',
+      limit: 50,
       offset: 0,
     });
   });

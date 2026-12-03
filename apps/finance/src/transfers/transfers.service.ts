@@ -4,6 +4,8 @@ import type {
   FinanceTransferCreateResponse,
   FinanceTransferGetMessage,
   FinanceTransferGetResponse,
+  FinanceTransfersListMessage,
+  FinanceTransfersListResponse,
   FinanceTransferVoidMessage,
   FinanceTransferVoidResponse,
 } from '@bkdash/contracts';
@@ -277,6 +279,57 @@ export class TransfersService {
         row.fromAccount.currency,
         row.toAccount.currency,
       ),
+    };
+  }
+
+  /**
+   * One page of transfers, newest first (P0.6).
+   *
+   * The filters are the ledger screen's: either account, the status and an
+   * inclusive `transferDate` range where `from` and `to` are each optional, so
+   * "since the first of the month" is one bound and not a fake second one.
+   * `total` counts the FILTERED rows, so a pager can show real page counts.
+   */
+  async list(
+    message: FinanceTransfersListMessage,
+  ): Promise<FinanceTransfersListResponse> {
+    const dates = {
+      ...(message.from === undefined ? {} : { gte: dayValue(message.from) }),
+      ...(message.to === undefined ? {} : { lte: dayValue(message.to) }),
+    };
+    const where: Prisma.AccountTransferWhereInput = {
+      ...(message.fromAccountId === undefined
+        ? {}
+        : { fromAccountId: message.fromAccountId }),
+      ...(message.toAccountId === undefined
+        ? {}
+        : { toAccountId: message.toAccountId }),
+      ...(message.status === undefined ? {} : { status: message.status }),
+      ...(Object.keys(dates).length === 0 ? {} : { transferDate: dates }),
+    };
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.accountTransfer.findMany({
+        where,
+        include: {
+          fromAccount: { select: { currency: true } },
+          toAccount: { select: { currency: true } },
+        },
+        orderBy: [{ transferDate: 'desc' }, { docNo: 'desc' }],
+        take: message.limit,
+        skip: message.offset,
+      }),
+      this.prisma.accountTransfer.count({ where }),
+    ]);
+
+    return {
+      ok: true,
+      transfers: rows.map((row) =>
+        toSnapshot(row, row.fromAccount.currency, row.toAccount.currency),
+      ),
+      total,
+      limit: message.limit,
+      offset: message.offset,
     };
   }
 

@@ -744,6 +744,51 @@ export type FinanceTransferGetResponse = z.infer<
   typeof financeTransferGetResponseSchema
 >;
 
+export const FINANCE_TRANSFERS_LIST_RPC = 'finance.transfers.list';
+
+/**
+ * The transfers, newest first, one page (P0.6: the app had no way to list
+ * them). The filters are the ones a ledger screen reads: the two accounts, the
+ * status, and an inclusive `transferDate` range. `from` alone is an open start
+ * and `to` alone an open end, so a screen can ask for "since the first of the
+ * month" without inventing a second bound.
+ */
+export const financeTransfersListMessageSchema = z
+  .object({
+    fromAccountId: z.uuid().optional(),
+    toAccountId: z.uuid().optional(),
+    status: transferStatusSchema.optional(),
+    from: dateSchema.optional(),
+    to: dateSchema.optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type FinanceTransfersListMessage = z.infer<
+  typeof financeTransfersListMessageSchema
+>;
+
+export function parseFinanceTransfersListMessage(
+  value: unknown,
+): FinanceTransfersListMessage {
+  return financeTransfersListMessageSchema.parse(value);
+}
+
+export const financeTransfersListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    transfers: z.array(accountTransferSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int(),
+    offset: z.int(),
+  })
+  .strict();
+
+export type FinanceTransfersListResponse = z.infer<
+  typeof financeTransfersListResponseSchema
+>;
+
 // ---------------------------------------------------------------------------
 // Daily metrics (M5.8)
 // ---------------------------------------------------------------------------
