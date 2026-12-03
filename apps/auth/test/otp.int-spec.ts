@@ -203,10 +203,10 @@ describe('OtpService + RedisOtpStore (integration)', () => {
       store: dead,
     });
 
-    // `enableOfflineQueue: false` is what makes this immediate: the write does
-    // not wait in a reconnect queue. Verification must throw, never answer
-    // "invalid" (the user would retype) or "ok" (the session would be
-    // granted) while storage is unreachable.
+    // The command timeout and retry bound are what make this bounded: the
+    // write does not wait forever for a reconnect. Verification must throw,
+    // never answer "invalid" (the user would retype) or "ok" (the session
+    // would be granted) while storage is unreachable.
     await expect(failing.issue('login', email)).rejects.toThrow();
     await expect(failing.verify('login', email, '000000')).rejects.toThrow();
     expect(await observer.exists(recordKey(email))).toBe(0);

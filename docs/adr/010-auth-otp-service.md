@@ -131,9 +131,11 @@ required by the task text itself ("phone (E.164 with `libphonenumber-js`)"):
 metadata-driven parsing/formatting is the only correct way to canonicalize
 phones, and hand-rolled regexes accept invalid national numbering.
 `maxRetriesPerRequest: 3` bounds command retries so a dead Redis surfaces as
-a thrown error instead of a hung request, and `enableOfflineQueue: false` is
-what makes that immediate: a command issued while the link is down is not
-parked behind a reconnect. The store implements `onApplicationShutdown` →
+a thrown error instead of a hung request, and `commandTimeout: 5_000` bounds
+the wait the retry bound does not cover. The offline queue stays on: a client
+that has just booted has not connected yet, and disabling the queue fails the
+first request of a healthy process — the bound is time, not a flag. The store
+implements `onApplicationShutdown` →
 `close()` for Nest lifecycle cleanup, and `OtpModule` now hands it the
 optional `LOGGER`, so `otp.redis.connection_error` reaches a log sink
 instead of being dropped.
