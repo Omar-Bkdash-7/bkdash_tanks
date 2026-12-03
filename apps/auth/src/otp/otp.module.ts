@@ -30,18 +30,12 @@ export interface OtpModuleOptions {
 export class OtpModule {
   static forRoot(options: OtpModuleOptions): DynamicModule {
     if (!options.store && !options.redisUrl) {
-      throw new Error(
-        'OtpModule.forRoot requires a redisUrl or an explicit store',
-      );
+      throw new Error('OtpModule.forRoot requires a redisUrl or an explicit store');
     }
 
     const serviceProvider: Provider = {
       provide: OtpService,
-      useFactory: (
-        config: OtpConfig,
-        store: OtpStore,
-        logger?: PinoLogger,
-      ) =>
+      useFactory: (config: OtpConfig, store: OtpStore, logger?: PinoLogger) =>
         new OtpService({
           config,
           store,
@@ -71,9 +65,13 @@ export class OtpModule {
         { provide: OTP_CONFIG, useValue: options.config },
         { provide: OTP_REDIS_URL, useValue: options.redisUrl },
         {
+          // The store logs nothing without a logger, and the module used to
+          // build it with none: `otp.redis.connection_error` never reached a
+          // log sink, so a dying connection was silent until a request failed.
           provide: RedisOtpStore,
-          useFactory: (url: string) => new RedisOtpStore({ url }),
-          inject: [OTP_REDIS_URL],
+          useFactory: (url: string, logger?: PinoLogger) =>
+            new RedisOtpStore({ url, ...(logger ? { logger } : {}) }),
+          inject: [OTP_REDIS_URL, { token: LOGGER, optional: true }],
         },
         { provide: OTP_STORE, useExisting: RedisOtpStore },
         serviceProvider,
@@ -83,11 +81,7 @@ export class OtpModule {
   }
 }
 
-export {
-  OtpService,
-  type OtpIssueOutcome,
-  type OtpVerifyOutcome,
-} from './otp.service.js';
+export { OtpService, type OtpIssueOutcome, type OtpVerifyOutcome } from './otp.service.js';
 export {
   assertOtpPurpose,
   buildOtpKeys,

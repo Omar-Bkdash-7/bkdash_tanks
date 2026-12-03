@@ -117,6 +117,36 @@ class CapturingLogger implements OtpLogger {
   }
 }
 
+/**
+ * Delegates to a healthy store and fails exactly one operation: the shape of
+ * an outage, where `load` may still answer from a warm connection and the
+ * write is what breaks.
+ */
+class ThrowingStore implements OtpStore {
+  constructor(
+    private readonly inner: OtpStore,
+    private readonly failOn: 'issue' | 'claim',
+  ) {}
+
+  async issue(request: OtpStoreIssueRequest): Promise<OtpIssueResult> {
+    if (this.failOn === 'issue') throw new Error('redis unavailable');
+    return this.inner.issue(request);
+  }
+
+  async load(recordKey: string): Promise<OtpRecord | null> {
+    return this.inner.load(recordKey);
+  }
+
+  async claim(
+    recordKey: string,
+    candidateHmac: string,
+    maxAttempts: number,
+  ): Promise<OtpClaimResult> {
+    if (this.failOn === 'claim') throw new Error('redis unavailable');
+    return this.inner.claim(recordKey, candidateHmac, maxAttempts);
+  }
+}
+
 describe('OtpService (fake timers + in-memory store)', () => {
   let store: InMemoryOtpStore;
   let logs: CapturingLogger;
@@ -133,11 +163,8 @@ describe('OtpService (fake timers + in-memory store)', () => {
     return outcome;
   };
 
-  const verify = (
-    email: string,
-    code: string,
-    purpose: OtpPurpose = 'login',
-  ) => service.verify(purpose, email, code);
+  const verify = (email: string, code: string, purpose: OtpPurpose = 'login') =>
+    service.verify(purpose, email, code);
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -178,12 +205,8 @@ describe('OtpService (fake timers + in-memory store)', () => {
 
   it('rejects unknown purposes from JS callers', async () => {
     // The union only guards TypeScript; runtime input must still fail loud.
-    await expect(service.issue('reset' as OtpPurpose, EMAIL)).rejects.toThrow(
-      'purpose',
-    );
-    await expect(
-      service.verify('reset' as OtpPurpose, EMAIL, '123456'),
-    ).rejects.toThrow('purpose');
+    await expect(service.issue('reset' as OtpPurpose, EMAIL)).rejects.toThrow('purpose');
+    await expect(service.verify('reset' as OtpPurpose, EMAIL, '123456')).rejects.toThrow('purpose');
   });
 
   it('reports never-issued identities as not_found', async () => {
@@ -277,20 +300,42 @@ describe('OtpService (fake timers + in-memory store)', () => {
     await issue();
     await verify(EMAIL, '000000');
     await verify(EMAIL, issuedCodes[0]);
-    const serialized = logs.entries
-      .map((entry) => JSON.stringify(entry))
-      .join('\n');
+    const serialized = logs.entries.map((entry) => JSON.stringify(entry)).join('\n');
     expect(serialized).not.toContain(issuedCodes[0]);
     expect(serialized).not.toContain(hmacOf(issuedCodes[0]));
     expect(serialized).not.toContain(EMAIL);
-    expect(serialized).not.toContain(
-      recordKeyOf(EMAIL),
-    );
+    expect(serialized).not.toContain(recordKeyOf(EMAIL));
     // And the outcomes actually got logged with stable, greppable names.
     const msgs = logs.entries.map((entry) => entry.msg);
     expect(msgs).toContain('otp.issued');
     expect(msgs).toContain('otp.verify.invalid');
     expect(msgs).toContain('otp.verify.ok');
+  });
+
+  it('fails closed when the store refuses to record a code', async () => {
+    const broken = new ThrowingStore(store, 'issue');
+    const failing = new OtpService({
+      config: loadOtpConfig({ AUTH_OTP_PEPPER: PEPPER }),
+      store: broken,
+    });
+
+    await expect(failing.issue('login', EMAIL)).rejects.toThrow('redis unavailable');
+    // Nothing was recorded, and no code was handed to the caller to deliver.
+    expect(store.records.size).toBe(0);
+  });
+
+  it('fails closed when the store cannot claim: never ok, never invalid', async () => {
+    const outcome = await issue();
+    const broken = new ThrowingStore(store, 'claim');
+    const failing = new OtpService({
+      config: loadOtpConfig({ AUTH_OTP_PEPPER: PEPPER }),
+      store: broken,
+    });
+
+    // A storage failure must not be dressed as a wrong code (the user would
+    // retype) or as success (the session would be granted): it throws, and
+    // the RPC layer answers the request with an error.
+    await expect(failing.verify('login', EMAIL, outcome.code)).rejects.toThrow('redis unavailable');
   });
 
   it('fails loud when constructed with a weak pepper', () => {
