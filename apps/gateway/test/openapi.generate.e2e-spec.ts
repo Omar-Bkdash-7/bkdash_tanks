@@ -24,10 +24,15 @@ import { collectRouteMeta, collectRouteSchemas } from '../../../scripts/openapi-
 import { AppModule } from '../src/app.module.js';
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
 import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
-import { buildOpenApiDocument, configureGatewayApp } from '../src/gateway.setup.js';
+import {
+  buildOpenApiDocument,
+  configureGatewayApp,
+  hoistInlineSchemas,
+} from '../src/gateway.setup.js';
+import { componentNameOf } from '../src/http/component-names.js';
 import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
 import type { INestApplication } from '@nestjs/common';
-import type { OperationObject } from '@nestjs/swagger';
+import type { OpenAPIObject, OperationObject } from '@nestjs/swagger';
 
 const OUTPUT = process.env['OPENAPI_OUT'];
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -79,6 +84,149 @@ function successShape(schema: Record<string, unknown>): Record<string, unknown> 
   return next;
 }
 
+/**
+ * Replaces a nested object that IS a `@bkdash/contracts` export with a `$ref`
+ * to that export's component (P0.1).
+ *
+ * A response such as `OrderGetResponse` embeds an order snapshot; left inline,
+ * the generated client gets a copy of `OrderSnapshot` inside every response
+ * that carries one, and two copies drift the day one route reshapes its copy.
+ * The shapes come from the contract itself, so a nested match is exactly the
+ * same schema, only named.
+ */
+function canonicalizeNested(document: OpenAPIObject): void {
+  const shapes = new Map<string, string>();
+  // Key order is an artefact of how zod walked the tree, not of the shape: a
+  // nested snapshot rendered inside its parent can order `required` before
+  // `properties` where the standalone export does the opposite.
+  const keyOf = (value: unknown): string =>
+    JSON.stringify(value, (_key, node: unknown) =>
+      node !== null && typeof node === 'object' && !Array.isArray(node)
+        ? Object.fromEntries(
+            Object.entries(node as Record<string, unknown>).sort(([a], [b]) =>
+              a < b ? -1 : 1,
+            ),
+          )
+        : node,
+    );
+
+  for (const [exportName, value] of Object.entries(contracts)) {
+    const isZod =
+      typeof value === 'object' && value !== null && '_zod' in (value as object);
+    if (!exportName.endsWith('Schema') || !isZod) continue;
+    const json = z.toJSONSchema(value as z.ZodType, {
+      io: 'output',
+      target: 'openapi-3.0',
+    });
+    const name = componentNameOf(exportName);
+    if (!shapes.has(keyOf(json))) shapes.set(keyOf(json), name);
+  }
+
+  const rewrite = (node: Record<string, unknown>, owner: string, depth = 0): void => {
+    if (depth > 24) return;
+    const shared = shapes.get(keyOf(node));
+    if (shared !== undefined && shared !== owner) {
+      // The target must exist, or the document points at nothing: a contract
+      // export that no operation returns alone still gets its component here.
+      schemas[shared] ??= { ...node };
+      for (const key of Object.keys(node)) delete node[key];
+      node['$ref'] = `#/components/schemas/${shared}`;
+      return;
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item !== null && typeof item === 'object') {
+            rewrite(item as Record<string, unknown>, owner, depth + 1);
+          }
+        }
+      } else if (value !== null && typeof value === 'object') {
+        rewrite(value as Record<string, unknown>, owner, depth + 1);
+      }
+    }
+  };
+
+  const schemas = document.components?.schemas ?? {};
+  // Two passes: naming a child can expose its parent as a known shape.
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const [name, schema] of Object.entries(schemas)) {
+      rewrite(schema as Record<string, unknown>, name);
+    }
+  }
+}
+
+/**
+ * Every `$ref` in the document that names no `components.schemas` entry: a
+ * generated client cannot resolve one, and a renamed component leaves one.
+ */
+function danglingRefs(document: OpenAPIObject): string[] {
+  const schemas = document.components?.schemas ?? {};
+  const names = [...JSON.stringify(document).matchAll(/#\/components\/schemas\/([A-Za-z0-9_.-]+)/g)]
+    .map((match) => match[1])
+    .filter((name): name is string => name !== undefined);
+  return [...new Set(names)].filter((name) => schemas[name] === undefined);
+}
+
+/**
+ * Registers [schema] under [baseName] and answers the `$ref` (P0.1).
+ *
+ * A shape registered under that name before is reused as-is; a DIFFERENT shape
+ * that wants the same name takes the next suffix rather than overwriting a
+ * component another route already points at.
+ */
+function componentRef(
+  document: OpenAPIObject,
+  baseName: string,
+  schema: Record<string, unknown>,
+): string {
+  document.components ??= {};
+  const schemas = (document.components.schemas ??= {});
+  const shape = JSON.stringify(schema);
+
+  let name = baseName;
+  for (let suffix = 2; schemas[name] !== undefined; suffix += 1) {
+    if (JSON.stringify(schemas[name]) === shape) {
+      return `#/components/schemas/${name}`;
+    }
+    name = `${baseName}_${suffix}`;
+  }
+  schemas[name] = schema;
+  return `#/components/schemas/${name}`;
+}
+
+/**
+ * The inline request and response schemas left in the document (P0.1): an
+ * operation body that is not a `$ref` has no name for the generated client.
+ */
+function countInlineSchemas(document: OpenAPIObject): number {
+  let inline = 0;
+  const check = (schema: unknown): void => {
+    if (schema === undefined) return;
+    if (typeof (schema as { $ref?: unknown }).$ref === 'string') return;
+    inline += 1;
+  };
+  const paths = document.paths as Record<string, Record<string, unknown>>;
+  for (const item of Object.values(paths)) {
+    for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
+      const operation = item[method] as
+        | {
+            requestBody?: { content?: Record<string, { schema?: unknown }> };
+            responses?: Record<
+              string,
+              { content?: Record<string, { schema?: unknown }> }
+            >;
+          }
+        | undefined;
+      if (operation === undefined) continue;
+      check(operation.requestBody?.content?.['application/json']?.schema);
+      for (const response of Object.values(operation.responses ?? {})) {
+        check(response.content?.['application/json']?.schema);
+      }
+    }
+  }
+  return inline;
+}
+
 /** The response content for one operation, when the route's schema is known. */
 type RouteSchemas = Map<
   string,
@@ -104,7 +252,7 @@ type RouteSchemas = Map<
 function responseContentFor(
   operationId: string | undefined,
   routeSchemas: RouteSchemas,
-): { content?: { schema: Record<string, unknown> }; skip?: string } {
+): { content?: { name: string; schema: Record<string, unknown> }; skip?: string } {
   if (operationId === undefined) return { skip: 'no operationId' };
   const entry = routeSchemas.get(operationId);
   if (entry?.schema === undefined) {
@@ -122,7 +270,7 @@ function responseContentFor(
   if (shape === undefined) return { skip: 'union without a single ok branch' };
 
   const returned = entry.returned;
-  if (returned === null) return { content: { schema: shape } };
+  if (returned === null) return { content: { name: componentNameOf(entry.schema), schema: shape } };
   if (returned.spread) return { skip: 'the handler spreads an object' };
 
   const properties = shape['properties'] as Record<string, unknown> | undefined;
@@ -139,7 +287,7 @@ function responseContentFor(
     if (required.length > 0) shape['required'] = required;
     else delete shape['required'];
   }
-  return { content: { schema: shape } };
+  return { content: { name: componentNameOf(entry.schema), schema: shape } };
 }
 
 /**
@@ -150,7 +298,7 @@ function responseContentFor(
 function requestBodyFor(
   operationId: string | undefined,
   routeSchemas: RouteSchemas,
-): { body?: Record<string, unknown>; skip?: string } {
+): { body?: Record<string, unknown>; name?: string; skip?: string } {
   if (operationId === undefined) return {};
   const descriptor = routeSchemas.get(operationId)?.body;
   if (descriptor === undefined) return {};
@@ -188,7 +336,16 @@ function requestBodyFor(
     target = (target as ObjectSchema).partial();
   }
 
+  // The masked body is a shape of its own (the route drops what the gateway
+  // supplies), so it is named after the message it came from plus `Request`.
+  const masked =
+    descriptor.omit !== undefined ||
+    descriptor.pick !== undefined ||
+    descriptor.partial === true;
+  const name = `${componentNameOf(descriptor.schema)}${masked ? 'Request' : ''}`;
+
   return {
+    name,
     body: z.toJSONSchema(target as z.ZodType, {
       io: 'input',
       target: 'openapi-3.0',
@@ -328,7 +485,13 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
         ) {
           (operation as { requestBody?: unknown }).requestBody = {
             required: true,
-            content: { 'application/json': { schema: derivedBody.body } },
+            content: {
+              'application/json': {
+                schema: {
+                  $ref: componentRef(document, derivedBody.name!, derivedBody.body),
+                },
+              },
+            },
           };
           bodiesDocumented += 1;
         } else if (currentBody?.content?.['application/json']?.schema !== undefined) {
@@ -375,14 +538,17 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
           // A modelled hand-written @ApiResponse wins; it is not a gap.
           documented += 1;
         } else if (derived.content !== undefined) {
+          // The example travels WITH the component: a `$ref` cannot carry a
+          // sibling `example` in OpenAPI 3.0.
           const example = existingSchema?.['example'];
+          const shape =
+            example === undefined
+              ? derived.content.schema
+              : { ...derived.content.schema, example };
           response.content = {
             ...response.content,
             'application/json': {
-              schema:
-                example === undefined
-                  ? derived.content.schema
-                  : { ...derived.content.schema, example },
+              schema: { $ref: componentRef(document, derived.content.name, shape) },
             },
           };
           documented += 1;
@@ -414,6 +580,21 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
       0,
     );
     expect(operationCount).toBeGreaterThan(100);
+
+    // The derivation above writes a schema into the body of the route that
+    // already had one, so it can reintroduce an inline model after the
+    // conventions moved them (P0.1). The gate below would catch one, but
+    // naming it here is what the committed file gets.
+    hoistInlineSchemas(document);
+    canonicalizeNested(document);
+
+    const inline = countInlineSchemas(document);
+    console.log(`inline bodies: ${inline} (every one must be a $ref)`);
+    expect(inline, 'every request and response body is a named schema').toBe(0);
+
+    const dangling = danglingRefs(document);
+    console.log(`dangling refs: ${dangling.length}`);
+    expect(dangling, 'every $ref names a component that exists').toEqual([]);
 
     await writeFile(
       resolve(process.cwd(), output),

@@ -1,5 +1,7 @@
-import { Controller, Get, Inject } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { createHash } from 'node:crypto';
+import { Controller, Get, Headers, Inject, Res } from '@nestjs/common';
+import { ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { z } from 'zod';
 import { CONFIG, type AppConfig } from '@bkdash/common';
 import { ORDER_STATE_MATRIX } from '@bkdash/contracts';
@@ -100,14 +102,46 @@ export class ConfigController {
     description:
       'Public: the currency pair, the factory time zone and the fixed money and ' +
       'pagination limits of this `/v1` deployment. Read it once at startup and ' +
-      'cache it; it changes only with a deployment.',
+      'cache it; it changes only with a deployment. It carries an `ETag`, so a ' +
+      'client revalidates with `If-None-Match` and gets a `304` (and no body) ' +
+      'until the deployment changes.',
+  })
+  @ApiHeader({
+    name: 'If-None-Match',
+    required: false,
+    description: 'The `ETag` of the answer already cached; a match answers 304.',
   })
   @ApiResponse({
     status: 200,
     description: 'The deployment configuration',
     schema: zodBodySchema(bootstrapConfigSchema),
   })
-  get(): BootstrapConfig {
+  @ApiResponse({
+    status: 304,
+    description: 'The cached answer is still current; the body is empty',
+  })
+  get(
+    @Headers('if-none-match') ifNoneMatch: string | undefined,
+    @Res({ passthrough: true }) response: Response,
+  ): BootstrapConfig | undefined {
+    const body = this.build();
+    // A deployment fact only changes with a release, so the hash of the answer
+    // IS its version — no counter to keep, and no clock in the body (a
+    // `serverTime` would change the ETag on every request and defeat the 304).
+    const etag = `"${createHash('sha256')
+      .update(JSON.stringify(body))
+      .digest('base64url')
+      .slice(0, 27)}"`;
+    response.setHeader('ETag', etag);
+    response.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    if (ifNoneMatch === etag) {
+      response.status(304);
+      return undefined;
+    }
+    return body;
+  }
+
+  private build(): BootstrapConfig {
     return {
       apiVersion: 'v1',
       contractVersion: CONTRACT_VERSION,
