@@ -2305,12 +2305,28 @@
     },
     "/v1/config": {
       "get": {
-        "description": "Public: the currency pair, the factory time zone and the fixed money and pagination limits of this `/v1` deployment. Read it once at startup and cache it; it changes only with a deployment.",
+        "description": "Public: the currency pair, the factory time zone and the money, pagination and order-state limits of this `/v1` deployment. Read it once at startup and send `If-None-Match` with the `ETag` you kept; a matching tag answers 304 with no body. It changes only with a deployment.",
         "operationId": "ConfigController_get",
         "parameters": [],
         "responses": {
           "200": {
             "description": "The deployment configuration",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator of this body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string",
+                  "example": "\"gk3Q9m0oT1n5V0wJ0m8bW7R2pQk\""
+                }
+              },
+              "Cache-Control": {
+                "description": "Cacheable, and safe to revalidate with the ETag.",
+                "schema": {
+                  "type": "string",
+                  "example": "public, max-age=300"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2318,6 +2334,9 @@
                 }
               }
             }
+          },
+          "304": {
+            "description": "The caller’s copy is current: `If-None-Match` matched the current `ETag`. Empty body by definition; keep the cached copy."
           },
           "400": {
             "description": "Body, query, path or header failed schema validation",
@@ -19015,22 +19034,19 @@
             "type": "object",
             "properties": {
               "amountDecimals": {
-                "type": "number",
-                "enum": [
-                  2
-                ]
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2
               },
               "priceDecimals": {
-                "type": "number",
-                "enum": [
-                  6
-                ]
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6
               },
               "quantityDecimals": {
-                "type": "number",
-                "enum": [
-                  3
-                ]
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
               }
             },
             "required": [
@@ -19044,16 +19060,14 @@
             "type": "object",
             "properties": {
               "defaultLimit": {
-                "type": "number",
-                "enum": [
-                  50
-                ]
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200
               },
               "maxLimit": {
-                "type": "number",
-                "enum": [
-                  200
-                ]
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200
               }
             },
             "required": [

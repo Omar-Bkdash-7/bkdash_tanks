@@ -65,6 +65,8 @@ const config: AppConfig = {
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
   payrollOvertimeCoefficient: 1.5,
+  money: { amountDecimals: 2, priceDecimals: 6, quantityDecimals: 3 },
+  pagination: { defaultLimit: 50, maxLimit: 200 },
 };
 
 /** Polls until `condition` holds or the budget is spent (asserts inside). */
