@@ -995,6 +995,9 @@ describe('gateway sales routes (e2e)', () => {
         permissions: [],
       },
       customer: { customerId: state.meCustomerId, code: 'E2E-C-ME' },
+      // P0.5: the record exists, so provisioning is READY — readiness is not
+      // the same fact as approval or usability.
+      provisioning: 'READY',
     });
     // The HTTP body is a view of the reply, not the RPC envelope.
     expect(linked.body).not.toHaveProperty('ok');
@@ -1007,6 +1010,9 @@ describe('gateway sales routes (e2e)', () => {
       .expect(200);
     expect(unlinked.body.user).toMatchObject({ role: 'STAFF' });
     expect(unlinked.body.customer).toBeNull();
+    // No sales record yet: the app retries with backoff instead of guessing
+    // from a null customer (P0.5).
+    expect(unlinked.body.provisioning).toBe('PENDING');
 
     // And the route is authenticated: no token, no profile.
     const anonymous = await http().get('/v1/me');

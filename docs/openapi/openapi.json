@@ -6005,12 +6005,12 @@
     },
     "/v1/me": {
       "get": {
-        "description": "The one call to make after login. `user` is the token’s verified claims (no database read); `customer` is the sales record linked to that user, or `null` when none is linked — in which case `/me/catalog`, `/me/orders` and `/me/statement` answer `404 not_found` until an admin links the account. No permission is required beyond being signed in.",
+        "description": "The one call to make after login. `user` is the token’s verified claims (no database read); `customer` is the sales record linked to that user, or `null` when none is linked — in which case `/me/catalog`, `/me/orders` and `/me/statement` answer `404 not_found` until the record exists. `provisioning` says whether it exists yet: PENDING right after registration (retry with backoff; the `auth.user.registered.v1` event creates the row) and READY after. READY does not mean usable — read `customer.status`: PENDING_APPROVAL waits for staff, ACTIVE works, BLOCKED refuses ordering. The full per-state table is the `/me/*` state matrix in docs/api/openapi.md. No permission is required beyond being signed in.",
         "operationId": "MeController_me",
         "parameters": [],
         "responses": {
           "200": {
-            "description": "The profile: { user, customer } with customer nullable",
+            "description": "The profile: { user, customer, provisioning } with customer nullable",
             "content": {
               "application/json": {
                 "schema": {
@@ -22625,11 +22625,19 @@
               "notes"
             ],
             "additionalProperties": false
+          },
+          "provisioning": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "READY"
+            ]
           }
         },
         "required": [
           "user",
-          "customer"
+          "customer",
+          "provisioning"
         ],
         "additionalProperties": false
       },

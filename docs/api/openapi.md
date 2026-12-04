@@ -276,6 +276,47 @@ backend will accept instead of hardcoding a copy:
 - an order id that belongs to someone else is `404`, never `403`: the scope is
   `not_found`, so the answer leaks nothing about who owns it.
 
+## The `/me/*` state matrix
+
+A signed-in customer is in one of four states, and each `/me/*` route answers
+differently. `GET /v1/me` reports the state as a pair:
+
+| `provisioning` | `customer.status` | state | what the app shows |
+|---|---|---|---|
+| `PENDING` | (customer is `null`) | **not provisioned** | "setting up your account", retry with backoff |
+| `READY` | `PENDING_APPROVAL` | **pending approval** | "waiting for approval" |
+| `READY` | `ACTIVE` | **active** | the app |
+| `READY` | `BLOCKED` | **blocked** | "contact support" |
+
+`provisioning` answers ONE question — does the sales customer record exist.
+It does not fold in approval: a record waiting for staff is provisioned, and a
+blocked record is provisioned. A `MERGED` tombstone reads as the blocked row.
+
+What each route does per state (the refusal code is the `code` of the error
+envelope):
+
+| route | not provisioned | `PENDING_APPROVAL` | `ACTIVE` | `BLOCKED` |
+|---|---|---|---|---|
+| `GET /me` | 200, `customer: null` | 200 | 200 | 200 |
+| `GET /me/catalog` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders/{orderId}` | `404 not_found` | own orders only, else `404 not_found` | same | same |
+| `GET /me/statement` | `404 not_found` | 200 | 200 | 200 |
+| `POST /me/orders` | `404 not_found` | `409 customer_inactive` | 201 | `409 customer_inactive` |
+| `POST /me/orders/{orderId}/cancel` | `404 not_found` | order state decides (`409 not_cancellable`) | same | same |
+
+Two rules produce the whole table:
+
+- **reads are scoped, not gated**: every `/me/*` route except `GET /me` needs a
+  customer to scope to, and answers `404 not_found` without one. A pending or
+  blocked customer still reads their own data — refusing a customer sight of
+  their own orders is not a security control, it is a support load.
+- **writing an order needs an `ACTIVE` customer**: placing an order answers
+  `409 customer_inactive` otherwise. Cancelling an existing order is NOT
+  gated on customer status; the order's own state decides.
+
+A foreign id is always `404`, never `403`: the scope is `not_found`.
+
 ## Idempotency-Key
 
 | operation | header |

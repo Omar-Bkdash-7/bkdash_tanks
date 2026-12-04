@@ -146,8 +146,23 @@ const meProfileResponseSchema = z
       .strict(),
     /** `null` = no customer is linked yet; the `/me/*` routes answer 404. */
     customer: customerSnapshotSchema.nullable(),
+    /**
+     * Whether the sales record exists yet (P0.5). `PENDING` is the window
+     * after registration, before the `auth.user.registered.v1` event has
+     * created the customer row; `READY` means the row exists — its `status`
+     * then says whether it is usable (see the `/me/*` state matrix).
+     */
+    provisioning: z.enum(['PENDING', 'READY']),
   })
   .strict();
+
+export type Provisioning = 'PENDING' | 'READY';
+
+/**
+ * The four states the `/me/*` surface distinguishes (P0.5). `MERGED` shares
+ * the `BLOCKED` row: both are tombstones for ordering purposes.
+ */
+export type CustomerState = 'NOT_PROVISIONED' | 'PENDING_APPROVAL' | 'ACTIVE' | 'BLOCKED';
 
 interface MeProfile {
   user: {
@@ -156,6 +171,67 @@ interface MeProfile {
     permissions: string[];
   };
   customer: CustomerSnapshot | null;
+  provisioning: Provisioning;
+}
+
+/**
+ * `provisioning` answers ONE question: does the sales customer record exist?
+ *
+ * It deliberately does not fold in approval. A record that exists but waits
+ * for staff is provisioned — the app must show "pending approval", not
+ * "setting up your account" — and a `BLOCKED` record is provisioned too. The
+ * approval axis already travels in `customer.status`; duplicating it here
+ * would make `BLOCKED` look like a provisioning failure forever.
+ *
+ * The app reads the pair:
+ *
+ *   PENDING + customer null          → not provisioned yet; retry with backoff
+ *   READY + status PENDING_APPROVAL  → waiting for staff approval
+ *   READY + status ACTIVE            → usable
+ *   READY + status BLOCKED           → blocked; contact support
+ */
+export function provisioningOf(customer: Pick<CustomerSnapshot, 'status'> | null): Provisioning {
+  return customer === null ? 'PENDING' : 'READY';
+}
+
+/** The matrix row for a customer, `NOT_PROVISIONED` when there is none. */
+export function customerStateOf(
+  customer: Pick<CustomerSnapshot, 'status'> | null,
+): CustomerState {
+  if (customer === null) return 'NOT_PROVISIONED';
+  switch (customer.status) {
+    case 'ACTIVE':
+      return 'ACTIVE';
+    case 'PENDING_APPROVAL':
+      return 'PENDING_APPROVAL';
+    default:
+      // BLOCKED and the MERGED tombstone refuse the same things.
+      return 'BLOCKED';
+  }
+}
+
+/**
+ * The read column of the matrix: every scoped `/me/*` route needs a customer
+ * to scope to, and answers `404 not_found` without one. A pending or blocked
+ * customer still READS their own data — refusal lives on the write routes.
+ */
+export function requireCustomer(customer: CustomerSnapshot | null): CustomerSnapshot {
+  if (customer === null) {
+    throwRefusal('not_found', 'no customer account is linked to this user');
+  }
+  return customer;
+}
+
+/**
+ * The write column: placing an order needs an `ACTIVE` customer, and answers
+ * `409 customer_inactive` otherwise. The sales service re-checks this (it is
+ * the owner of the rule); doing it here too means the app gets the refusal
+ * without a service round trip and the matrix has one executable source.
+ */
+export function assertOrderable(customer: Pick<CustomerSnapshot, 'status'>): void {
+  if (customer.status !== 'ACTIVE') {
+    throwRefusal('customer_inactive');
+  }
 }
 
 const KEY_DESCRIPTION =
@@ -261,11 +337,7 @@ export class MeController {
 
   /** The customer behind the token; `not_found` when none is linked (M4.3). */
   private async account(claims: AccessTokenClaims | undefined): Promise<CustomerSnapshot> {
-    const customer = await this.accountOrNull(claims);
-    if (customer === null) {
-      throwRefusal('not_found', 'no customer account is linked to this user');
-    }
-    return customer;
+    return requireCustomer(await this.accountOrNull(claims));
   }
 
   @Get()
@@ -275,12 +347,18 @@ export class MeController {
       'The one call to make after login. `user` is the token’s verified claims ' +
       '(no database read); `customer` is the sales record linked to that user, ' +
       'or `null` when none is linked — in which case `/me/catalog`, ' +
-      '`/me/orders` and `/me/statement` answer `404 not_found` until an admin ' +
-      'links the account. No permission is required beyond being signed in.',
+      '`/me/orders` and `/me/statement` answer `404 not_found` until the record ' +
+      'exists. `provisioning` says whether it exists yet: PENDING right after ' +
+      'registration (retry with backoff; the `auth.user.registered.v1` event ' +
+      'creates the row) and READY after. READY does not mean usable — read ' +
+      '`customer.status`: PENDING_APPROVAL waits for staff, ACTIVE works, ' +
+      'BLOCKED refuses ordering. The full per-state table is the `/me/*` state ' +
+      'matrix in docs/api/openapi.md. No permission is required beyond being ' +
+      'signed in.',
   })
   @ApiResponse({
     status: 200,
-    description: 'The profile: { user, customer } with customer nullable',
+    description: 'The profile: { user, customer, provisioning } with customer nullable',
     schema: zodBodySchema(meProfileResponseSchema),
   })
   @ApiResponse({ status: 401, description: 'Missing, invalid or revoked access token' })
@@ -302,6 +380,7 @@ export class MeController {
         permissions: claims.permissions,
       },
       customer,
+      provisioning: provisioningOf(customer),
     };
   }
 
@@ -560,6 +639,7 @@ export class MeController {
     }
 
     const customer = await this.account(claims);
+    assertOrderable(customer);
     if (body.lines.some((line) => line.unitPrice !== undefined)) {
       assertClaim(claims, 'sales:override-price', 'a manual line price');
     }
