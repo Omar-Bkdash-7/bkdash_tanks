@@ -4,6 +4,11 @@ Date: 2026-12-04. Backend `main` at `eb46c3e`; audit branch
 `docs/p0-gate-audit`. The gate definitions are the platform plan's
 `docs/platform/docs/tasks/p0.md` (P0.1–P0.9).
 
+The plan's first line says P0 work happens in the **backend repository** and
+follows its conventions, verification record included. The frontend
+`verification/` folder holds the P1/P2 records; this record stays next to the
+backend code, commands and PRs it cites. P0.8's record follows the same rule.
+
 This record answers one question per gate: **does the backend on `main` do
 what the gate asks, and what is the evidence?** "Holds" means every build and
 verify bullet is satisfied. "Partial" names the bullets that are not. P0.8 is
