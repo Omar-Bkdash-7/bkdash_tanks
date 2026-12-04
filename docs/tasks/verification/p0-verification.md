@@ -19,7 +19,7 @@ waiting in PR #45, because one task is one PR.
 
 | gate | status | short reason |
 | --- | --- | --- |
-| P0.1 — generated, enforced OpenAPI | **partial** | 144 typed operations and the compatibility gate hold; OpenAPI lint fails, `Idempotency-Key` covers 13 of 81 mutations, and `servers` is one origin, not per environment. |
+| P0.1 — generated, enforced OpenAPI | **partial** | 144 typed operations and the compatibility gate hold; only `ErrorEnvelope` is a named schema (P2.1 is blocked on that), OpenAPI lint fails, `Idempotency-Key` covers 13 of 81 mutations, and `servers` is one origin. |
 | P0.2 — stable localisable errors | **partial** | catalogue, JSON export, correlation id and the docs table hold; validation issues have `path` + `message` but no `code`, no test enumerates the refusal reasons, and three production routes fall back to the uncatalogued `invalid`. |
 | P0.3 — exchange-rate routes | **partial** | current rate + write exist; `/current` and paged history do not, and the customer-scoped rate question is still open. |
 | P0.4 — config and version endpoint | **partial** | the bootstrap route is shipped; ETag, `serverTime`, OTP settings, app versions, feature flags, support and `currencyDecimals` are missing. |
@@ -46,7 +46,8 @@ says "run it against staging".
   `docs/tasks/verification/m7.9-verification.md`).
 - A direct audit of `docs/openapi/openapi.json` found **0 bare-object request
   bodies** and **0 success responses without a schema**. Every operation
-  carries `x-permission`; the shared `ErrorEnvelope` component exists.
+  carries `x-permission`; the shared `ErrorEnvelope` component exists. The
+  bodies are inline, not named components (see below).
 - The contract is git-tracked at `docs/openapi/openapi.json`, and
   `.github/workflows/contract-check.yml` runs both the freshness gate and the
   compatibility gate. `scripts/contract-diff.mjs` is ESM, uses
@@ -67,6 +68,12 @@ says "run it against staging".
 
 ### What does not hold
 
+- **Only one model is a named component.** `components.schemas` contains
+  exactly `ErrorEnvelope`; every other request and response body is inline
+  under its path. The frontend's P2.1 is explicitly blocked on named schemas
+  (`docs/platform/docs/tasks/p2.md`), because generating a client from inline
+  bodies yields one anonymous class per endpoint. This is a P0.1 follow-up,
+  not a cosmetic one: P2.1 cannot start until the DTOs have stable names.
 - **The document does not pass an OpenAPI linter.** On 2026-12-04,
   `npx @redocly/cli@2.87.0 lint docs/openapi/openapi.json` reported
   **32 errors**:
@@ -317,7 +324,8 @@ accepting connections; the same source and commands were used.
 
 ## Next work this audit points at
 
-1. P0.1: change the six `@ApiBearerAuth()` decorators to
+1. P0.1: name every request/response model in `components.schemas` (the
+   P2.1 unblocker), change the six `@ApiBearerAuth()` decorators to
    `@ApiBearerAuth('authAccessToken')`, add the three missing summaries, and
    decide the per-environment `servers` list. Add `Idempotency-Key` to the
    remaining state transitions or narrow the gate's wording.
