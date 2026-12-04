@@ -43,8 +43,18 @@ const ERROR_ENVELOPE_SCHEMA = {
     details: {
       type: 'object',
       additionalProperties: true,
-      description: 'Optional, code-specific (details.issues for validation).',
-      example: { issues: [{ path: ['lines', 0], message: 'Unknown item' }] },
+      description:
+        'Optional, code-specific. For a validation failure: one entry per field, ' +
+        '{ path (dotted), code, message } — `code` is a catalogued field code.',
+      example: {
+        issues: [
+          {
+            path: 'lines.0.quantity',
+            code: 'too_small',
+            message: 'Too small: expected string to have >=1 characters',
+          },
+        ],
+      },
     },
     correlationId: {
       type: 'string',

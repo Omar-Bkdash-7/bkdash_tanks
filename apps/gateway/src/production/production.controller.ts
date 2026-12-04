@@ -85,10 +85,13 @@ import {
   runsListMessageSchema,
   runsListResponseSchema,
   type AccessTokenClaims,
+  type BomCreateResponse,
   type BomsListMessage,
   type BomsListResponse,
+  type EquipmentCreateResponse,
   type EquipmentListMessage,
   type EquipmentListResponse,
+  type FuelCreateResponse,
   type FuelLogsListMessage,
   type FuelLogsListResponse,
   type RunsListMessage,
@@ -223,17 +226,16 @@ export class EquipmentController {
     @Body(new ZodValidationPipe(equipmentCreateBody))
     body: z.infer<typeof equipmentCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      equipment?: unknown;
-      reason?: string;
-    }>({
+    // The reply is validated against `equipmentCreateResponseSchema`, whose
+    // failure branch REQUIRES `reason`, so it is total: no fallback code can
+    // reach a client (P0.2).
+    const response = await this.rpc.call<EquipmentCreateResponse>({
       queue: PRODUCTION_EQUIPMENT_CREATE_RPC,
       request: equipmentCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: equipmentCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { equipment: response.equipment };
   }
 
@@ -318,17 +320,13 @@ export class BomsController {
     @Body(new ZodValidationPipe(bomCreateBody))
     body: z.infer<typeof bomCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      bom?: unknown;
-      reason?: string;
-    }>({
+    const response = await this.rpc.call<BomCreateResponse>({
       queue: PRODUCTION_BOMS_CREATE_RPC,
       request: bomCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: bomCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { bom: response.bom };
   }
 
@@ -633,17 +631,13 @@ export class FuelUsageController {
     @Body(new ZodValidationPipe(fuelCreateBody))
     body: z.infer<typeof fuelCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      log?: unknown;
-      reason?: string;
-    }>({
+    const response = await this.rpc.call<FuelCreateResponse>({
       queue: PRODUCTION_FUEL_CREATE_RPC,
       request: fuelCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: fuelCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { log: response.log };
   }
 
