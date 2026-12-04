@@ -241,6 +241,7 @@ export function parseLogoutMessage(value: unknown): AuthLogoutMessage {
 export const AUTH_USER_CREATE_RPC = 'auth.user.create';
 export const AUTH_USER_SET_PERMISSIONS_RPC = 'auth.user.set-permissions';
 export const AUTH_USER_SET_STATUS_RPC = 'auth.user.set-status';
+export const AUTH_USER_DELETE_RPC = 'auth.user.delete';
 export const AUTH_USERS_LIST_RPC = 'auth.users.list';
 /** Named in the catalog (12-events.md): notification to auth. */
 export const AUTH_USERS_BY_PERMISSION_RPC = 'auth.users.by-permission';
@@ -382,6 +383,39 @@ export type AuthUserSetStatusResponse = z.infer<
   typeof authUserSetStatusResponseSchema
 >;
 
+/**
+ * Self-service erasure behind `DELETE /v1/me` (P0.8): the caller's own
+ * `userId` — never a body field on the HTTP route — and the audit context.
+ * Only a CUSTOMER may use it; staff and admin accounts are retired through
+ * user management, not through the customer app.
+ */
+export const authUserDeleteMessageSchema = z
+  .object({
+    userId: z.uuid(),
+    ...requestContext,
+  })
+  .strict();
+
+export type AuthUserDeleteMessage = z.infer<typeof authUserDeleteMessageSchema>;
+
+/**
+ * The deletion is idempotent in effect (the anonymised row is written with
+ * stable placeholders), but a second call cannot arrive with a live token:
+ * deletion revokes every session. `not_found` is the race where the row was
+ * already removed by another path; `forbidden` is a non-CUSTOMER account.
+ */
+export const authUserDeleteResponseSchema = z.union([
+  z.object({ ok: z.literal(true) }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['forbidden', 'not_found']),
+    })
+    .strict(),
+]);
+
+export type AuthUserDeleteResponse = z.infer<typeof authUserDeleteResponseSchema>;
+
 /** Paged listing for an admin UI. Defaults: newest first, 20 per page. */
 export const authUsersListMessageSchema = z
   .object({
@@ -468,6 +502,10 @@ export function parseUserSetStatusMessage(
   value: unknown,
 ): AuthUserSetStatusMessage {
   return authUserSetStatusMessageSchema.parse(value);
+}
+
+export function parseUserDeleteMessage(value: unknown): AuthUserDeleteMessage {
+  return authUserDeleteMessageSchema.parse(value);
 }
 
 export function parseUsersListMessage(value: unknown): AuthUsersListMessage {

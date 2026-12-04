@@ -19,9 +19,16 @@ the money representation, and the versioning and deprecation policy.
 
 1. `GET /v1/config` — **public, no token**. The deployment's bootstrap facts:
    base and secondary currency, the factory time zone, the money and pagination
-   limits, the access-token lifetime, and `orderStates` (the order state
-   matrix, below). Read it once at startup and cache it; it changes only with
-   a deployment.
+   limits, the access-token lifetime, the OTP resend interval
+   (`auth.otpResendIntervalSeconds`, the seconds between two requests for a
+   code — optional in the schema, always sent, like the `Idempotency-Key`
+   ADR-084 made optional; absent means a gateway older than the field), and
+   `orderStates` (the order state matrix, below). Read it once at
+   startup and cache it; it changes only with    a deployment. It answers with an `ETag` and `Cache-Control: public, max-age=0,
+   must-revalidate`, so the client revalidates with `If-None-Match` and gets a
+   `304` with no body until the deployment changes. There is deliberately no
+   `serverTime` in the body: a clock would change the ETag on every request and
+   defeat the 304, and nothing reads it yet.
 2. `POST /v1/auth/otp/request` then `POST /v1/auth/otp/verify` — the login. The
    verify answer is the token pair.
 3. `GET /v1/me` — who the token belongs to: `{ user, customer }`. `customer`
@@ -56,16 +63,26 @@ bare root are infrastructure, not contract, and are excluded from
 
 ## Base URLs (`servers`)
 
-`openapi.json` names the origin that generated it in `servers`:
+`openapi.json` lists every deployment it is published for in `servers`:
 
 ```json
-"servers": [{ "url": "https://api.example.com", "description": "..." }]
+"servers": [
+  { "url": "https://api.example.com", "description": "Production" },
+  { "url": "https://api.staging.example.com", "description": "Staging" }
+]
 ```
 
 - The URL is the **origin only**; every path in the document already carries
   `/v1`, so a client appends the path to the server, not `/v1` + path.
-- It is set by `GATEWAY_PUBLIC_URL` when the file is generated. A local
-  generation without that variable documents `http://localhost:3000`.
+- The list comes from configuration: `GATEWAY_PUBLIC_URLS` is a comma-separated
+  list of `url` or `url|description` entries, one per environment the contract
+  is published for. `GATEWAY_PUBLIC_URL` (one origin) is still honoured.
+- With neither variable set, the file documents `http://localhost:3000` and its
+  description says the generation ran without a configured origin. That is the
+  truth for a laptop run, and the OpenAPI linter warns about it on purpose: the
+  warning disappears only when the committed contract names a real origin.
+- `docs/openapi/openapi.json` is currently generated without a staging or
+  production origin, because the staging environment (P0.9) does not exist yet.
 - Environment selection is a client configuration concern: a staging build
   points its base URL at the staging origin, which is expected to serve the
   same frozen contract. The contract does not branch per environment.
@@ -112,6 +129,17 @@ Every operation declares `x-permission`, the permission strings the caller's
 ### Request and response bodies
 
 - Request bodies are JSON (`application/json`).
+- **Every request body and every success response is a named component** in
+  `components.schemas`, referenced with `$ref`; no operation carries an inline
+  object body. The name comes from the contract schema the route validates
+  with — `orderCreateMessageSchema` → `OrderCreateRequest`,
+  `orderCreateResponseSchema` → `OrderCreateResponse` — so a DTO used by two
+  endpoints is ONE class in the generated client (ADR-086).
+- Generation fails when an operation has no model, when a `$ref` does not
+  resolve, or when a documented operation has no gateway route, so the naming
+  rule cannot rot silently.
+- Examples live on the media type, not inside the schema, so a component is a
+  shape and every use keeps its own example.
 - Collection reads return a page object, not a bare array (see Pagination).
 - Single-resource reads wrap the resource in a named field, e.g.
   `{ "customer": {...} }`, `{ "invoice": {...} }`. This keeps the contract
@@ -255,6 +283,137 @@ backend will accept instead of hardcoding a copy:
 - an order id that belongs to someone else is `404`, never `403`: the scope is
   `not_found`, so the answer leaks nothing about who owns it.
 
+## The `/me/*` state matrix
+
+A signed-in customer is in one of four states, and each `/me/*` route answers
+differently. `GET /v1/me` reports the state as a pair:
+
+| `provisioning` | `customer.status` | state | what the app shows |
+|---|---|---|---|
+| `PENDING` | (customer is `null`) | **not provisioned** | "setting up your account", retry with backoff |
+| `READY` | `PENDING_APPROVAL` | **pending approval** | "waiting for approval" |
+| `READY` | `ACTIVE` | **active** | the app |
+| `READY` | `BLOCKED` | **blocked** | "contact support" |
+
+`provisioning` answers ONE question — does the sales customer record exist.
+It does not fold in approval: a record waiting for staff is provisioned, and a
+blocked record is provisioned. A `MERGED` tombstone reads as the blocked row.
+
+What each route does per state (the refusal code is the `code` of the error
+envelope):
+
+| route | not provisioned | `PENDING_APPROVAL` | `ACTIVE` | `BLOCKED` |
+|---|---|---|---|---|
+| `GET /me` | 200, `customer: null` | 200 | 200 | 200 |
+| `GET /me/catalog` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders/{orderId}` | `404 not_found` | own orders only, else `404 not_found` | same | same |
+| `GET /me/statement` | `404 not_found` | 200 | 200 | 200 |
+| `POST /me/orders` | `404 not_found` | `409 customer_inactive` | 201 | `409 customer_inactive` |
+| `POST /me/orders/{orderId}/cancel` | `404 not_found` | order state decides (`409 not_cancellable`) | same | same |
+
+Two rules produce the whole table:
+
+- **reads are scoped, not gated**: every `/me/*` route except `GET /me` needs a
+  customer to scope to, and answers `404 not_found` without one. A pending or
+  blocked customer still reads their own data — refusing a customer sight of
+  their own orders is not a security control, it is a support load.
+- **writing an order needs an `ACTIVE` customer**: placing an order answers
+  `409 customer_inactive` otherwise. Cancelling an existing order is NOT
+  gated on customer status; the order's own state decides.
+
+A foreign id is always `404`, never `403`: the scope is `not_found`.
+
+## Read models the apps need (P0.6)
+
+| route | permission | answers |
+|---|---|---|
+| `GET /expenses` | `finance:read` | paged expenses: date range, account, status |
+| `GET /transfers` | `finance:read` | paged transfers: date range, account, status |
+| `GET /customers/{id}/exposure` | `sales:read` | the customer's credit exposure in base |
+| `GET /reports/receivables-aging` | `reports:read` | open invoices by aging bucket, as of a date |
+
+Every one of them is a READ of a computation a service already owns — the
+gateway publishes it rather than recomputing it, because a second definition
+of "outstanding" or "overdue" is a number that disagrees with the ledger.
+
+### Exposure: currency and as-of
+
+`GET /customers/{id}/exposure` answers the balances per currency, converted to
+base with **the gateway's cached official rate for the secondary currency** —
+not a query parameter. The answer echoes the rate in `fxRate` (`null` when no
+secondary balance exists, so nobody has to guess whether a conversion
+happened). `exposureBase` is the balances in base, `creditLimitBase -
+exposureBase` is the headroom (`null` = no limit, `0` = cash only), and
+`overLimit` is the same verdict the order guard applies.
+
+*As of now*: the ledger is read at the moment of the call. Two callers cannot
+get different answers for the same ledger, and a payment that lands between two
+calls changes the figure — which is the point of reading the ledger, not the
+report cache.
+
+If the gateway holds no official rate and the customer has a secondary-currency
+balance, the call is `422 missing_fx_rate`: it does not guess a rate.
+
+### Receivables aging: the day matters
+
+`GET /reports/receivables-aging?asOf=&currency=&customerId=` returns every
+invoice that still owes something with its `daysOverdue` and `bucket`, plus
+totals per currency and per bucket. `asOf` defaults to today and is **echoed in
+the answer**: the same call tomorrow buckets the same invoice differently, so
+the response always says which day it is about.
+
+The rows are not paginated: aging is a total, and a page would make the totals
+lie. `currency` and `customerId` narrow the report, they do not page it.
+
+## Exchange rates and customer pricing (P0.3)
+
+| route | permission | answers |
+|---|---|---|
+| `GET /exchange-rates` | `finance:read` | one row per currency: the latest rate that has taken effect |
+| `GET /exchange-rates/current` | `finance:read` | the same answer; the name P0.3 gives it, use this in new clients |
+| `GET /exchange-rates/history` | `finance:read` | the rate log, newest first, keyset-paged |
+| `POST /exchange-rates` | `rates:write` | records a rate from `effectiveAt` (default now) |
+
+The log is on `/history` rather than on the collection because `GET
+/exchange-rates` is published and already answers "the current rate per
+currency": giving that path a paged body would be a breaking change a shipped
+client cannot survive. `/current` is therefore an alias rather than a move.
+
+A rate is **base units per one unit of the currency**, and the base currency
+has no row — it is worth one of itself, which is why setting one is `422
+base_currency`.
+
+`current` filters `effectiveAt <= now`. The log does **not**: a future-dated
+rate is a queued fact the finance screen must show, and it prices nothing
+until its instant arrives.
+
+### Paging the log
+
+`GET /exchange-rates/history?currency=&from=&to=&limit=&cursor=`. `from`/`to` bound
+`effectiveAt` inclusively, `limit` defaults to 50 and is capped at 200, and
+`from` after `to` is `400 body_validation`.
+
+The cursor is **keyset**, not an offset: it encodes the last row's
+`(effectiveAt, id)`, so a rate entered between two pages can neither be
+returned twice nor skipped. `nextCursor: null` means the last page; the
+client sends the previous `nextCursor` back as `cursor`. A cursor this route
+did not issue is `400 body_validation` rather than a silently empty page.
+
+### Who prices a customer order
+
+**The server.** `POST /me/orders` refuses `fxRate` with `422
+forbidden_field`, and the order is converted with the official rate that is
+current when it is priced; the rate used is stored on the order. The app never
+sends one. The decision and its alternatives are ADR-087.
+
+Consequence for the client: a price shown before saving is an estimate. The
+converted total is authoritative only after the order is recorded, and the app
+should label it that way instead of treating a draft as a quote.
+
+These routes are back-office: a sales reader does not need them, because the
+rate it cares about is embedded in the priced documents it already reads.
+
 ## Idempotency-Key
 
 | operation | header |
@@ -315,8 +474,9 @@ HTTP status still matters for flow control (retry, back off, re-authenticate):
 ### Status rules
 
 - **400** — the request was malformed: body, query, path or header failed its
-  schema. Codes: `body_validation`, `query_validation`, `path_validation`,
-  `header_validation`.
+  schema. Top-level codes: `body_validation`, `query_validation`,
+  `path_validation`, `header_validation`. Each entry of `details.issues` also
+  carries a per-field `code` (the rows below marked "field issue").
 - **401 / 403** — no token, a bad or revoked token, or a permission the caller
   does not hold.
 - **404** — the addressed resource does not exist (`*_not_found`).
@@ -338,10 +498,20 @@ wire, the reference Arabic translation for the app, and the situation.
 
 | code | status | English message | Arabic message | notes |
 |---|---|---|---|---|
-| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | `details.issues` lists `{ path, message }`. |
+| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | `details.issues` lists `{ path, code, message }`. |
 | `query_validation` | 400 | Query failed schema validation | فشل معاملات الاستعلام في التحقق | Includes an unknown query parameter (strict schemas). |
 | `path_validation` | 400 | A path parameter is invalid | معامل مسار غير صالح | Mostly a malformed UUID. |
 | `header_validation` | 400 | A required header is missing or invalid | عنوان مطلوب مفقود أو غير صالح | E.g. missing `Idempotency-Key`. |
+| `required` | 400 | A required field is missing | حقل مطلوب مفقود | Field issue: the key was absent. |
+| `invalid_type` | 400 | The value has the wrong type | قيمة من نوع غير صحيح | Field issue: e.g. a number where a decimal string is expected. |
+| `too_small` | 400 | The value is below the minimum | القيمة أقل من الحد الأدنى | Field issue: length, size or numeric floor. |
+| `too_big` | 400 | The value is above the maximum | القيمة أعلى من الحد الأقصى | Field issue: length, size or numeric ceiling. |
+| `invalid_string` | 400 | The text does not match the required format | النص لا يطابق الصيغة المطلوبة | Field issue: pattern, UUID, date or E.164 format. |
+| `not_multiple_of` | 400 | The value is not a permitted multiple | القيمة ليست من مضاعفات مسموحة | Field issue: a step constraint. |
+| `unrecognized_keys` | 400 | The object has fields this request does not accept | يحتوي الكائن على حقول لا يقبلها الطلب | Field issue: an unknown key in a strict object. |
+| `invalid_union` | 400 | The value matches none of the accepted shapes | القيمة لا تطابق أي شكل مقبول | Field issue: a discriminated body or the error envelope itself. |
+| `invalid_value` | 400 | The value is not one of the accepted values | القيمة ليست من القيم المقبولة | Field issue: a literal or enum mismatch; also the field-code fallback. |
+| `custom` | 400 | A field rule refused the value | رفضت قاعدة الحقل القيمة | Field issue: a `.refine()` rule, e.g. `from` after `to`. |
 
 ### Identity and rate limiting
 
@@ -353,6 +523,7 @@ wire, the reference Arabic translation for the app, and the situation.
 | `invalid_code` | 401 | Invalid or expired code | الرمز غير صالح أو منتهي الصلاحية | Wrong OTP; `details.attemptsLeft` when known. |
 | `customer_required` | 401 | A signed-in customer is required | يلزم تسجيل دخول عميل | A `/me/*` route with a non-customer token. |
 | `forbidden` | 403 | The caller does not have the required permission | ليس لدى المُتصل الصلاحية المطلوبة | Role or permission missing. |
+| `account_not_deletable` | 403 | This account cannot be deleted from the customer app | لا يمكن حذف هذا الحساب من تطبيق العميل | STAFF/ADMIN accounts are retired through user management. |
 | `otp_locked` | 429 | Too many attempts, request a new code | محاولات كثيرة جدًا، اطلب رمزًا جديدًا | The attempt budget for this code is spent. |
 | `rate_limited` | 429 | Too many attempts, please try again later | تمّت العديد من المحاولات، حاول لاحقًا | Retryable. |
 | `route_budget_spent` | 429 | Route budget spent for this window | نفدت ميزانية هذا المسار لهذه النافذة | Retryable, per-window. |
@@ -376,6 +547,10 @@ wire, the reference Arabic translation for the app, and the situation.
 | `user_not_found` | 404 | User not found | المستخدم غير موجود | Identity administration. |
 | `period_not_found` | 404 | Payroll period not found | فترة الرواتب غير موجودة | |
 | `unknown_customer` | 404 | Unknown customer | عميل غير معروف | An order or read naming a customer that does not exist. |
+| `run_not_found` | 404 | No such production run | لا يوجد تشغيل إنتاج بهذا المعرّف | |
+| `recipe_not_found` | 404 | No such recipe | لا توجد وصفة بهذا المعرّف | A BOM/recipe id that does not exist. |
+| `equipment_not_found` | 404 | No such equipment | لا توجد معدة بهذا المعرّف | |
+| `fuel_item_not_found` | 404 | No such fuel item | لا يوجد صنف وقود بهذا المعرّف | The fuel item id is not a stocked item. |
 
 ### Conflict (409)
 
@@ -415,6 +590,8 @@ wire, the reference Arabic translation for the app, and the situation.
 | `not_calculated` | 409 | The payroll period has not been calculated | لم تُحسب فترة الرواتب بعد | |
 | `not_approved` | 409 | The payroll period is not approved | فترة الرواتب غير معتمدة | |
 | `customer_inactive` | 409 | The customer account is not active | حساب العميل غير نشط | Order create/confirm for a suspended customer. |
+| `balance_not_zero` | 409 | The account cannot be deleted while a balance is not zero | لا يمكن حذف الحساب مع وجود رصيد غير صفري | `DELETE /v1/me`; any currency with a non-zero ledger sum. |
+| `open_orders` | 409 | The account cannot be deleted while orders are open | لا يمكن حذف الحساب مع وجود طلبات مفتوحة | `DELETE /v1/me`; order in DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. |
 | `not_confirmable` | 409 | The order is not in a state that can be confirmed | الطلب ليس في حالة تسمح بالتأكيد | See the order state matrix. |
 | `not_cancellable` | 409 | The order is not in a state that can be cancelled | الطلب ليس في حالة تسمح بالإلغاء | Invoiced orders are unwound by a return. |
 | `not_rejectable` | 409 | The order is not in a state that can be rejected | الطلب ليس في حالة تسمح بالرفض | Only a REQUESTED order. |
@@ -431,6 +608,44 @@ wire, the reference Arabic translation for the app, and the situation.
 | `invalid_currency` | 422 | Invalid currency | عملة غير صالحة | Currency not in the allowed set. |
 | `invalid_line` | 422 | A document line is invalid | سطر مستند غير صالح | |
 | `invalid_amount` | 422 | Invalid amount | مبلغ غير صالح | |
+| `forbidden_field` | 422 | A field in this request is set by the server | حقل في هذا الطلب تحدده الخدمة فقط | E.g. `fxRate`, `discountAmount` or `taxAmount` on a customer order; `details` names it. |
+| `archived` | 422 | The record is archived and cannot change | السجل مؤرشف ولا يمكن تعديله | |
+| `merged_customer` | 422 | The customer was merged into another customer | تم دمج العميل في عميل آخر | |
+| `self_merge` | 422 | A customer cannot be merged into itself | لا يمكن دمج العميل في نفسه | |
+| `target_has_user` | 422 | The target customer already has a login | العميل الهدف لديه حساب دخول بالفعل | Merge target selection. |
+| `target_not_available` | 422 | The target customer cannot be merged into | لا يمكن الدمج في العميل الهدف | Already merged or blocked. |
+| `empty_invoice` | 422 | An invoice needs at least one line | الفاتورة تحتاج بندًا واحدًا على الأقل | |
+| `empty_return` | 422 | A return needs at least one line | المرتجع يحتاج بندًا واحدًا على الأقل | |
+| `nothing_to_invoice` | 422 | There is nothing left to invoice | لا يوجد ما يمكن فوترته | Every ordered quantity is already invoiced. |
+| `order_not_invoiceable` | 422 | The order cannot be invoiced in its current state | لا يمكن فوترة الطلب في حالته الحالية | |
+| `order_not_confirmed` | 422 | The order is not confirmed | الطلب غير مؤكد | |
+| `invoice_not_confirmed` | 422 | The invoice is not confirmed | الفاتورة غير مؤكدة | |
+| `over_invoiced` | 422 | The quantity exceeds what the order allows | الكمية تتجاوز ما يسمح به الطلب | |
+| `unknown_order` | 422 | Unknown order | طلب غير معروف | |
+| `unknown_price_list` | 422 | Unknown price list | قائمة أسعار غير معروفة | |
+| `unknown_line` | 422 | Unknown line | بند غير معروف | |
+| `lines_not_allowed` | 422 | This request does not take lines | هذا الطلب لا يقبل بنودًا | |
+| `duplicate_item_tier` | 422 | The item already has a tier for this quantity | للصنف شريحة لهذه الكمية بالفعل | Price-list tiers. |
+| `currency_mismatch` | 422 | The currency does not match the document | العملة لا تطابق المستند | |
+| `customer_mismatch` | 422 | The record belongs to another customer | السجل يخص عميلًا آخر | A `/me` route asked for a foreign document. |
+| `tank_spec_required` | 422 | A tank needs its specification | الخزان يحتاج مواصفاته | |
+| `tank_spec_not_allowed` | 422 | Only a tank takes a specification | المواصفات للخزانات فقط | |
+| `duplicate_line` | 422 | The same line appears more than once | البند نفسه متكرر | |
+| `duplicate_material` | 422 | The same input material appears more than once | المادة الداخلة نفسها متكررة | |
+| `duplicate_output` | 422 | The same output appears more than once | الناتج نفسه متكرر | |
+| `invalid_quantity` | 422 | The quantity is invalid | الكمية غير صالحة | |
+| `not_planned` | 422 | The run is not in the planned state | التشغيل ليس في حالة التخطيط | |
+| `not_editable` | 422 | The document is not editable in its current state | المستند غير قابل للتعديل في حالته الحالية | |
+| `not_completable` | 422 | The run cannot be completed in its current state | لا يمكن إكمال التشغيل في حالته الحالية | |
+| `not_registered` | 422 | The consumption is not registered yet | الاستهلاك غير مسجل بعد | |
+| `not_resendable` | 422 | The run cannot be re-sent in its current state | لا يمكن إعادة إرسال التشغيل في حالته الحالية | |
+| `not_reversible` | 422 | The run cannot be reversed in its current state | لا يمكن عكس التشغيل في حالته الحالية | |
+| `not_voidable` | 422 | The document cannot be voided in its current state | لا يمكن إلغاء المستند في حالته الحالية | Fuel log void. |
+| `recipe_not_active` | 422 | The recipe is not active | الوصفة غير مفعّلة | |
+| `unknown_account` | 422 | Unknown account | حساب غير معروف | |
+| `inactive_account` | 422 | The account is not active | الحساب غير مفعّل | |
+| `same_account` | 422 | The source and destination accounts are the same | حساب المصدر والوجهة نفسه | |
+| `unknown_material` | 422 | Unknown material | مادة غير معروفة | |
 | `invalid_fx_rate` | 422 | Invalid exchange rate | سعر صرف غير صالح | |
 | `invalid_allocation` | 422 | Invalid payment allocation | تخصيص دفعة غير صالح | |
 | `allocation_exceeds_outstanding` | 422 | The allocation exceeds the outstanding amount | التخصيص يتجاوز المبلغ المتبقي | |
@@ -480,6 +695,52 @@ not change the `code` or the HTTP status, and it must keep the same semantic
 meaning. A new code must be added to this table **and** to
 `libs/common/src/errors/error-catalog.ts`, then the JSON regenerated.
 
+## Account deletion and retention (P0.8)
+
+`DELETE /v1/me` accepts no body and no id: the scope is the token's `sub`.
+Sales answers first (`sales.customers.deletion-check`), then auth performs the
+erasure in one transaction. Two refusals are stable:
+
+| code | when |
+|---|---|
+| `409 balance_not_zero` | the customer's ledger sums to a non-zero amount in **any** currency. Currency sums are not netted against each other. |
+| `409 open_orders` | an order is still `DRAFT`, `REQUESTED`, `CONFIRMED` or `PARTIALLY_INVOICED`. |
+
+The check is a pre-flight, not a distributed transaction: the session is
+revoked in the same transaction that anonymises the account, so no further
+self-service write can arrive afterwards.
+
+**Anonymised or removed**
+
+- `users.email` → `deleted-<userId>@deleted.invalid` (RFC 2606 reserved TLD)
+- `users.phone` → `+0` + digits (not a routable E.164 number)
+- `users.fullName` → `Deleted user`; `status` → `SUSPENDED`; verification and
+  last-login timestamps cleared
+- every refresh token: revoked, with `ip`, `userAgent` and `deviceName`
+  cleared; every past `auth_events.email` cleared
+- the customer master row: `contactName`, `phone`, `email`, `address`, `city`,
+  `notes`, `taxNumber` cleared; name → `Deleted customer <code>`; price list
+  and payment terms cleared, credit limit set to `0` (cash only); status →
+  `BLOCKED`
+
+**Retained (financial record)**
+
+The `users.id`, the customer `id`/`code`, every `customer_ledger_entries` row,
+every order, invoice, payment and return, and the `audit_trail` rows stay
+exactly as they were. Document snapshots (`Invoice.customerName`,
+`customerPhone`) are part of the immutable document and are retained with it.
+The ledger is the authoritative financial history and is never rewritten by an
+erasure.
+
+Financial documents and their snapshots are kept for the statutory accounting
+period (indefinitely in v1; no purge job is scheduled). Auth security audit
+rows are kept without the email address; revoked refresh-token rows expire on
+their original `expiresAt`. A re-registration creates a NEW user and customer:
+the erased row remains as the historical counterparty and is never re-linked.
+Notification delivery rows (`notifications`) are a send ledger and keep the
+address they were sent to; they are not linked to `userId` in v1, so this
+erasure does not rewrite them (ADR-085).
+
 ## Breaking changes
 
 A breaking change for the `/v1` contract is any of:
@@ -501,6 +762,27 @@ Allowed, non-breaking changes include:
 - adding a new response status (e.g. documenting a retryable 429 on a route
   that previously only returned 200/400/401);
 - adding examples or descriptions.
+
+## Models live in `components.schemas`
+
+Every request body and every response body of the document is a `$ref` into
+`components.schemas`; an operation never carries an inline object, and no
+`$ref` names a component that does not exist.
+
+A model takes its name from the `@bkdash/contracts` export it came from:
+`orderSnapshotSchema` → `OrderSnapshot`, `orderGetResponseSchema` →
+`OrderGetResponse`, `financeExchangeRateSetMessageSchema` (masked by the route)
+→ `FinanceExchangeRateSetMessageRequest`. A schema that is nested inside a
+response — the order snapshot inside `OrderGetResponse`, the line inside the
+snapshot — is replaced by a `$ref` to the same export's component, so the
+client gets ONE `OrderSnapshot` instead of a copy per response that embeds it.
+What keeps a per-operation name (`<operationId>_request`/`_response`, 49 of
+303 today) is a schema a controller defines locally, not a contract export:
+`ConfigController_get_response` is the gateway's own composition.
+
+The gates are in `apps/gateway/test/openapi.generate.e2e-spec.ts`: a document
+with one inline body, or one `$ref` to a missing component, fails generation.
+Today: **303** components, **0** inline bodies, **0** dangling refs.
 
 The `Contract check` job enforces this automatically for the fields it can
 detect statically (see `.github/workflows/contract-check.yml` and

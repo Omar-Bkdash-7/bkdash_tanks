@@ -166,6 +166,17 @@ Parallel CI, deployment smoke, security scans, load tests, contract freeze, go-l
 
 M7.5–M7.8 deliverables are runbooks, explanations, OpenAPI contract freeze, ADR index (this file), architecture diagrams, and acceptance script — documented in `docs/runbooks/`, `docs/explanation_for_me/`, `docs/api/`, `docs/architecture.md`, and `scripts/acceptance.sh`.
 
+### P0: Mobile-readiness gates (ADR 085–)
+
+The gate the mobile program depends on: a contract a client can be generated
+from.
+
+| ADR | Title | Summary |
+|-----|-------|---------|
+| 085 | Self-service account deletion | `DELETE /v1/me` anonymises the auth user and the sales customer in place, revokes every session, refuses on a non-zero balance or an open order, and retains the ledger/documents as the financial record |
+| 086 | Named contract schemas | Every DTO is a `components.schemas` entry named after its contract export (`orderCreateMessageSchema` → `OrderCreateRequest`), referenced with `$ref`; generation fails on an inline body, a dangling `$ref` or an undocumented route |
+| 087 | Customer order pricing | The server converts a customer order with the official rate current at pricing time and stores it; the client sends no `fxRate` (`422 forbidden_field`), so a client cannot price itself. No customer-scoped rate route |
+
 ## Cross-Cutting Themes
 
 ### Events and Saga

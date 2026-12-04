@@ -32,6 +32,7 @@ function fakeAuth(): { port: AuthRpcPort; fake: Fake } {
     refresh: vi.fn(),
     logout: vi.fn(),
     createUser: vi.fn(),
+    deleteAccount: vi.fn(),
     setPermissions: vi.fn(),
     setStatus: vi.fn(),
     listUsers: vi.fn(),

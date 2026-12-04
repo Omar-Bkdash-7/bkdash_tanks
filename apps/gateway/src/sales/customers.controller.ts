@@ -14,6 +14,7 @@ import {
   ApiBearerAuth,
   ApiBody,
   ApiOperation,
+  ApiParam,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -21,6 +22,7 @@ import { z } from 'zod';
 import {
   SALES_CUSTOMERS_APPROVE_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
+  SALES_CUSTOMERS_EXPOSURE_RPC,
   SALES_CUSTOMERS_GET_RPC,
   SALES_CUSTOMERS_LIST_RPC,
   SALES_CUSTOMERS_MERGE_RPC,
@@ -43,6 +45,8 @@ import {
   customersListMessageSchema,
   customersListResponseSchema,
   salesCurrencySchema,
+  salesExposureMessageSchema,
+  salesExposureResponseSchema,
   salesOpeningBalanceMessageSchema,
   salesOpeningBalanceResponseSchema,
   salesStatementFormatSchema,
@@ -62,15 +66,20 @@ import {
   type CustomerUpdateResponse,
   type CustomersListMessage,
   type CustomersListResponse,
+  type SalesExposureMessage,
+  type SalesExposureResponse,
   type SalesOpeningBalanceMessage,
   type SalesOpeningBalanceResponse,
   type SalesStatementEntry,
   type SalesStatementMessage,
   type SalesStatementResponse,
-} from '@bkdash/contracts';import { CurrentUser } from '../auth/current-user.decorator.js';
+} from '@bkdash/contracts';
+import { CONFIG, type AppConfig } from '@bkdash/common';
+import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
-import { DOMAIN_RPC } from '../tokens.js';
+import { DOMAIN_RPC, EXCHANGE_RATES } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
+import type { ExchangeRateCache } from '../finance/exchange-rates.js';
 import { actorOf } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
@@ -154,7 +163,11 @@ const CUSTOMER_EXAMPLE = {
 @ApiBearerAuth('authAccessToken')
 @Controller('customers')
 export class CustomersController {
-  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+  constructor(
+    @Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort,
+    @Inject(EXCHANGE_RATES) private readonly exchangeRates: ExchangeRateCache,
+    @Inject(CONFIG) private readonly config: AppConfig,
+  ) {}
 
   @Get()
   @RequirePermissions('sales:read')
@@ -359,6 +372,58 @@ export class CustomersController {
       throwRefusal(response.reason);
     }
     return { entry: response.entry };
+  }
+
+  /**
+   * P0.6: the exposure an order guard applies, readable before an order is
+   * attempted. The rate is the gateway's cached official one — never a query
+   * parameter — so two callers cannot get two answers for the same ledger.
+   */
+  @Get(':customerId/exposure')
+  @RequirePermissions('sales:read')
+  @ApiParam({ name: 'customerId', format: 'uuid' })
+  @ApiOperation({
+    summary: 'A customer’s credit exposure, in base currency',
+    description:
+      'The customer’s balances per currency, converted to base with the ' +
+      'deployment’s official rate for the secondary currency; `fxRate` in the ' +
+      'answer is the rate that was used and is `null` when no secondary ' +
+      'balance exists. `exposureBase` is the balances in base, ' +
+      '`creditLimitBase - exposureBase` is the headroom (`null` = no limit, ' +
+      '`0` = cash only), and `overLimit` is the same verdict the order guard ' +
+      'applies. **As of now**: the ledger is read at the moment of the call, ' +
+      'so the figure moves with every invoice and payment.',
+  })
+  @ApiResponse({ status: 200, description: 'The exposure (and the rate used)' })
+  @ApiResponse({ status: 404, description: 'customer_not_found' })
+  @ApiResponse({
+    status: 422,
+    description: 'missing_fx_rate | invalid_fx_rate — the gateway holds no official rate',
+  })
+  async exposure(
+    @Param('customerId', new ZodValidationPipe(customerIdSchema))
+    customerId: string,
+  ): Promise<Omit<SalesExposureResponse, 'ok'>> {
+    const rate = this.exchangeRates.official(this.config.secondaryCurrency);
+    const fxRate = rate === undefined ? undefined : rate.toFixed(6);
+    const payload: SalesExposureMessage = {
+      customerId,
+      ...(fxRate === undefined ? {} : { fxRate }),
+    };
+    const response = await this.rpc.call<SalesExposureResponse>({
+      queue: SALES_CUSTOMERS_EXPOSURE_RPC,
+      request: salesExposureMessageSchema,
+      payload,
+      response: salesExposureResponseSchema,
+    });
+    if (!response.ok) {
+      throwRefusal(response.reason);
+    }
+    return {
+      fxRate: response.fxRate,
+      customers: response.customers,
+      totalExposureBase: response.totalExposureBase,
+    };
   }
 
   @Get(':customerId/statement')

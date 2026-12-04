@@ -47,6 +47,61 @@ export const ERROR_CATALOG = {
     ar: 'عنوان مطلوب مفقود أو غير صالح',
   },
 
+  // --- Per-field validation issues (400, inside details.issues[].code) ------
+  // These never travel as the top-level `code`: they are the discriminator on
+  // each entry of `details.issues`, so the app can put the message under the
+  // right field and translate it without parsing English (P0.2).
+  required: {
+    status: 400,
+    en: 'A required field is missing',
+    ar: 'حقل مطلوب مفقود',
+  },
+  invalid_type: {
+    status: 400,
+    en: 'The value has the wrong type',
+    ar: 'قيمة من نوع غير صحيح',
+  },
+  too_small: {
+    status: 400,
+    en: 'The value is below the minimum',
+    ar: 'القيمة أقل من الحد الأدنى',
+  },
+  too_big: {
+    status: 400,
+    en: 'The value is above the maximum',
+    ar: 'القيمة أعلى من الحد الأقصى',
+  },
+  invalid_string: {
+    status: 400,
+    en: 'The text does not match the required format',
+    ar: 'النص لا يطابق الصيغة المطلوبة',
+  },
+  not_multiple_of: {
+    status: 400,
+    en: 'The value is not a permitted multiple',
+    ar: 'القيمة ليست من مضاعفات مسموحة',
+  },
+  unrecognized_keys: {
+    status: 400,
+    en: 'The object has fields this request does not accept',
+    ar: 'يحتوي الكائن على حقول لا يقبلها الطلب',
+  },
+  invalid_union: {
+    status: 400,
+    en: 'The value matches none of the accepted shapes',
+    ar: 'القيمة لا تطابق أي شكل مقبول',
+  },
+  invalid_value: {
+    status: 400,
+    en: 'The value is not one of the accepted values',
+    ar: 'القيمة ليست من القيم المقبولة',
+  },
+  custom: {
+    status: 400,
+    en: 'A field rule refused the value',
+    ar: 'رفضت قاعدة الحقل القيمة',
+  },
+
   // --- Identity and rate limiting ----------------------------------------
   missing_token: {
     status: 401,
@@ -82,6 +137,11 @@ export const ERROR_CATALOG = {
     status: 403,
     en: 'The caller does not have the required permission',
     ar: 'ليس لدى المُتصل الصلاحية المطلوبة',
+  },
+  account_not_deletable: {
+    status: 403,
+    en: 'This account cannot be deleted from the customer app',
+    ar: 'لا يمكن حذف هذا الحساب من تطبيق العميل',
   },
   rate_limited: {
     status: 429,
@@ -343,6 +403,16 @@ export const ERROR_CATALOG = {
     en: 'The customer account is not active',
     ar: 'حساب العميل غير نشط',
   },
+  balance_not_zero: {
+    status: 409,
+    en: 'The account cannot be deleted while a balance is not zero',
+    ar: 'لا يمكن حذف الحساب مع وجود رصيد غير صفري',
+  },
+  open_orders: {
+    status: 409,
+    en: 'The account cannot be deleted while orders are open',
+    ar: 'لا يمكن حذف الحساب مع وجود طلبات مفتوحة',
+  },
   not_confirmable: {
     status: 409,
     en: 'The order is not in a state that can be confirmed',
@@ -499,6 +569,226 @@ export const ERROR_CATALOG = {
     status: 422,
     en: 'The base currency has no exchange rate',
     ar: 'العملة الأساسية ليس لها سعر صرف',
+  },
+
+  /** A field a client tried to set that only the server may set (P0.5). */
+  forbidden_field: {
+    status: 422,
+    en: 'A field in this request is set by the server',
+    ar: 'حقل في هذا الطلب تحدده الخدمة فقط',
+  },
+
+  // --- Sales: orders, invoices, returns, customers ------------------------
+  archived: {
+    status: 422,
+    en: 'The record is archived and cannot change',
+    ar: 'السجل مؤرشف ولا يمكن تعديله',
+  },
+  merged_customer: {
+    status: 422,
+    en: 'The customer was merged into another customer',
+    ar: 'تم دمج العميل في عميل آخر',
+  },
+  self_merge: {
+    status: 422,
+    en: 'A customer cannot be merged into itself',
+    ar: 'لا يمكن دمج العميل في نفسه',
+  },
+  target_has_user: {
+    status: 422,
+    en: 'The target customer already has a login',
+    ar: 'العميل الهدف لديه حساب دخول بالفعل',
+  },
+  target_not_available: {
+    status: 422,
+    en: 'The target customer cannot be merged into',
+    ar: 'لا يمكن الدمج في العميل الهدف',
+  },
+  empty_invoice: {
+    status: 422,
+    en: 'An invoice needs at least one line',
+    ar: 'الفاتورة تحتاج بندًا واحدًا على الأقل',
+  },
+  empty_return: {
+    status: 422,
+    en: 'A return needs at least one line',
+    ar: 'المرتجع يحتاج بندًا واحدًا على الأقل',
+  },
+  nothing_to_invoice: {
+    status: 422,
+    en: 'There is nothing left to invoice',
+    ar: 'لا يوجد ما يمكن فوترته',
+  },
+  order_not_invoiceable: {
+    status: 422,
+    en: 'The order cannot be invoiced in its current state',
+    ar: 'لا يمكن فوترة الطلب في حالته الحالية',
+  },
+  order_not_confirmed: {
+    status: 422,
+    en: 'The order is not confirmed',
+    ar: 'الطلب غير مؤكد',
+  },
+  invoice_not_confirmed: {
+    status: 422,
+    en: 'The invoice is not confirmed',
+    ar: 'الفاتورة غير مؤكدة',
+  },
+  over_invoiced: {
+    status: 422,
+    en: 'The quantity exceeds what the order allows',
+    ar: 'الكمية تتجاوز ما يسمح به الطلب',
+  },
+  unknown_order: {
+    status: 422,
+    en: 'Unknown order',
+    ar: 'طلب غير معروف',
+  },
+  unknown_price_list: {
+    status: 422,
+    en: 'Unknown price list',
+    ar: 'قائمة أسعار غير معروفة',
+  },
+  unknown_line: {
+    status: 422,
+    en: 'Unknown line',
+    ar: 'بند غير معروف',
+  },
+  lines_not_allowed: {
+    status: 422,
+    en: 'This request does not take lines',
+    ar: 'هذا الطلب لا يقبل بنودًا',
+  },
+  duplicate_item_tier: {
+    status: 422,
+    en: 'The item already has a tier for this quantity',
+    ar: 'للصنف شريحة لهذه الكمية بالفعل',
+  },
+  currency_mismatch: {
+    status: 422,
+    en: 'The currency does not match the document',
+    ar: 'العملة لا تطابق المستند',
+  },
+  customer_mismatch: {
+    status: 422,
+    en: 'The record belongs to another customer',
+    ar: 'السجل يخص عميلًا آخر',
+  },
+  tank_spec_required: {
+    status: 422,
+    en: 'A tank needs its specification',
+    ar: 'الخزان يحتاج مواصفاته',
+  },
+  tank_spec_not_allowed: {
+    status: 422,
+    en: 'Only a tank takes a specification',
+    ar: 'المواصفات للخزانات فقط',
+  },
+
+  // --- Production: runs, recipes, fuel ------------------------------------
+  duplicate_line: {
+    status: 422,
+    en: 'The same line appears more than once',
+    ar: 'البند نفسه متكرر',
+  },
+  duplicate_material: {
+    status: 422,
+    en: 'The same input material appears more than once',
+    ar: 'المادة الداخلة نفسها متكررة',
+  },
+  duplicate_output: {
+    status: 422,
+    en: 'The same output appears more than once',
+    ar: 'الناتج نفسه متكرر',
+  },
+  invalid_quantity: {
+    status: 422,
+    en: 'The quantity is invalid',
+    ar: 'الكمية غير صالحة',
+  },
+  not_planned: {
+    status: 422,
+    en: 'The run is not in the planned state',
+    ar: 'التشغيل ليس في حالة التخطيط',
+  },
+  not_editable: {
+    status: 422,
+    en: 'The document is not editable in its current state',
+    ar: 'المستند غير قابل للتعديل في حالته الحالية',
+  },
+  not_completable: {
+    status: 422,
+    en: 'The run cannot be completed in its current state',
+    ar: 'لا يمكن إكمال التشغيل في حالته الحالية',
+  },
+  not_registered: {
+    status: 422,
+    en: 'The consumption is not registered yet',
+    ar: 'الاستهلاك غير مسجل بعد',
+  },
+  not_resendable: {
+    status: 422,
+    en: 'The run cannot be re-sent in its current state',
+    ar: 'لا يمكن إعادة إرسال التشغيل في حالته الحالية',
+  },
+  not_reversible: {
+    status: 422,
+    en: 'The run cannot be reversed in its current state',
+    ar: 'لا يمكن عكس التشغيل في حالته الحالية',
+  },
+  not_voidable: {
+    status: 422,
+    en: 'The document cannot be voided in its current state',
+    ar: 'لا يمكن إلغاء المستند في حالته الحالية',
+  },
+  recipe_not_active: {
+    status: 422,
+    en: 'The recipe is not active',
+    ar: 'الوصفة غير مفعّلة',
+  },
+
+  // --- Finance: accounts, expenses, transfers -----------------------------
+  unknown_account: {
+    status: 422,
+    en: 'Unknown account',
+    ar: 'حساب غير معروف',
+  },
+  inactive_account: {
+    status: 422,
+    en: 'The account is not active',
+    ar: 'الحساب غير مفعّل',
+  },
+  same_account: {
+    status: 422,
+    en: 'The source and destination accounts are the same',
+    ar: 'حساب المصدر والوجهة نفسه',
+  },
+
+  // --- Not found: the service-level resource names ------------------------
+  run_not_found: {
+    status: 404,
+    en: 'No such production run',
+    ar: 'لا يوجد تشغيل إنتاج بهذا المعرّف',
+  },
+  recipe_not_found: {
+    status: 404,
+    en: 'No such recipe',
+    ar: 'لا توجد وصفة بهذا المعرّف',
+  },
+  equipment_not_found: {
+    status: 404,
+    en: 'No such equipment',
+    ar: 'لا توجد معدة بهذا المعرّف',
+  },
+  fuel_item_not_found: {
+    status: 404,
+    en: 'No such fuel item',
+    ar: 'لا يوجد صنف وقود بهذا المعرّف',
+  },
+  unknown_material: {
+    status: 422,
+    en: 'Unknown material',
+    ar: 'مادة غير معروفة',
   },
 
   // --- Infrastructure ----------------------------------------------------

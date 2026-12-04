@@ -47,7 +47,7 @@ export const reportPeriodQuery = z
 type ReportPeriodQuery = z.infer<typeof reportPeriodQuery>;
 
 @ApiTags('finance')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('reports')
 export class ReportsController {
   constructor(

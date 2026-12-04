@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpCode,
@@ -9,6 +10,7 @@ import {
   Param,
   Post,
   Query,
+  Req,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -25,6 +27,7 @@ import { z } from 'zod';
 import {
   INVENTORY_AVAILABILITY_CHECK_RPC,
   SALES_CATALOG_ITEMS_RPC,
+  SALES_CUSTOMERS_DELETION_CHECK_RPC,
   SALES_CUSTOMERS_ME_RPC,
   SALES_CUSTOMERS_STATEMENT_RPC,
   SALES_ORDERS_CANCEL_RPC,
@@ -36,6 +39,8 @@ import {
   catalogItemSchema,
   catalogItemsMessageSchema,
   catalogItemsResponseSchema,
+  customerDeletionCheckMessageSchema,
+  customerDeletionCheckResponseSchema,
   customerMeMessageSchema,
   customerMeResponseSchema,
   customerSnapshotSchema,
@@ -59,6 +64,8 @@ import {
   type CatalogItemsMessage,
   type CustomerMeMessage,
   type CustomerMeResponse,
+  type CustomerDeletionCheckMessage,
+  type CustomerDeletionCheckResponse,
   type CustomerSnapshot,
   type OrderCancelMessage,
   type OrderCancelResponse,
@@ -72,11 +79,13 @@ import {
   type SalesStatementMessage,
   type SalesStatementResponse,
 } from '@bkdash/contracts';
+import type { Request } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import { assertClaim } from '../auth/claim-checks.js';
-import { DOMAIN_RPC } from '../tokens.js';
+import { AUTH_RPC, DOMAIN_RPC } from '../tokens.js';
 import type { DomainRpcPort } from '../domain/domain-rpc.port.js';
-import { actorOf } from '../identity/identity.request-context.js';
+import type { AuthRpcPort } from '../identity/auth-rpc.port.js';
+import { actorOf, requestContext } from '../identity/identity.request-context.js';
 import { throwRefusal } from '../http/refusals.js';
 import { ZodValidationPipe } from '../http/zod-validation.pipe.js';
 import { zodBodySchema } from '../http/api-schema.js';
@@ -145,8 +154,23 @@ const meProfileResponseSchema = z
       .strict(),
     /** `null` = no customer is linked yet; the `/me/*` routes answer 404. */
     customer: customerSnapshotSchema.nullable(),
+    /**
+     * Whether the sales record exists yet (P0.5). `PENDING` is the window
+     * after registration, before the `auth.user.registered.v1` event has
+     * created the customer row; `READY` means the row exists — its `status`
+     * then says whether it is usable (see the `/me/*` state matrix).
+     */
+    provisioning: z.enum(['PENDING', 'READY']).optional(),
   })
   .strict();
+
+export type Provisioning = 'PENDING' | 'READY';
+
+/**
+ * The four states the `/me/*` surface distinguishes (P0.5). `MERGED` shares
+ * the `BLOCKED` row: both are tombstones for ordering purposes.
+ */
+export type CustomerState = 'NOT_PROVISIONED' | 'PENDING_APPROVAL' | 'ACTIVE' | 'BLOCKED';
 
 interface MeProfile {
   user: {
@@ -155,6 +179,67 @@ interface MeProfile {
     permissions: string[];
   };
   customer: CustomerSnapshot | null;
+  provisioning: Provisioning;
+}
+
+/**
+ * `provisioning` answers ONE question: does the sales customer record exist?
+ *
+ * It deliberately does not fold in approval. A record that exists but waits
+ * for staff is provisioned — the app must show "pending approval", not
+ * "setting up your account" — and a `BLOCKED` record is provisioned too. The
+ * approval axis already travels in `customer.status`; duplicating it here
+ * would make `BLOCKED` look like a provisioning failure forever.
+ *
+ * The app reads the pair:
+ *
+ *   PENDING + customer null          → not provisioned yet; retry with backoff
+ *   READY + status PENDING_APPROVAL  → waiting for staff approval
+ *   READY + status ACTIVE            → usable
+ *   READY + status BLOCKED           → blocked; contact support
+ */
+export function provisioningOf(customer: Pick<CustomerSnapshot, 'status'> | null): Provisioning {
+  return customer === null ? 'PENDING' : 'READY';
+}
+
+/** The matrix row for a customer, `NOT_PROVISIONED` when there is none. */
+export function customerStateOf(
+  customer: Pick<CustomerSnapshot, 'status'> | null,
+): CustomerState {
+  if (customer === null) return 'NOT_PROVISIONED';
+  switch (customer.status) {
+    case 'ACTIVE':
+      return 'ACTIVE';
+    case 'PENDING_APPROVAL':
+      return 'PENDING_APPROVAL';
+    default:
+      // BLOCKED and the MERGED tombstone refuse the same things.
+      return 'BLOCKED';
+  }
+}
+
+/**
+ * The read column of the matrix: every scoped `/me/*` route needs a customer
+ * to scope to, and answers `404 not_found` without one. A pending or blocked
+ * customer still READS their own data — refusal lives on the write routes.
+ */
+export function requireCustomer(customer: CustomerSnapshot | null): CustomerSnapshot {
+  if (customer === null) {
+    throwRefusal('not_found', 'no customer account is linked to this user');
+  }
+  return customer;
+}
+
+/**
+ * The write column: placing an order needs an `ACTIVE` customer, and answers
+ * `409 customer_inactive` otherwise. The sales service re-checks this (it is
+ * the owner of the rule); doing it here too means the app gets the refusal
+ * without a service round trip and the matrix has one executable source.
+ */
+export function assertOrderable(customer: Pick<CustomerSnapshot, 'status'>): void {
+  if (customer.status !== 'ACTIVE') {
+    throwRefusal('customer_inactive');
+  }
 }
 
 const KEY_DESCRIPTION =
@@ -192,6 +277,36 @@ const createOrderBodySchema = orderCreateMessageSchema.omit({
   idempotencyKey: true,
 });
 
+/**
+ * Order fields a CUSTOMER_APP order may not set (P0.5).
+ *
+ * They are the server's: the official rate, the factory day, the discount,
+ * the tax, the delivery fee and the staff note. Because the body schema still
+ * declares them, sending one is a `422 forbidden_field` that NAMES the field —
+ * the mistake the client should see — instead of a silently dropped value the
+ * customer believes was applied (the audit's highest-risk gap), or a 400 about
+ * the object's shape.
+ *
+ * The line-level `discountAmount` is refused the same way. A line `unitPrice`
+ * stays available to a caller holding `sales:override-price`; without it the
+ * route already answers 403.
+ */
+const CUSTOMER_FORBIDDEN_ORDER_FIELDS = [
+  'fxRate',
+  'orderDate',
+  'discountAmount',
+  'taxAmount',
+  'deliveryFee',
+  'internalNote',
+] as const;
+
+/** The forbidden fields present in a raw request body, in declaration order. */
+export function forbiddenOrderFields(raw: unknown): string[] {
+  if (raw === null || typeof raw !== 'object') return [];
+  const body = raw as Record<string, unknown>;
+  return CUSTOMER_FORBIDDEN_ORDER_FIELDS.filter((field) => field in body);
+}
+
 const ORDER_EXAMPLE = {
   currency: 'SYP',
   deliveryMethod: 'PICKUP',
@@ -202,7 +317,10 @@ const ORDER_EXAMPLE = {
 @ApiBearerAuth('authAccessToken')
 @Controller('me')
 export class MeController {
-  constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
+  constructor(
+    @Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort,
+    @Inject(AUTH_RPC) private readonly auth: AuthRpcPort,
+  ) {}
 
   /**
    * The customer profile behind the token, or `null` when the user has none
@@ -230,11 +348,7 @@ export class MeController {
 
   /** The customer behind the token; `not_found` when none is linked (M4.3). */
   private async account(claims: AccessTokenClaims | undefined): Promise<CustomerSnapshot> {
-    const customer = await this.accountOrNull(claims);
-    if (customer === null) {
-      throwRefusal('not_found', 'no customer account is linked to this user');
-    }
-    return customer;
+    return requireCustomer(await this.accountOrNull(claims));
   }
 
   @Get()
@@ -244,12 +358,18 @@ export class MeController {
       'The one call to make after login. `user` is the token’s verified claims ' +
       '(no database read); `customer` is the sales record linked to that user, ' +
       'or `null` when none is linked — in which case `/me/catalog`, ' +
-      '`/me/orders` and `/me/statement` answer `404 not_found` until an admin ' +
-      'links the account. No permission is required beyond being signed in.',
+      '`/me/orders` and `/me/statement` answer `404 not_found` until the record ' +
+      'exists. `provisioning` says whether it exists yet: PENDING right after ' +
+      'registration (retry with backoff; the `auth.user.registered.v1` event ' +
+      'creates the row) and READY after. READY does not mean usable — read ' +
+      '`customer.status`: PENDING_APPROVAL waits for staff, ACTIVE works, ' +
+      'BLOCKED refuses ordering. The full per-state table is the `/me/*` state ' +
+      'matrix in docs/api/openapi.md. No permission is required beyond being ' +
+      'signed in.',
   })
   @ApiResponse({
     status: 200,
-    description: 'The profile: { user, customer } with customer nullable',
+    description: 'The profile: { user, customer, provisioning } with customer nullable',
     schema: zodBodySchema(meProfileResponseSchema),
   })
   @ApiResponse({ status: 401, description: 'Missing, invalid or revoked access token' })
@@ -271,6 +391,7 @@ export class MeController {
         permissions: claims.permissions,
       },
       customer,
+      provisioning: provisioningOf(customer),
     };
   }
 
@@ -333,6 +454,78 @@ export class MeController {
     }
 
     return { known, unknown };
+  }
+
+  /**
+   * P0.8: erase the caller's account. The sales service answers first — the
+   * ledger and the order table decide whether the account can go — then auth
+   * anonymises the user and revokes every session atomically, and publishes
+   * the event that anonymises the customer master row. The response carries
+   * no data: the token that asked is dead immediately afterwards.
+   */
+  @Delete()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Delete my account (anonymise it, keep the financial history)',
+    description:
+      'Refused with `409 balance_not_zero` while the customer owes or is owed ' +
+      'in any currency, and with `409 open_orders` while an order is still ' +
+      'DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. On success the user row ' +
+      'is anonymised and SUSPENDED, every session is revoked, the customer ' +
+      'master row loses its PII and becomes BLOCKED, and every ledger entry, ' +
+      'order, invoice and payment stays as the financial record. ' +
+      '`403 account_not_deletable` for STAFF/ADMIN accounts, which are ' +
+      'retired through user management. The same token answers 401 on the ' +
+      'next request.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The account is erased; the session is already revoked',
+    schema: zodBodySchema(z.object({ ok: z.literal(true) }).strict()),
+    example: { ok: true },
+  })
+  @ApiResponse({ status: 401, description: 'Missing, invalid or revoked access token' })
+  @ApiResponse({
+    status: 403,
+    description: 'account_not_deletable (a STAFF or ADMIN account)',
+  })
+  @ApiResponse({
+    status: 409,
+    description:
+      'balance_not_zero (the customer has a non-zero balance in some ' +
+      'currency) or open_orders (an order is still in flight)',
+  })
+  @ApiResponse({ status: 502, description: 'A service did not answer' })
+  async deleteMe(
+    @CurrentUser() claims: AccessTokenClaims | undefined,
+    @Req() request: Request,
+  ): Promise<{ ok: true }> {
+    if (claims === undefined) {
+      throw new UnauthorizedException({
+        code: 'missing_token',
+        message: 'Missing bearer token',
+      });
+    }
+
+    const payload: CustomerDeletionCheckMessage = { userId: claims.sub };
+    const check = await this.rpc.call<CustomerDeletionCheckResponse>({
+      queue: SALES_CUSTOMERS_DELETION_CHECK_RPC,
+      request: customerDeletionCheckMessageSchema,
+      payload,
+      response: customerDeletionCheckResponseSchema,
+    });
+    if (!check.ok) {
+      throwRefusal(check.reason);
+    }
+
+    const deleted = await this.auth.deleteAccount({
+      userId: claims.sub,
+      ...requestContext(request),
+    });
+    if (!deleted.ok) {
+      throwRefusal(deleted.reason === 'forbidden' ? 'account_not_deletable' : deleted.reason);
+    }
+    return { ok: true };
   }
 
   @Get('catalog')
@@ -513,9 +706,23 @@ export class MeController {
     body: z.infer<typeof createOrderBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
     @Headers('idempotency-key') idempotencyKey?: string,
+    @Req() request?: { body?: unknown },
   ): Promise<{ order: OrderSnapshot }> {
     const key = optionalKey(idempotencyKey);
+
+    const forbidden = forbiddenOrderFields(request?.body);
+    if (forbidden.length > 0) {
+      throwRefusal(
+        'forbidden_field',
+        `set by the server, not the customer: ${forbidden.join(', ')}`,
+      );
+    }
+    if (body.lines.some((line) => line.discountAmount !== undefined)) {
+      throwRefusal('forbidden_field', 'a line discount is set by the server');
+    }
+
     const customer = await this.account(claims);
+    assertOrderable(customer);
     if (body.lines.some((line) => line.unitPrice !== undefined)) {
       assertClaim(claims, 'sales:override-price', 'a manual line price');
     }

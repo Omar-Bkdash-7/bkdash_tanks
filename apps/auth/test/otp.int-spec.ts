@@ -31,10 +31,10 @@ const EMAILS = {
   resend: 'resend@bkdash.example',
   lockout: 'lockout@bkdash.example',
   once: 'once@bkdash.example',
+  dead: 'dead@bkdash.example',
 } as const;
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('OtpService + RedisOtpStore (integration)', () => {
   let startedRedis: StartedRedis;
@@ -45,10 +45,8 @@ describe('OtpService + RedisOtpStore (integration)', () => {
 
   const sha256Hex = (value: string): string =>
     createHash('sha256').update(value, 'utf8').digest('hex');
-  const recordKey = (email: string): string =>
-    `otp:login:${sha256Hex(normalizeEmail(email))}`;
-  const cooldownKey = (email: string): string =>
-    `otp:cooldown:${sha256Hex(normalizeEmail(email))}`;
+  const recordKey = (email: string): string => `otp:login:${sha256Hex(normalizeEmail(email))}`;
+  const cooldownKey = (email: string): string => `otp:cooldown:${sha256Hex(normalizeEmail(email))}`;
   const hmacOf = (code: string): string =>
     createHmac('sha256', PEPPER).update(code, 'utf8').digest('hex');
 
@@ -83,9 +81,7 @@ describe('OtpService + RedisOtpStore (integration)', () => {
     expect(await observer.exists(record)).toBe(1);
 
     const fields = await observer.hgetall(record);
-    expect(Object.keys(fields).sort()).toEqual(
-      ['attempts', 'hmac', 'sentAtMs'].sort(),
-    );
+    expect(Object.keys(fields).sort()).toEqual(['attempts', 'hmac', 'sentAtMs'].sort());
     // The stored digest is the HMAC of exactly this code — and it is not the
     // code itself, so a leaked dump reveals nothing.
     expect(fields['hmac']).toBe(hmacOf(outcome.code));
@@ -186,13 +182,34 @@ describe('OtpService + RedisOtpStore (integration)', () => {
       status: 'locked',
     });
     // The record survives the lock until its TTL runs out — no retry path.
-    expect(await observer.hget(recordKey(email), 'attempts')).toBe(
-      String(MAX_ATTEMPTS),
-    );
+    expect(await observer.hget(recordKey(email), 'attempts')).toBe(String(MAX_ATTEMPTS));
     // Even the true code is rejected while locked.
     await expect(service.verify('login', email, outcome.code)).resolves.toEqual({
       status: 'locked',
     });
+  });
+
+  it('fails closed when the connection is gone: no issue, no verdict', async () => {
+    const email = EMAILS.dead;
+    const dead = new RedisOtpStore({ url: startedRedis.url });
+    await dead.close();
+    const failing = new OtpService({
+      config: loadOtpConfig({
+        AUTH_OTP_PEPPER: PEPPER,
+        AUTH_OTP_CODE_TTL_SECONDS: String(TTL_SECONDS),
+        AUTH_OTP_RESEND_INTERVAL_SECONDS: String(RESEND_SECONDS),
+        AUTH_OTP_MAX_ATTEMPTS: String(MAX_ATTEMPTS),
+      }),
+      store: dead,
+    });
+
+    // The command timeout and retry bound are what make this bounded: the
+    // write does not wait forever for a reconnect. Verification must throw,
+    // never answer "invalid" (the user would retype) or "ok" (the session
+    // would be granted) while storage is unreachable.
+    await expect(failing.issue('login', email)).rejects.toThrow();
+    await expect(failing.verify('login', email, '000000')).rejects.toThrow();
+    expect(await observer.exists(recordKey(email))).toBe(0);
   });
 
   it('claims a correct code exactly once, even under concurrency', async () => {

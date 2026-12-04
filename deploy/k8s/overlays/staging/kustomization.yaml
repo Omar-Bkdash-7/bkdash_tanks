@@ -1,0 +1,126 @@
+# staging — the stage a phone talks to before production (P0.9).
+#
+# It is a THIRD overlay over the same base, and it is deliberately not a copy
+# of prod-like: staging exists to be reset, so it is small (one replica), it
+# has no HPAs (a fixed count is easier to reason about when a walk just failed)
+# and it never carries secrets in this tree.
+#
+# Where the stage-specific things live:
+#
+#   host.yaml        the ONE place the staging hostname and the TLS issuer are
+#                    written. `replacements` below push those two values into
+#                    the Certificate's `dnsNames[0]` and `issuerRef`, and into
+#                    the redirect route's `hostnames[0]`. Nothing else in the
+#                    tree names the host.
+#   patches/tls.yaml the shape: a single public name, issued by a cluster-wide
+#                    issuer. The literal placeholders there are replaced — the
+#                    CI check fails if a rendered staging manifest still
+#                    contains one, so a broken replacement cannot ship a
+#                    certificate for `placeholder.bkdash.invalid`.
+#   patches/replicas-and-limits.yaml
+#                    one replica per service, a budget sized for a small box.
+#
+# Secrets are NOT here: `bkdash-db`, `bkdash-infra` and `bkdash-auth` must
+# already exist in `bkdash-staging`, created by the stage's secret store (the
+# runbook names every key). CI asserts the rendered output has no Secret, the
+# same rule prod-like follows.
+#
+#   kubectl kustomize deploy/k8s/overlays/staging | kubeconform -strict -ignore-missing-schemas
+#
+# See docs/runbooks/staging.md for deploying, resetting, rotating and rolling
+# back.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bkdash-staging
+
+labels:
+  - pairs:
+      bkdash.io/stage: staging
+    includeSelectors: false
+
+resources:
+  - ../../base
+  - host.yaml
+
+patches:
+  - path: patches/tls.yaml
+  - path: patches/replicas-and-limits.yaml
+  # The laptop's self-signed Issuer has no meaning here, and leaving it in the
+  # namespace would be an object a future edit could point a Certificate at
+  # without noticing that it signs nothing anyone trusts.
+  - target:
+      kind: Issuer
+      name: bkdash-selfsigned
+    patch: |-
+      $patch: delete
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata:
+        name: bkdash-selfsigned
+
+# Images are pinned by digest, like prod-like: a staging walk must answer
+# "which build was that?" without guessing from a mutable tag. The release
+# workflow sets these with
+# `kustomize edit set image bkdash/auth=bkdash/auth@sha256:<published>`.
+images:
+  - name: bkdash/auth
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/notification
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/gateway
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/inventory
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/procurement
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/production
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/sales
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/hr
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/finance
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: bkdash/migrate
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+# The two stage values, pushed into the objects that must agree on them.
+replacements:
+  - source:
+      kind: ConfigMap
+      name: bkdash-staging-values
+      fieldPath: data.HOST
+    targets:
+      - select:
+          kind: Certificate
+          name: bkdash-tls
+        fieldPaths:
+          - spec.dnsNames.0
+      - select:
+          kind: HTTPRoute
+          name: bkdash-https-redirect
+        fieldPaths:
+          - spec.hostnames.0
+
+  - source:
+      kind: ConfigMap
+      name: bkdash-staging-values
+      fieldPath: data.TLS_ISSUER
+    targets:
+      - select:
+          kind: Certificate
+          name: bkdash-tls
+        fieldPaths:
+          - spec.issuerRef.name
+
+  - source:
+      kind: ConfigMap
+      name: bkdash-staging-values
+      fieldPath: data.TLS_ISSUER_KIND
+    targets:
+      - select:
+          kind: Certificate
+          name: bkdash-tls
+        fieldPaths:
+          - spec.issuerRef.kind

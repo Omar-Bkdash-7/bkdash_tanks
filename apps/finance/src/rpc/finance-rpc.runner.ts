@@ -13,6 +13,7 @@ import {
   FINANCE_EXPENSES_LIST_RPC,
   FINANCE_EXPENSES_VOID_RPC,
   FINANCE_EXCHANGE_RATES_CURRENT_RPC,
+  FINANCE_EXCHANGE_RATES_HISTORY_RPC,
   FINANCE_EXCHANGE_RATES_SET_RPC,
   FINANCE_METRICS_REBUILD_RPC,
   FINANCE_REPORTS_CASH_FLOW_RPC,
@@ -21,6 +22,7 @@ import {
   FINANCE_REPORTS_TANK_COST_RPC,
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
+  FINANCE_TRANSFERS_LIST_RPC,
   FINANCE_TRANSFERS_VOID_RPC,
 } from '@bkdash/contracts';
 import {
@@ -139,9 +141,11 @@ export class FinanceRpcRunner {
       [FINANCE_EXPENSES_LIST_RPC, (raw) => handlers.handleExpenseList(raw)],
       [FINANCE_EXCHANGE_RATES_SET_RPC, (raw) => rated.handleRateSet(raw)],
       [FINANCE_EXCHANGE_RATES_CURRENT_RPC, (raw) => rated.handleRatesCurrent(raw)],
+      [FINANCE_EXCHANGE_RATES_HISTORY_RPC, (raw) => rated.handleRatesHistory(raw)],
       [FINANCE_TRANSFERS_CREATE_RPC, (raw) => rated.handleTransferCreate(raw)],
       [FINANCE_TRANSFERS_VOID_RPC, (raw) => rated.handleTransferVoid(raw)],
       [FINANCE_TRANSFERS_GET_RPC, (raw) => rated.handleTransferGet(raw)],
+      [FINANCE_TRANSFERS_LIST_RPC, (raw) => rated.handleTransferList(raw)],
       // M5.8: the projection rebuilt from its journal, for consistency checks.
       [FINANCE_METRICS_REBUILD_RPC, (raw) => handlers.handleMetricsRebuild(raw)],
       // M5.9.1: the period reports.

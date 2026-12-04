@@ -533,6 +533,8 @@ export type FinanceExpensesListResponse = z.infer<
 export const FINANCE_EXCHANGE_RATES_SET_RPC = 'finance.exchange-rates.set';
 export const FINANCE_EXCHANGE_RATES_CURRENT_RPC =
   'finance.exchange-rates.current';
+export const FINANCE_EXCHANGE_RATES_HISTORY_RPC =
+  'finance.exchange-rates.history';
 
 /**
  * Base units per one unit of `currency` (10-finance.md `exchange_rates`). The
@@ -605,6 +607,100 @@ export const financeExchangeRatesCurrentResponseSchema = z
 
 export type FinanceExchangeRatesCurrentResponse = z.infer<
   typeof financeExchangeRatesCurrentResponseSchema
+>;
+
+/**
+ * A history row is a snapshot that can be paged from: `id` is the tie-breaker
+ * when two rates share an `effectiveAt` (a correction entered in the same
+ * second), which a timestamp alone cannot order.
+ */
+export const exchangeRateHistoryRowSchema = exchangeRateSnapshotSchema
+  .extend({ id: z.uuid() })
+  .strict();
+
+export type ExchangeRateHistoryRow = z.infer<
+  typeof exchangeRateHistoryRowSchema
+>;
+
+/**
+ * Keyset cursor: `effectiveAt|id`, base64url. Opaque to the client by
+ * contract — it carries the sort key, not an offset, so a rate inserted
+ * between two pages cannot make a row appear twice or vanish.
+ */
+export function encodeRateCursor(row: ExchangeRateHistoryRow): string {
+  return Buffer.from(`${row.effectiveAt}|${row.id}`, 'utf8').toString(
+    'base64url',
+  );
+}
+
+/** The cursor's parts, or `null` when it is not one this contract issued. */
+export function decodeRateCursor(
+  cursor: string,
+): { effectiveAt: string; id: string } | null {
+  let decoded: string;
+  try {
+    decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+  } catch {
+    return null;
+  }
+  const separator = decoded.lastIndexOf('|');
+  if (separator <= 0) return null;
+  const effectiveAt = decoded.slice(0, separator);
+  const id = decoded.slice(separator + 1);
+  if (Number.isNaN(Date.parse(effectiveAt))) return null;
+  if (!z.uuid().safeParse(id).success) return null;
+  return { effectiveAt, id };
+}
+
+/**
+ * Newest first. `from`/`to` bound `effectiveAt` inclusively, `currency`
+ * narrows to one currency, and the page is capped at 200 like every other
+ * list in the contract.
+ */
+export const financeExchangeRatesHistoryMessageSchema = z
+  .object({
+    currency: financeCurrencySchema.optional(),
+    from: z.iso.datetime().optional(),
+    to: z.iso.datetime().optional(),
+    limit: z.int().min(1).max(200).default(50),
+    cursor: z.string().min(1).optional(),
+  })
+  .strict()
+  .refine(
+    (message) =>
+      message.from === undefined ||
+      message.to === undefined ||
+      Date.parse(message.from) <= Date.parse(message.to),
+    { message: '`from` must not be after `to`', path: ['from'] },
+  )
+  .refine(
+    (message) =>
+      message.cursor === undefined || decodeRateCursor(message.cursor) !== null,
+    { message: '`cursor` is not a value this route issued', path: ['cursor'] },
+  );
+
+export type FinanceExchangeRatesHistoryMessage = z.infer<
+  typeof financeExchangeRatesHistoryMessageSchema
+>;
+
+export function parseFinanceExchangeRatesHistoryMessage(
+  value: unknown,
+): FinanceExchangeRatesHistoryMessage {
+  return financeExchangeRatesHistoryMessageSchema.parse(value);
+}
+
+/** `nextCursor: null` means this was the last page. */
+export const financeExchangeRatesHistoryResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    baseCurrency: financeCurrencySchema,
+    rates: z.array(exchangeRateHistoryRowSchema),
+    nextCursor: z.string().nullable(),
+  })
+  .strict();
+
+export type FinanceExchangeRatesHistoryResponse = z.infer<
+  typeof financeExchangeRatesHistoryResponseSchema
 >;
 
 // ---------------------------------------------------------------------------
@@ -742,6 +838,51 @@ export const financeTransferGetResponseSchema = z.union([
 
 export type FinanceTransferGetResponse = z.infer<
   typeof financeTransferGetResponseSchema
+>;
+
+export const FINANCE_TRANSFERS_LIST_RPC = 'finance.transfers.list';
+
+/**
+ * The transfers, newest first, one page (P0.6: the app had no way to list
+ * them). The filters are the ones a ledger screen reads: the two accounts, the
+ * status, and an inclusive `transferDate` range. `from` alone is an open start
+ * and `to` alone an open end, so a screen can ask for "since the first of the
+ * month" without inventing a second bound.
+ */
+export const financeTransfersListMessageSchema = z
+  .object({
+    fromAccountId: z.uuid().optional(),
+    toAccountId: z.uuid().optional(),
+    status: transferStatusSchema.optional(),
+    from: dateSchema.optional(),
+    to: dateSchema.optional(),
+    limit: z.int().min(1).max(200).default(50),
+    offset: z.int().min(0).default(0),
+  })
+  .strict();
+
+export type FinanceTransfersListMessage = z.infer<
+  typeof financeTransfersListMessageSchema
+>;
+
+export function parseFinanceTransfersListMessage(
+  value: unknown,
+): FinanceTransfersListMessage {
+  return financeTransfersListMessageSchema.parse(value);
+}
+
+export const financeTransfersListResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    transfers: z.array(accountTransferSnapshotSchema),
+    total: z.int().min(0),
+    limit: z.int(),
+    offset: z.int(),
+  })
+  .strict();
+
+export type FinanceTransfersListResponse = z.infer<
+  typeof financeTransfersListResponseSchema
 >;
 
 // ---------------------------------------------------------------------------

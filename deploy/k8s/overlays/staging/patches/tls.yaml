@@ -1,0 +1,27 @@
+# staging — the certificate's shape, with the two values as placeholders.
+#
+# `kustomization.yaml` replaces `dnsNames[0]` with the Host from host.yaml and
+# `issuerRef` with its issuer, so the hostname lives in exactly one file.
+#
+# Why a patch at all: the base certificate names `bkdash.localtest.me` and
+# `localhost` — a laptop's names. Staging must name ONE public host, because a
+# public ACME issuer will not sign `cluster.local`, `localhost` or any other
+# name it cannot validate.
+#
+# The placeholders are deliberately invalid (`placeholder.bkdash.invalid`,
+# `placeholder-issuer`): if a replacement ever silently stops matching, the
+# render keeps a value that cannot resolve or issue rather than looking
+# plausible. The CI check greps for both strings and fails the build.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bkdash-tls
+spec:
+  # Replaced by `data.HOST` from host.yaml. The list is REPLACED here (not
+  # merged), so the base's two laptop names are gone, not appended to.
+  dnsNames:
+    - placeholder.bkdash.invalid
+  # Replaced by `data.TLS_ISSUER` / `data.TLS_ISSUER_KIND` from host.yaml.
+  issuerRef:
+    name: placeholder-issuer
+    kind: ClusterIssuer

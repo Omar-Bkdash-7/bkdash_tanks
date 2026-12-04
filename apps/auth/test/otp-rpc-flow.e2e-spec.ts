@@ -251,6 +251,8 @@ describe('auth OTP RPC flow, full path (e2e)', () => {
       secondaryCurrency: 'USD',
       factoryTimezone: 'Asia/Damascus',
       payrollOvertimeCoefficient: 1.5,
+      money: { amountDecimals: 2, priceDecimals: 6, quantityDecimals: 3 },
+      pagination: { defaultLimit: 50, maxLimit: 200 },
     };
 
     // The OTP store wiring reads the Redis URL from the environment at

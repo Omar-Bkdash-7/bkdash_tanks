@@ -19,8 +19,43 @@ describe('loadConfig (schema-validated, fail fast)', () => {
       secondaryCurrency: 'USD',
       factoryTimezone: 'Asia/Damascus',
       payrollOvertimeCoefficient: 1.5,
+      money: { amountDecimals: 2, priceDecimals: 6, quantityDecimals: 3 },
+      pagination: { defaultLimit: 50, maxLimit: 200 },
     });
     expect(Object.isFrozen(config)).toBe(true);
+  });
+
+  it('reads the money and pagination scales from the environment (P0.4)', () => {
+    const config = loadConfig({
+      ...validEnv,
+      MONEY_AMOUNT_DECIMALS: '0',
+      MONEY_PRICE_DECIMALS: '4',
+      MONEY_QUANTITY_DECIMALS: '2',
+      PAGINATION_DEFAULT_LIMIT: '20',
+      PAGINATION_MAX_LIMIT: '100',
+    });
+    expect(config.money).toEqual({ amountDecimals: 0, priceDecimals: 4, quantityDecimals: 2 });
+    expect(config.pagination).toEqual({ defaultLimit: 20, maxLimit: 100 });
+  });
+
+  it('refuses a scale above the contract decimal pattern', () => {
+    // An amount has at most 2 decimals on the wire; 3 would publish a value
+    // the OpenAPI pattern refuses.
+    expect(() => loadConfig({ ...validEnv, MONEY_AMOUNT_DECIMALS: '3' })).toThrow(
+      /MONEY_AMOUNT_DECIMALS/,
+    );
+    expect(() => loadConfig({ ...validEnv, MONEY_PRICE_DECIMALS: '7' })).toThrow(
+      /MONEY_PRICE_DECIMALS/,
+    );
+    expect(() => loadConfig({ ...validEnv, PAGINATION_MAX_LIMIT: '201' })).toThrow(
+      /PAGINATION_MAX_LIMIT/,
+    );
+  });
+
+  it('refuses a default page larger than the maximum', () => {
+    expect(() =>
+      loadConfig({ ...validEnv, PAGINATION_DEFAULT_LIMIT: '150', PAGINATION_MAX_LIMIT: '100' }),
+    ).toThrow(/PAGINATION_DEFAULT_LIMIT/);
   });
 
   it('rejects a missing BASE_CURRENCY', () => {

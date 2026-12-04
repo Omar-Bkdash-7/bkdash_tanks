@@ -82,6 +82,18 @@ export type AuthUserStatusChangedData = z.infer<
 >;
 
 /**
+ * Self-service erasure (P0.8) — consumer: sales, which anonymises the
+ * customer master row while keeping every ledger, order and document row.
+ * The payload is the id alone: the erased data must not travel through the
+ * broker again.
+ */
+export const AUTH_USER_DELETED_EVENT = 'auth.user.deleted.v1';
+
+export const authUserDeletedDataSchema = z.object({ userId: z.uuid() }).strict();
+
+export type AuthUserDeletedData = z.infer<typeof authUserDeletedDataSchema>;
+
+/**
  * The catalogue row changed (M2.2) — consumers: sales and the gateway, which
  * keep their own SKU/name snapshot so a document or a list row does not need a
  * synchronous call to inventory. `changeType` says what happened; ARCHIVED is

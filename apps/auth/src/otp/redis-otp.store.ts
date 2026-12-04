@@ -22,11 +22,7 @@ declare module 'ioredis' {
       ttlMs: string,
       cooldownMs: string,
     ): Promise<[number, number]>;
-    otpClaim(
-      recordKey: string,
-      candidateHmac: string,
-      maxAttempts: string,
-    ): Promise<number[]>;
+    otpClaim(recordKey: string, candidateHmac: string, maxAttempts: string): Promise<number[]>;
   }
 }
 
@@ -103,9 +99,19 @@ export class RedisOtpStore implements OtpStore {
   constructor(options: RedisOtpStoreOptions) {
     this.redis = new Redis(options.url, {
       // Bounded retries so a dead Redis surfaces as a thrown error instead
-      // of a request that hangs in the offline queue.
+      // of a request that hangs in the offline queue, plus a bounded command
+      // timeout for the wait the retry bound does not cover. Verification is
+      // the one place where waiting forever is the wrong answer: the handlers
+      // turn the error into a failed request (fail-closed), never into an
+      // "invalid code" or a success. The limiter store below makes the same
+      // choice for the same reason.
+      //
+      // The offline queue itself stays on: a client that has just booted has
+      // not connected yet, and disabling the queue would fail the first
+      // request of a healthy process. The bound is time, not a flag.
       maxRetriesPerRequest: 3,
       connectTimeout: 10_000,
+      commandTimeout: 5_000,
     });
     this.redis.defineCommand('otpIssue', {
       numberOfKeys: 2,
@@ -118,10 +124,7 @@ export class RedisOtpStore implements OtpStore {
     // ioredis emits `error` on every connection problem; without a listener
     // Node turns that into an unhandled-error crash.
     this.redis.on('error', (error: Error) => {
-      options.logger?.error(
-        { err: error.message },
-        'otp.redis.connection_error',
-      );
+      options.logger?.error({ err: error.message }, 'otp.redis.connection_error');
     });
   }
 

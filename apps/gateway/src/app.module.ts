@@ -45,6 +45,7 @@ import { WageAdjustmentsController } from './hr/wage-adjustments.controller.js';
 import { PayrollController } from './hr/payroll.controller.js';
 import { CustomersController } from './sales/customers.controller.js';
 import { PriceListsController } from './sales/price-lists.controller.js';
+import { SalesReportsController } from './sales/reports.controller.js';
 import { OrdersController } from './sales/orders.controller.js';
 import { InvoicesController } from './sales/invoices.controller.js';
 import { SalesPaymentsController } from './sales/payments.controller.js';
@@ -88,6 +89,7 @@ import {
   EXCHANGE_RATES,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
+  OTP_RESEND_INTERVAL,
   RATE_DEVIATION_WARN_PERCENT,
   REPORT_CACHE,
   SESSION_REVOCATIONS,
@@ -184,6 +186,10 @@ export class AppModule implements NestModule {
         provide: GATEWAY_ACCESS_TOKEN_TTL,
         useValue: options.runtime.accessTokenTtlSeconds,
       },
+      {
+        provide: OTP_RESEND_INTERVAL,
+        useValue: options.runtime.otpResendIntervalSeconds,
+      },
       JwtAuthGuard,
       GatewayThrottlerGuard,
       RolesGuard,
@@ -267,6 +273,7 @@ export class AppModule implements NestModule {
         SupplierPaymentsController,
         CustomersController,
         PriceListsController,
+        SalesReportsController,
         OrdersController,
         InvoicesController,
         SalesPaymentsController,

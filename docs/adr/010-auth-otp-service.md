@@ -60,7 +60,7 @@ script (compare + delete), never load-mutate-write.
 `crypto.timingSafeEqual` on the SHA-256/HMAC hex digests runs in Node
 before the claim; the script's `hmac ~= ARGV[1]` recheck is an integrity
 guard inside the atomic window, not the guess oracle — it compares two
-*digests* the caller cannot predict without the pepper, so timing leaks
+_digests_ the caller cannot predict without the pepper, so timing leaks
 nothing about which digits are wrong. The claim's verdict is authoritative
 around races; a mismatch between the Node pre-check and a `claimed` verdict
 logs `otp.verify.divergence` (record replaced mid-flight) without turning
@@ -80,6 +80,11 @@ into an error.
   is a misconfiguration, not a runtime surprise.
 - The service constructor re-asserts the pepper length so a programmatically
   constructed instance cannot silently run unpeppered.
+- Rotation is a whole-value swap, with no version field on the record and no
+  transition window: versioned acceptance would need a second live secret, a
+  second accepted digest path and a stored-format migration, to save at most one
+  five-minute lifetime of codes. The swap, its blast radius and its
+  verification steps live in `docs/runbooks/rotate-otp-pepper.md`.
 
 ### 5. Contact normalization is canonicalization-grade, not validation-grade
 
@@ -113,7 +118,7 @@ without one crashes Node on the first connection problem).
 
 `OtpModule.forRoot({ config, redisUrl | store })` publishes `OtpService`
 globally via a factory provider (the `LoggingModule` pattern: inject
-`LOGGER` as an *optional* dependency, run logger-less when absent). A
+`LOGGER` as an _optional_ dependency, run logger-less when absent). A
 `store` override lets host apps/tests run without a Redis connection. The
 runtime shape is deliberately minimal — `auth.otp.request`/`verify`
 handlers (M1.4) will import `OtpService` and dictate the final boot wiring.
@@ -126,8 +131,21 @@ required by the task text itself ("phone (E.164 with `libphonenumber-js`)"):
 metadata-driven parsing/formatting is the only correct way to canonicalize
 phones, and hand-rolled regexes accept invalid national numbering.
 `maxRetriesPerRequest: 3` bounds command retries so a dead Redis surfaces as
-a thrown error instead of a hung request; the store implements
-`onApplicationShutdown` → `close()` for Nest lifecycle cleanup.
+a thrown error instead of a hung request, and `commandTimeout: 5_000` bounds
+the wait the retry bound does not cover. The offline queue stays on: a client
+that has just booted has not connected yet, and disabling the queue fails the
+first request of a healthy process — the bound is time, not a flag. The store
+implements `onApplicationShutdown` →
+`close()` for Nest lifecycle cleanup, and `OtpModule` now hands it the
+optional `LOGGER`, so `otp.redis.connection_error` reaches a log sink
+instead of being dropped.
+
+The failure policy is written down and pinned by tests: a storage error turns
+`issue` into a rejection (no code leaves the service) and `verify` into a
+rejection or a failed request — never `invalid` (the user would retype) and
+never `ok` (the session would be granted). `otp.service.spec.ts` covers the
+service against a store that fails one operation, and `otp.int-spec.ts`
+against a closed connection.
 
 ## Consequences
 

@@ -1,12 +1,15 @@
 import type { INestApplication } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import type {
+  ComponentsObject,
   OpenAPIObject,
   OperationObject,
   ResponseObject,
+  SchemaObject,
 } from '@nestjs/swagger';
 import helmet from 'helmet';
 import type { GatewayCorsConfig } from './auth/gateway-auth.config.js';
+import { namedSchemas } from './http/api-schema.js';
 
 /**
  * The contract version in `docs/openapi/openapi.json` (`info.version`). It is
@@ -43,8 +46,18 @@ const ERROR_ENVELOPE_SCHEMA = {
     details: {
       type: 'object',
       additionalProperties: true,
-      description: 'Optional, code-specific (details.issues for validation).',
-      example: { issues: [{ path: ['lines', 0], message: 'Unknown item' }] },
+      description:
+        'Optional, code-specific. For a validation failure: one entry per field, ' +
+        '{ path (dotted), code, message } — `code` is a catalogued field code.',
+      example: {
+        issues: [
+          {
+            path: 'lines.0.quantity',
+            code: 'too_small',
+            message: 'Too small: expected string to have >=1 characters',
+          },
+        ],
+      },
     },
     correlationId: {
       type: 'string',
@@ -55,23 +68,57 @@ const ERROR_ENVELOPE_SCHEMA = {
 };
 
 /**
- * The deployment(s) this document describes. `GATEWAY_PUBLIC_URL` is the
- * origin of the deployment that generated the file (staging, production); a
- * local run without it documents the local origin. The `/v1` prefix is part
- * of every path, so a server URL never carries it.
+ * The deployment(s) this document describes, from configuration (P0.1).
+ *
+ * `GATEWAY_PUBLIC_URLS` lists every environment this contract is published
+ * for, comma separated, each entry `url` or `url|description` — the
+ * production, staging and local origins explicitly, instead of whichever host
+ * happened to run the generator. `GATEWAY_PUBLIC_URL` stays supported as the
+ * single-origin form. With neither set, the document names the local origin
+ * and says so, which is the truth for a laptop run.
+ *
+ * The `/v1` prefix is part of every path, so a server URL never carries it.
  */
 function serversOf(): { url: string; description: string }[] {
-  const configured = process.env['GATEWAY_PUBLIC_URL']?.trim();
-  const url =
-    configured === undefined || configured === ''
-      ? 'http://localhost:3000'
-      : configured.replace(/\/+$/, '');
+  const normalize = (url: string): string => url.trim().replace(/\/+$/, '');
+
+  const listed = process.env['GATEWAY_PUBLIC_URLS']?.trim() ?? '';
+  const entries = listed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '')
+    .map((entry) => {
+      const [url, ...rest] = entry.split('|').map((part) => part.trim());
+      const description = rest.join('|');
+      return {
+        url: normalize(url ?? ''),
+        description:
+          description === ''
+            ? 'A deployment serving this document; paths already include /v1.'
+            : description,
+      };
+    })
+    .filter((entry) => entry.url !== '');
+  if (entries.length > 0) return entries;
+
+  const single = process.env['GATEWAY_PUBLIC_URL']?.trim();
+  if (single !== undefined && single !== '') {
+    return [
+      {
+        url: normalize(single),
+        description:
+          'The deployment that generated this document (GATEWAY_PUBLIC_URL); ' +
+          'paths already include /v1.',
+      },
+    ];
+  }
+
   return [
     {
-      url,
+      url: 'http://localhost:3000',
       description:
-        'The deployment serving this document (set GATEWAY_PUBLIC_URL when ' +
-        'generating); paths already include /v1.',
+        'The local development origin: this document was generated without ' +
+        'GATEWAY_PUBLIC_URL(S). Paths already include /v1.',
     },
   ];
 }
@@ -107,6 +154,11 @@ export function applyContractConventions(document: OpenAPIObject): void {
   document.components ??= {};
   document.components.schemas ??= {};
   document.components.schemas['ErrorEnvelope'] = ERROR_ENVELOPE_SCHEMA;
+  // The `@bkdash/contracts` exports every route shares, named once (P0.1).
+  for (const [name, schema] of namedSchemas()) {
+    document.components.schemas[name] ??= schema;
+  }
+  hoistInlineSchemas(document);
 
   for (const [path, item] of Object.entries(document.paths)) {
     const addressesOne = /\{[^}]+\}/.test(path);
@@ -145,6 +197,81 @@ export function applyContractConventions(document: OpenAPIObject): void {
 }
 
 /**
+ * The remaining inline request and response schemas, moved into
+ * `components.schemas` (P0.1).
+ *
+ * A schema exported by `@bkdash/contracts` is already named (above). The rest
+ * are a route's own composition — a shared schema with fields omitted or
+ * extended for that one body — and an inline copy names nothing: the generated
+ * client would get one anonymous class per endpoint. The name is the route's
+ * semantic `operationId` plus the role (`_request`/`_response`), and two routes
+ * with an identical shape share the FIRST name, so the same snapshot does not
+ * become one component per route.
+ */
+export function hoistInlineSchemas(document: OpenAPIObject): void {
+  const components = document.components as ComponentsObject;
+  const schemas = components.schemas as Record<string, SchemaObject>;
+  const byShape = new Map<string, string>();
+  const used = new Set(Object.keys(schemas));
+
+  const shapeOf = (schema: SchemaObject): string =>
+    JSON.stringify(schema, (_key, value: unknown) =>
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+              a < b ? -1 : 1,
+            ),
+          )
+        : value,
+    );
+
+  const hoist = (schema: SchemaObject | undefined, baseName: string): void => {
+    if (schema === undefined) return;
+    const node = schema as SchemaObject & { $ref?: string };
+    if (typeof node.$ref === 'string') return;
+    const shape = shapeOf(schema);
+    const shared = byShape.get(shape);
+    if (shared !== undefined) {
+      const target = schema as Record<string, unknown>;
+      for (const key of Object.keys(target)) delete target[key];
+      target['$ref'] = `#/components/schemas/${shared}`;
+      return;
+    }
+    let name = baseName;
+    for (let index = 2; used.has(name); index += 1) name = `${baseName}_${index}`;
+    used.add(name);
+    byShape.set(shape, name);
+    // The component keeps the shape; the operation keeps only the reference.
+    schemas[name] = { ...schema };
+    const target = schema as Record<string, unknown>;
+    for (const key of Object.keys(target)) delete target[key];
+    target['$ref'] = `#/components/schemas/${name}`;
+  };
+
+  for (const path of Object.keys(document.paths).sort()) {
+    const item = document.paths[path];
+    for (const method of METHODS) {
+      const operation: OperationObject | undefined = item[method];
+      if (operation === undefined) continue;
+      const baseName = operation.operationId ?? `${path.replace(/[^A-Za-z0-9]+/g, '_')}_${method}`;
+      const request = operation.requestBody as
+        | { content?: Record<string, { schema?: SchemaObject }> }
+        | undefined;
+      hoist(request?.content?.['application/json']?.schema, `${baseName}_request`);
+      for (const [status, response] of Object.entries(operation.responses)) {
+        const body = response as { content?: Record<string, { schema?: SchemaObject }> };
+        // A success answer is THE answer; a documented failure of this route
+        // keeps its status in the name, so two failures never collide.
+        const name = status.startsWith('2')
+          ? `${baseName}_response`
+          : `${baseName}_${status}`;
+        hoist(body.content?.['application/json']?.schema, name);
+      }
+    }
+  }
+}
+
+/**
  * Builds the OpenAPI document from the routes the gateway actually
  * registered, then applies the contract-wide conventions above.
  * `scripts/openapi` (the `npm run openapi:generate` entry point) writes it to
@@ -164,6 +291,7 @@ export function buildOpenApiDocument(app: INestApplication) {
           'Start with GET /v1/config and GET /v1/me.',
       )
       .setVersion(CONTRACT_VERSION)
+      .setLicense('UNLICENSED', 'https://github.com/Omar-Bkdash-7/bkdash_tanks_backend')
       .addBearerAuth(
         { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
         'authAccessToken',
