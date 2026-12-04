@@ -202,6 +202,11 @@
       "en": "The caller does not have the required permission",
       "ar": "ليس لدى المُتصل الصلاحية المطلوبة"
     },
+    "forbidden_field": {
+      "status": 422,
+      "en": "A field in this request is set by the server",
+      "ar": "حقل في هذا الطلب تحدده الخدمة فقط"
+    },
     "fuel_item_not_found": {
       "status": 404,
       "en": "No such fuel item",

@@ -9,6 +9,7 @@ import {
   Param,
   Post,
   Query,
+  Req,
   UnauthorizedException,
 } from '@nestjs/common';
 import {
@@ -191,6 +192,36 @@ const createOrderBodySchema = orderCreateMessageSchema.omit({
   customerId: true,
   idempotencyKey: true,
 });
+
+/**
+ * Order fields a CUSTOMER_APP order may not set (P0.5).
+ *
+ * They are the server's: the official rate, the factory day, the discount,
+ * the tax, the delivery fee and the staff note. Because the body schema still
+ * declares them, sending one is a `422 forbidden_field` that NAMES the field —
+ * the mistake the client should see — instead of a silently dropped value the
+ * customer believes was applied (the audit's highest-risk gap), or a 400 about
+ * the object's shape.
+ *
+ * The line-level `discountAmount` is refused the same way. A line `unitPrice`
+ * stays available to a caller holding `sales:override-price`; without it the
+ * route already answers 403.
+ */
+const CUSTOMER_FORBIDDEN_ORDER_FIELDS = [
+  'fxRate',
+  'orderDate',
+  'discountAmount',
+  'taxAmount',
+  'deliveryFee',
+  'internalNote',
+] as const;
+
+/** The forbidden fields present in a raw request body, in declaration order. */
+export function forbiddenOrderFields(raw: unknown): string[] {
+  if (raw === null || typeof raw !== 'object') return [];
+  const body = raw as Record<string, unknown>;
+  return CUSTOMER_FORBIDDEN_ORDER_FIELDS.filter((field) => field in body);
+}
 
 const ORDER_EXAMPLE = {
   currency: 'SYP',
@@ -513,8 +544,21 @@ export class MeController {
     body: z.infer<typeof createOrderBodySchema>,
     @CurrentUser() claims: AccessTokenClaims | undefined,
     @Headers('idempotency-key') idempotencyKey?: string,
+    @Req() request?: { body?: unknown },
   ): Promise<{ order: OrderSnapshot }> {
     const key = optionalKey(idempotencyKey);
+
+    const forbidden = forbiddenOrderFields(request?.body);
+    if (forbidden.length > 0) {
+      throwRefusal(
+        'forbidden_field',
+        `set by the server, not the customer: ${forbidden.join(', ')}`,
+      );
+    }
+    if (body.lines.some((line) => line.discountAmount !== undefined)) {
+      throwRefusal('forbidden_field', 'a line discount is set by the server');
+    }
+
     const customer = await this.account(claims);
     if (body.lines.some((line) => line.unitPrice !== undefined)) {
       assertClaim(claims, 'sales:override-price', 'a manual line price');

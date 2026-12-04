@@ -467,6 +467,7 @@ wire, the reference Arabic translation for the app, and the situation.
 | `invalid_currency` | 422 | Invalid currency | عملة غير صالحة | Currency not in the allowed set. |
 | `invalid_line` | 422 | A document line is invalid | سطر مستند غير صالح | |
 | `invalid_amount` | 422 | Invalid amount | مبلغ غير صالح | |
+| `forbidden_field` | 422 | A field in this request is set by the server | حقل في هذا الطلب تحدده الخدمة فقط | E.g. `fxRate`, `discountAmount` or `taxAmount` on a customer order; `details` names it. |
 | `archived` | 422 | The record is archived and cannot change | السجل مؤرشف ولا يمكن تعديله | |
 | `merged_customer` | 422 | The customer was merged into another customer | تم دمج العميل في عميل آخر | |
 | `self_merge` | 422 | A customer cannot be merged into itself | لا يمكن دمج العميل في نفسه | |

@@ -935,6 +935,43 @@ describe('gateway sales routes (e2e)', () => {
       });
     expect(priced.status).toBe(403);
 
+    // Nor are the rate, the day, the discount, the tax, the delivery fee or
+    // the staff note: the server owns them, and a customer sending one is told
+    // which field it was instead of having it silently dropped (P0.5).
+    for (const field of [
+      'fxRate',
+      'orderDate',
+      'discountAmount',
+      'taxAmount',
+      'deliveryFee',
+      'internalNote',
+    ]) {
+      const refused = await http()
+        .post('/v1/me/orders')
+        .set('authorization', `Bearer ${meToken}`)
+        .send({
+          currency: 'SYP',
+          deliveryMethod: 'PICKUP',
+          [field]: field === 'orderDate' ? '2026-12-01' : '1',
+          lines: [{ itemId: state.itemId, quantity: '1' }],
+        });
+      expect(refused.status, field).toBe(422);
+      expect(refused.body.code, field).toBe('forbidden_field');
+      expect(String(refused.body.message), field).toContain(field);
+    }
+
+    // A line discount is the same rule, one level down.
+    const lineDiscount = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1', discountAmount: '5' }],
+      });
+    expect(lineDiscount.status).toBe(422);
+    expect(lineDiscount.body.code).toBe('forbidden_field');
+
     // A signed-in user with no customer record has no account here.
     const unlinked = await http()
       .get('/v1/me/catalog')

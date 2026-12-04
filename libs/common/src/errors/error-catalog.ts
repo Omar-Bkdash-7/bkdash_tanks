@@ -556,6 +556,13 @@ export const ERROR_CATALOG = {
     ar: 'العملة الأساسية ليس لها سعر صرف',
   },
 
+  /** A field a client tried to set that only the server may set (P0.5). */
+  forbidden_field: {
+    status: 422,
+    en: 'A field in this request is set by the server',
+    ar: 'حقل في هذا الطلب تحدده الخدمة فقط',
+  },
+
   // --- Sales: orders, invoices, returns, customers ------------------------
   archived: {
     status: 422,
