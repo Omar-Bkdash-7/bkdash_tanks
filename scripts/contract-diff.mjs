@@ -137,8 +137,15 @@ function schemaDrift(baseRaw, headRaw, resolveBase, resolveHead, where, depth = 
   }
 
   if (baseType !== headType) {
-    out.push(`${where}: type shifted ${baseType} -> ${headType}`);
-    return out;
+    // `number -> integer` narrows a schema, it does not shift it: every
+    // integer is a number, so a client written against `number` still reads
+    // the value. The reverse WOULD break (a reader expecting whole numbers
+    // receiving 1.5), and stays a failure. P0.4 publishes whole-number scales
+    // where the base only said `number`.
+    if (!(baseType === 'number' && headType === 'integer')) {
+      out.push(`${where}: type shifted ${baseType} -> ${headType}`);
+      return out;
+    }
   }
 
   if (baseType === 'array') {

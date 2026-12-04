@@ -370,9 +370,15 @@ lie. `currency` and `customerId` narrow the report, they do not page it.
 
 | route | permission | answers |
 |---|---|---|
-| `GET /exchange-rates/current` | `finance:read` | one row per currency: the latest rate that has taken effect |
-| `GET /exchange-rates` | `finance:read` | the rate log, newest first, keyset-paged |
+| `GET /exchange-rates` | `finance:read` | one row per currency: the latest rate that has taken effect |
+| `GET /exchange-rates/current` | `finance:read` | the same answer; the name P0.3 gives it, use this in new clients |
+| `GET /exchange-rates/history` | `finance:read` | the rate log, newest first, keyset-paged |
 | `POST /exchange-rates` | `rates:write` | records a rate from `effectiveAt` (default now) |
+
+The log is on `/history` rather than on the collection because `GET
+/exchange-rates` is published and already answers "the current rate per
+currency": giving that path a paged body would be a breaking change a shipped
+client cannot survive. `/current` is therefore an alias rather than a move.
 
 A rate is **base units per one unit of the currency**, and the base currency
 has no row — it is worth one of itself, which is why setting one is `422
@@ -384,7 +390,7 @@ until its instant arrives.
 
 ### Paging the log
 
-`GET /exchange-rates?currency=&from=&to=&limit=&cursor=`. `from`/`to` bound
+`GET /exchange-rates/history?currency=&from=&to=&limit=&cursor=`. `from`/`to` bound
 `effectiveAt` inclusively, `limit` defaults to 50 and is capped at 200, and
 `from` after `to` is `400 body_validation`.
 

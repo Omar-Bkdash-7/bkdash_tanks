@@ -3706,56 +3706,16 @@
     },
     "/v1/exchange-rates": {
       "get": {
-        "description": "Every recorded rate, newest `effectiveAt` first, including a row whose instant is still in the future (a queued rate is a fact the finance screen must show; `current` is the route that filters to now). `from`/`to` bound `effectiveAt` inclusively, `currency` narrows to one currency, `limit` is capped at 200. `nextCursor: null` means the last page; otherwise send the cursor back as `cursor`. The cursor is a keyset (`effectiveAt`, then id), not an offset, so a rate entered between two pages can neither duplicate nor skip a row. `from` after `to` or a cursor this route did not issue is `400 body_validation`.",
-        "operationId": "ExchangeRatesController_history",
-        "parameters": [
-          {
-            "name": "cursor",
-            "required": false,
-            "in": "query",
-            "description": "The `nextCursor` of the previous page.",
-            "schema": {}
-          },
-          {
-            "name": "limit",
-            "required": false,
-            "in": "query",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 200,
-              "default": 50
-            }
-          },
-          {
-            "name": "to",
-            "required": false,
-            "in": "query",
-            "description": "Inclusive upper bound on `effectiveAt` (ISO 8601).",
-            "schema": {}
-          },
-          {
-            "name": "from",
-            "required": false,
-            "in": "query",
-            "description": "Inclusive lower bound on `effectiveAt` (ISO 8601).",
-            "schema": {}
-          },
-          {
-            "name": "currency",
-            "required": false,
-            "in": "query",
-            "description": "Only this currency.",
-            "schema": {}
-          }
-        ],
+        "description": "Base units per one unit of each non-base currency, with the base currency named so the caller never has to guess what 1 means. `current` is the latest row that has taken effect; a future-dated rate is visible in the history below but does not price anything until its instant arrives.",
+        "operationId": "ExchangeRatesController_current",
+        "parameters": [],
         "responses": {
           "200": {
             "description": "The answer",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ExchangeRatesController_history_response"
+                  "$ref": "#/components/schemas/ExchangeRatesController_current_response"
                 }
               }
             }
@@ -3826,7 +3786,7 @@
             "authAccessToken": []
           }
         ],
-        "summary": "The rate log, newest first, keyset-paged",
+        "summary": "Read the current official exchange rate per currency",
         "tags": [
           "finance"
         ],
@@ -3959,8 +3919,8 @@
     },
     "/v1/exchange-rates/current": {
       "get": {
-        "description": "Base units per one unit of each non-base currency, with the base currency named so the caller never has to guess what 1 means. `current` is the latest row that has taken effect; a future-dated rate is visible in the history below but does not price anything until its instant arrives.",
-        "operationId": "ExchangeRatesController_current",
+        "description": "Same answer, same permission as `GET /exchange-rates`; this path is the name P0.3 gives the current-rate read. Use it for new clients.",
+        "operationId": "ExchangeRatesController_currentAlias",
         "parameters": [],
         "responses": {
           "200": {
@@ -4039,7 +3999,138 @@
             "authAccessToken": []
           }
         ],
-        "summary": "Read the current official exchange rate per currency",
+        "summary": "The current rate per currency (alias of GET /exchange-rates)",
+        "tags": [
+          "finance"
+        ],
+        "x-permission": [
+          "finance:read"
+        ]
+      }
+    },
+    "/v1/exchange-rates/history": {
+      "get": {
+        "description": "Every recorded rate, newest `effectiveAt` first, including a row whose instant is still in the future (a queued rate is a fact the finance screen must show; `current` is the route that filters to now). `from`/`to` bound `effectiveAt` inclusively, `currency` narrows to one currency, `limit` is capped at 200. `nextCursor: null` means the last page; otherwise send the cursor back as `cursor`. The cursor is a keyset (`effectiveAt`, then id), not an offset, so a rate entered between two pages can neither duplicate nor skip a row. `from` after `to` or a cursor this route did not issue is `400 body_validation`.",
+        "operationId": "ExchangeRatesController_history",
+        "parameters": [
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "description": "The `nextCursor` of the previous page.",
+            "schema": {}
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "to",
+            "required": false,
+            "in": "query",
+            "description": "Inclusive upper bound on `effectiveAt` (ISO 8601).",
+            "schema": {}
+          },
+          {
+            "name": "from",
+            "required": false,
+            "in": "query",
+            "description": "Inclusive lower bound on `effectiveAt` (ISO 8601).",
+            "schema": {}
+          },
+          {
+            "name": "currency",
+            "required": false,
+            "in": "query",
+            "description": "Only this currency.",
+            "schema": {}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeRatesController_history_response"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Body, query, path or header failed schema validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked access token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks a required permission or claim",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; retry after the window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error occurred",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependent service did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "authAccessToken": []
+          }
+        ],
+        "summary": "The rate log, newest first, keyset-paged",
         "tags": [
           "finance"
         ],
@@ -18800,7 +18891,7 @@
         ],
         "additionalProperties": false
       },
-      "ExchangeRatesController_history_response": {
+      "ExchangeRatesController_current_response": {
         "type": "object",
         "properties": {
           "baseCurrency": {
@@ -18823,31 +18914,20 @@
                   "type": "string",
                   "format": "date-time",
                   "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                },
-                "id": {
-                  "type": "string",
-                  "format": "uuid",
-                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                 }
               },
               "required": [
                 "currency",
                 "rate",
-                "effectiveAt",
-                "id"
+                "effectiveAt"
               ],
               "additionalProperties": false
             }
-          },
-          "nextCursor": {
-            "nullable": true,
-            "type": "string"
           }
         },
         "required": [
           "baseCurrency",
-          "rates",
-          "nextCursor"
+          "rates"
         ],
         "additionalProperties": false
       },
@@ -18906,7 +18986,7 @@
         ],
         "additionalProperties": false
       },
-      "ExchangeRatesController_current_response": {
+      "ExchangeRatesController_history_response": {
         "type": "object",
         "properties": {
           "baseCurrency": {
@@ -18929,20 +19009,31 @@
                   "type": "string",
                   "format": "date-time",
                   "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                 }
               },
               "required": [
                 "currency",
                 "rate",
-                "effectiveAt"
+                "effectiveAt",
+                "id"
               ],
               "additionalProperties": false
             }
+          },
+          "nextCursor": {
+            "nullable": true,
+            "type": "string"
           }
         },
         "required": [
           "baseCurrency",
-          "rates"
+          "rates",
+          "nextCursor"
         ],
         "additionalProperties": false
       },
@@ -19432,8 +19523,7 @@
         },
         "required": [
           "user",
-          "customer",
-          "provisioning"
+          "customer"
         ],
         "additionalProperties": false
       },

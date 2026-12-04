@@ -160,7 +160,7 @@ const meProfileResponseSchema = z
      * created the customer row; `READY` means the row exists — its `status`
      * then says whether it is usable (see the `/me/*` state matrix).
      */
-    provisioning: z.enum(['PENDING', 'READY']),
+    provisioning: z.enum(['PENDING', 'READY']).optional(),
   })
   .strict();
 

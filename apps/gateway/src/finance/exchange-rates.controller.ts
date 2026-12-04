@@ -98,7 +98,14 @@ export class ExchangeRatesController {
     @Inject(EXCHANGE_RATES) private readonly cache: ExchangeRateCache,
   ) {}
 
-  @Get()
+  /**
+   * The log lives on its own path, not on the collection: `GET
+   * /exchange-rates` already answered "the current rate per currency" and is
+   * published, so changing its body would be a breaking contract change that
+   * the drift gate refuses. `GET /exchange-rates/current` is the name P0.3
+   * gives that answer, and is served as an alias below.
+   */
+  @Get('history')
   @RequirePermissions('finance:read')
   @ApiOperation({
     summary: 'The rate log, newest first, keyset-paged',
@@ -140,7 +147,7 @@ export class ExchangeRatesController {
     };
   }
 
-  @Get('current')
+  @Get()
   @RequirePermissions('finance:read')
   @ApiOperation({
     summary: 'Read the current official exchange rate per currency',
@@ -163,6 +170,27 @@ export class ExchangeRatesController {
       response: financeExchangeRatesCurrentResponseSchema,
     });
     return { baseCurrency: response.baseCurrency, rates: response.rates };
+  }
+
+  /**
+   * P0.3 names the current-rate read `/exchange-rates/current`. It is served
+   * as an alias of the collection path so both names answer the same thing,
+   * with the same permission, from one query.
+   */
+  @Get('current')
+  @RequirePermissions('finance:read')
+  @ApiOperation({
+    summary: 'The current rate per currency (alias of GET /exchange-rates)',
+    description:
+      'Same answer, same permission as `GET /exchange-rates`; this path is ' +
+      'the name P0.3 gives the current-rate read. Use it for new clients.',
+  })
+  @ApiOkResponse({ schema: zodBodySchema(currentResponseSchema) })
+  async currentAlias(
+    @Query(new ZodValidationPipe(financeExchangeRatesCurrentMessageSchema))
+    query: z.infer<typeof financeExchangeRatesCurrentMessageSchema>,
+  ): Promise<Omit<FinanceExchangeRatesCurrentResponse, 'ok'>> {
+    return this.current(query);
   }
 
   @Post()
