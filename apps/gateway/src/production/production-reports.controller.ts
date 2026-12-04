@@ -37,7 +37,7 @@ export const periodQuery = z
   .strict();
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('production-runs/reports')
 export class ProductionReportsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}

@@ -22,6 +22,15 @@ import * as contracts from '@bkdash/contracts';
 import { createLogger, type AppConfig } from '@bkdash/common';
 import { collectRouteMeta, collectRouteSchemas } from '../../../scripts/openapi-route-schemas.mjs';
 import { AppModule } from '../src/app.module.js';
+import {
+  componentNameFor,
+  hoistInlineModels,
+  inlineModelOperations,
+  operationNameFor,
+  unresolvedRefs,
+  type DocumentLike,
+  type OperationModels,
+} from '../src/openapi-components.js';
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
 import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { buildOpenApiDocument, configureGatewayApp } from '../src/gateway.setup.js';
@@ -104,7 +113,7 @@ type RouteSchemas = Map<
 function responseContentFor(
   operationId: string | undefined,
   routeSchemas: RouteSchemas,
-): { content?: { schema: Record<string, unknown> }; skip?: string } {
+): { content?: { schema: Record<string, unknown> }; skip?: string; name?: string } {
   if (operationId === undefined) return { skip: 'no operationId' };
   const entry = routeSchemas.get(operationId);
   if (entry?.schema === undefined) {
@@ -114,6 +123,10 @@ function responseContentFor(
   const exported = (contracts as Record<string, unknown>)[entry.schema];
   if (exported === undefined) return { skip: `unknown export ${entry.schema}` };
 
+  // The component name comes from the contract export, so the same DTO is one
+  // named schema in every operation that answers with it (P0.1).
+  const name = componentNameFor(entry.schema, 'response');
+
   const json = z.toJSONSchema(exported as z.ZodType, {
     io: 'output',
     target: 'openapi-3.0',
@@ -122,7 +135,7 @@ function responseContentFor(
   if (shape === undefined) return { skip: 'union without a single ok branch' };
 
   const returned = entry.returned;
-  if (returned === null) return { content: { schema: shape } };
+  if (returned === null) return { content: { schema: shape }, name };
   if (returned.spread) return { skip: 'the handler spreads an object' };
 
   const properties = shape['properties'] as Record<string, unknown> | undefined;
@@ -139,7 +152,7 @@ function responseContentFor(
     if (required.length > 0) shape['required'] = required;
     else delete shape['required'];
   }
-  return { content: { schema: shape } };
+  return { content: { schema: shape }, name };
 }
 
 /**
@@ -150,7 +163,7 @@ function responseContentFor(
 function requestBodyFor(
   operationId: string | undefined,
   routeSchemas: RouteSchemas,
-): { body?: Record<string, unknown>; skip?: string } {
+): { body?: Record<string, unknown>; skip?: string; name?: string } {
   if (operationId === undefined) return {};
   const descriptor = routeSchemas.get(operationId)?.body;
   if (descriptor === undefined) return {};
@@ -193,6 +206,7 @@ function requestBodyFor(
       io: 'input',
       target: 'openapi-3.0',
     }) as Record<string, unknown>,
+    name: componentNameFor(descriptor.schema, 'request'),
   };
 }
 
@@ -274,6 +288,8 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     let operationsSeen = 0;
     let securityDeclared = 0;
     let failuresDeclared = 0;
+    /** Every operation the document carries, by its Swagger operation id. */
+    const documentedIds = new Set<string>();
 
     for (const item of Object.values(document.paths)) {
       for (const method of METHODS) {
@@ -281,6 +297,7 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
         if (operation === undefined) continue;
         operationsSeen += 1;
         const target = operation as OperationObject & Record<string, unknown>;
+        if (target.operationId !== undefined) documentedIds.add(target.operationId);
         const meta = routeMeta.get(target.operationId ?? '') ?? {
           public: false,
           permissions: [],
@@ -311,9 +328,15 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     let bodiesDocumented = 0;
     const skipped: string[] = [];
     const skippedBodies: string[] = [];
+    /** operationId → the component names its body and success response take. */
+    const models = new Map<string, OperationModels>();
 
     for (const pathItem of Object.values(document.paths)) {
       for (const operation of Object.values(pathItem)) {
+        const operationId = (operation as { operationId?: string }).operationId;
+        const model: OperationModels = {};
+        if (operationId !== undefined) models.set(operationId, model);
+
         // Request models first: the same zod schema the pipe parses.
         const derivedBody = requestBodyFor(
           (operation as { operationId?: string }).operationId,
@@ -331,8 +354,11 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
             content: { 'application/json': { schema: derivedBody.body } },
           };
           bodiesDocumented += 1;
+          model.request = derivedBody.name;
         } else if (currentBody?.content?.['application/json']?.schema !== undefined) {
           bodiesDocumented += 1;
+          model.request =
+            derivedBody.name ?? operationNameFor(operationId ?? 'Operation', 'request');
         } else if (derivedBody.skip !== undefined) {
           skippedBodies.push(
             `${(operation as { operationId?: string }).operationId}: ${derivedBody.skip}`,
@@ -374,6 +400,7 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
         if (existingSchema !== undefined && !isBareSchema) {
           // A modelled hand-written @ApiResponse wins; it is not a gap.
           documented += 1;
+          model.response = derived.name ?? operationNameFor(operation.operationId, 'response');
         } else if (derived.content !== undefined) {
           const example = existingSchema?.['example'];
           response.content = {
@@ -386,6 +413,7 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
             },
           };
           documented += 1;
+          model.response = derived.name ?? operationNameFor(operation.operationId, 'response');
         } else if (isBareSchema) {
           skipped.push(`${operation.operationId}: the hand-written schema is a bare object`);
         } else {
@@ -398,6 +426,13 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     console.log(`request models: ${bodiesDocumented} documented, ${skippedBodies.length} skipped`);
     for (const line of skippedBodies) console.log(`  skipped body ${line}`);
 
+    // P0.1: every DTO is one NAMED component, referenced with $ref. Inline
+    // bodies make the generated Dart client emit one anonymous class per
+    // endpoint, which is what blocks P2.1.
+    const contract = document as unknown as DocumentLike;
+    const registry = hoistInlineModels(contract, models);
+    console.log(`named models: ${registry.names.length} written to components.schemas`);
+
     // The gate: a route without a request or response model is a route the
     // generated Dart client cannot call. Document it instead of shipping it.
     expect(skipped, 'every operation needs a response model').toEqual([]);
@@ -409,11 +444,23 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
       document.components?.schemas?.['ErrorEnvelope'],
       'the shared error envelope is one component schema',
     ).toBeDefined();
-    const operationCount = Object.values(document.paths).reduce(
-      (total, item) => total + Object.keys(item).length,
-      0,
-    );
-    expect(operationCount).toBeGreaterThan(100);
+    expect(registry.names.length, 'the contract names its models').toBeGreaterThan(0);
+    expect(
+      inlineModelOperations(contract),
+      'every request body and success response is a named $ref',
+    ).toEqual([]);
+    expect(unresolvedRefs(contract), 'every $ref resolves to a component').toEqual([]);
+
+    // The count gate: the document is exactly the gateway's routes. The one
+    // route outside the /v1 client surface is the `GET /v1` identity canary.
+    const undocumented = [...routeMeta.keys()].filter((id) => !documentedIds.has(id));
+    expect(undocumented, 'every gateway route is documented').toEqual([
+      'AppController_identity',
+    ]);
+    expect(
+      [...documentedIds].filter((id) => !routeMeta.has(id)),
+      'every documented operation exists on a gateway route',
+    ).toEqual([]);
 
     await writeFile(
       resolve(process.cwd(), output),

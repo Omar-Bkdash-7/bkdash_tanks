@@ -56,16 +56,26 @@ bare root are infrastructure, not contract, and are excluded from
 
 ## Base URLs (`servers`)
 
-`openapi.json` names the origin that generated it in `servers`:
+`openapi.json` lists every deployment it is published for in `servers`:
 
 ```json
-"servers": [{ "url": "https://api.example.com", "description": "..." }]
+"servers": [
+  { "url": "https://api.example.com", "description": "Production" },
+  { "url": "https://api.staging.example.com", "description": "Staging" }
+]
 ```
 
 - The URL is the **origin only**; every path in the document already carries
   `/v1`, so a client appends the path to the server, not `/v1` + path.
-- It is set by `GATEWAY_PUBLIC_URL` when the file is generated. A local
-  generation without that variable documents `http://localhost:3000`.
+- The list comes from configuration: `GATEWAY_PUBLIC_URLS` is a comma-separated
+  list of `url` or `url|description` entries, one per environment the contract
+  is published for. `GATEWAY_PUBLIC_URL` (one origin) is still honoured.
+- With neither variable set, the file documents `http://localhost:3000` and its
+  description says the generation ran without a configured origin. That is the
+  truth for a laptop run, and the OpenAPI linter warns about it on purpose: the
+  warning disappears only when the committed contract names a real origin.
+- `docs/openapi/openapi.json` is currently generated without a staging or
+  production origin, because the staging environment (P0.9) does not exist yet.
 - Environment selection is a client configuration concern: a staging build
   points its base URL at the staging origin, which is expected to serve the
   same frozen contract. The contract does not branch per environment.
@@ -112,6 +122,17 @@ Every operation declares `x-permission`, the permission strings the caller's
 ### Request and response bodies
 
 - Request bodies are JSON (`application/json`).
+- **Every request body and every success response is a named component** in
+  `components.schemas`, referenced with `$ref`; no operation carries an inline
+  object body. The name comes from the contract schema the route validates
+  with — `orderCreateMessageSchema` → `OrderCreateRequest`,
+  `orderCreateResponseSchema` → `OrderCreateResponse` — so a DTO used by two
+  endpoints is ONE class in the generated client (ADR-086).
+- Generation fails when an operation has no model, when a `$ref` does not
+  resolve, or when a documented operation has no gateway route, so the naming
+  rule cannot rot silently.
+- Examples live on the media type, not inside the schema, so a component is a
+  shape and every use keeps its own example.
 - Collection reads return a page object, not a bare array (see Pagination).
 - Single-resource reads wrap the resource in a named field, e.g.
   `{ "customer": {...} }`, `{ "invoice": {...} }`. This keeps the contract

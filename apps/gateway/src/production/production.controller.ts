@@ -184,7 +184,7 @@ const fuelCreateBody = fuelCreateMessageSchema.omit({ actor: true });
 const fuelVoidBody = fuelVoidMessageSchema.omit({ actor: true, usageId: true });
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('equipment')
 export class EquipmentController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -282,7 +282,7 @@ export class EquipmentController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('boms')
 export class BomsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -397,7 +397,7 @@ export class BomsController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('production-runs')
 export class ProductionRunsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -503,6 +503,7 @@ export class ProductionRunsController {
   @Post(':runId/start')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('production:write')
+  @ApiOperation({ summary: 'Start a run' })
   async start(
     @CurrentUser() user: AccessTokenClaims,
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
@@ -540,6 +541,7 @@ export class ProductionRunsController {
   @Post(':runId/cancel')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('production:write')
+  @ApiOperation({ summary: 'Cancel a run' })
   async cancel(
     @CurrentUser() user: AccessTokenClaims,
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
@@ -596,7 +598,7 @@ export class ProductionRunsController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('fuel-usage')
 export class FuelUsageController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -647,6 +649,7 @@ export class FuelUsageController {
 
   @Get(':usageId')
   @RequirePermissions('production:read')
+  @ApiOperation({ summary: 'One fuel log' })
   async get(@Param('usageId', new ZodValidationPipe(idParam)) usageId: string) {
     const response = await this.rpc.call<{
       ok: boolean;
