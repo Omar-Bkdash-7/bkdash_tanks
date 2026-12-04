@@ -4,11 +4,13 @@ import {
   parseFinanceTransferCreateMessage,
   parseFinanceTransferGetMessage,
   parseFinanceTransferVoidMessage,
+  parseFinanceTransfersListMessage,
   type FinanceExchangeRateSetResponse,
   type FinanceExchangeRatesCurrentResponse,
   type FinanceTransferCreateResponse,
   type FinanceTransferGetResponse,
   type FinanceTransferVoidResponse,
+  type FinanceTransfersListResponse,
 } from '@bkdash/contracts';
 import type { RatesService } from '../rates/rates.service.js';
 import type { TransfersService } from '../transfers/transfers.service.js';
@@ -47,5 +49,10 @@ export class RatesTransfersRpcHandlers {
 
   async handleTransferGet(raw: unknown): Promise<FinanceTransferGetResponse> {
     return this.transfers.get(parseFinanceTransferGetMessage(raw));
+  }
+
+  /** P0.6: the paged transfer list a finance screen reads. */
+  async handleTransferList(raw: unknown): Promise<FinanceTransfersListResponse> {
+    return this.transfers.list(parseFinanceTransfersListMessage(raw));
   }
 }

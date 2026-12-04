@@ -9,6 +9,8 @@ describe('loadGatewayRuntimeConfig (M1.8)', () => {
     expect(config.rabbitUrl).toBeUndefined();
     // Rule 4's upper bound: the revocation keys outlive any token.
     expect(config.accessTokenTtlSeconds).toBe(900);
+    // Rule 1: the default matches auth's own default, one number.
+    expect(config.otpResendIntervalSeconds).toBe(60);
     expect(config.rateLimit).toEqual({
       ipLimit: 120,
       userLimit: 60,
@@ -27,10 +29,12 @@ describe('loadGatewayRuntimeConfig (M1.8)', () => {
       GATEWAY_RATE_LIMIT_WINDOW_SECONDS: '30',
       GATEWAY_RATE_LIMIT_OTP: '5',
       GATEWAY_RATE_LIMIT_OTP_WINDOW_SECONDS: '120',
+      AUTH_OTP_RESEND_INTERVAL_SECONDS: '45',
     });
 
     expect(config.rabbitUrl).toBe('amqp://gateway:pw@rabbit:5672');
     expect(config.accessTokenTtlSeconds).toBe(600);
+    expect(config.otpResendIntervalSeconds).toBe(45);
     expect(config.rateLimit).toEqual({
       ipLimit: 200,
       userLimit: 100,
@@ -50,6 +54,10 @@ describe('loadGatewayRuntimeConfig (M1.8)', () => {
     expect(() =>
       loadGatewayRuntimeConfig({ GATEWAY_RATE_LIMIT_WINDOW_SECONDS: 'huge' }),
     ).toThrow(/GATEWAY_RATE_LIMIT_WINDOW_SECONDS/);
+    // A cooldown of zero would tell every client to resend at once.
+    expect(() =>
+      loadGatewayRuntimeConfig({ AUTH_OTP_RESEND_INTERVAL_SECONDS: '0' }),
+    ).toThrow(/AUTH_OTP_RESEND_INTERVAL_SECONDS/);
     // An empty broker URL is garbage, not "absent".
     expect(() =>
       loadGatewayRuntimeConfig({ GATEWAY_RABBITMQ_URL: '   ' }),

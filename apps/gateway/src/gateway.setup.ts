@@ -1,12 +1,15 @@
 import type { INestApplication } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import type {
+  ComponentsObject,
   OpenAPIObject,
   OperationObject,
   ResponseObject,
+  SchemaObject,
 } from '@nestjs/swagger';
 import helmet from 'helmet';
 import type { GatewayCorsConfig } from './auth/gateway-auth.config.js';
+import { namedSchemas } from './http/api-schema.js';
 
 /**
  * The contract version in `docs/openapi/openapi.json` (`info.version`). It is
@@ -151,6 +154,11 @@ export function applyContractConventions(document: OpenAPIObject): void {
   document.components ??= {};
   document.components.schemas ??= {};
   document.components.schemas['ErrorEnvelope'] = ERROR_ENVELOPE_SCHEMA;
+  // The `@bkdash/contracts` exports every route shares, named once (P0.1).
+  for (const [name, schema] of namedSchemas()) {
+    document.components.schemas[name] ??= schema;
+  }
+  hoistInlineSchemas(document);
 
   for (const [path, item] of Object.entries(document.paths)) {
     const addressesOne = /\{[^}]+\}/.test(path);
@@ -184,6 +192,81 @@ export function applyContractConventions(document: OpenAPIObject): void {
       add('429', 'Rate limited; retry after the window');
       add('500', 'An internal error occurred');
       add('503', 'A dependent service did not answer');
+    }
+  }
+}
+
+/**
+ * The remaining inline request and response schemas, moved into
+ * `components.schemas` (P0.1).
+ *
+ * A schema exported by `@bkdash/contracts` is already named (above). The rest
+ * are a route's own composition — a shared schema with fields omitted or
+ * extended for that one body — and an inline copy names nothing: the generated
+ * client would get one anonymous class per endpoint. The name is the route's
+ * semantic `operationId` plus the role (`_request`/`_response`), and two routes
+ * with an identical shape share the FIRST name, so the same snapshot does not
+ * become one component per route.
+ */
+export function hoistInlineSchemas(document: OpenAPIObject): void {
+  const components = document.components as ComponentsObject;
+  const schemas = components.schemas as Record<string, SchemaObject>;
+  const byShape = new Map<string, string>();
+  const used = new Set(Object.keys(schemas));
+
+  const shapeOf = (schema: SchemaObject): string =>
+    JSON.stringify(schema, (_key, value: unknown) =>
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+              a < b ? -1 : 1,
+            ),
+          )
+        : value,
+    );
+
+  const hoist = (schema: SchemaObject | undefined, baseName: string): void => {
+    if (schema === undefined) return;
+    const node = schema as SchemaObject & { $ref?: string };
+    if (typeof node.$ref === 'string') return;
+    const shape = shapeOf(schema);
+    const shared = byShape.get(shape);
+    if (shared !== undefined) {
+      const target = schema as Record<string, unknown>;
+      for (const key of Object.keys(target)) delete target[key];
+      target['$ref'] = `#/components/schemas/${shared}`;
+      return;
+    }
+    let name = baseName;
+    for (let index = 2; used.has(name); index += 1) name = `${baseName}_${index}`;
+    used.add(name);
+    byShape.set(shape, name);
+    // The component keeps the shape; the operation keeps only the reference.
+    schemas[name] = { ...schema };
+    const target = schema as Record<string, unknown>;
+    for (const key of Object.keys(target)) delete target[key];
+    target['$ref'] = `#/components/schemas/${name}`;
+  };
+
+  for (const path of Object.keys(document.paths).sort()) {
+    const item = document.paths[path];
+    for (const method of METHODS) {
+      const operation: OperationObject | undefined = item[method];
+      if (operation === undefined) continue;
+      const baseName = operation.operationId ?? `${path.replace(/[^A-Za-z0-9]+/g, '_')}_${method}`;
+      const request = operation.requestBody as
+        | { content?: Record<string, { schema?: SchemaObject }> }
+        | undefined;
+      hoist(request?.content?.['application/json']?.schema, `${baseName}_request`);
+      for (const [status, response] of Object.entries(operation.responses)) {
+        const body = response as { content?: Record<string, { schema?: SchemaObject }> };
+        // A success answer is THE answer; a documented failure of this route
+        // keeps its status in the name, so two failures never collide.
+        const name = status.startsWith('2')
+          ? `${baseName}_response`
+          : `${baseName}_${status}`;
+        hoist(body.content?.['application/json']?.schema, name);
+      }
     }
   }
 }

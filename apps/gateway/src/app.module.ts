@@ -88,6 +88,7 @@ import {
   EXCHANGE_RATES,
   GATEWAY_ACCESS_TOKEN_TTL,
   GATEWAY_RABBIT_URL,
+  OTP_RESEND_INTERVAL,
   RATE_DEVIATION_WARN_PERCENT,
   REPORT_CACHE,
   SESSION_REVOCATIONS,
@@ -183,6 +184,10 @@ export class AppModule implements NestModule {
       {
         provide: GATEWAY_ACCESS_TOKEN_TTL,
         useValue: options.runtime.accessTokenTtlSeconds,
+      },
+      {
+        provide: OTP_RESEND_INTERVAL,
+        useValue: options.runtime.otpResendIntervalSeconds,
       },
       JwtAuthGuard,
       GatewayThrottlerGuard,

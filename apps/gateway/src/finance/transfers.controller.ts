@@ -7,21 +7,27 @@ import {
   Inject,
   Param,
   Post,
+  Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
+  FINANCE_TRANSFERS_LIST_RPC,
   financeTransferCreateMessageSchema,
   financeTransferCreateResponseSchema,
   financeTransferGetMessageSchema,
   financeTransferGetResponseSchema,
+  financeTransfersListMessageSchema,
+  financeTransfersListResponseSchema,
   type AccessTokenClaims,
   type AccountTransferSnapshot,
   type FinanceTransferCreateMessage,
   type FinanceTransferCreateResponse,
   type FinanceTransferGetResponse,
+  type FinanceTransfersListMessage,
+  type FinanceTransfersListResponse,
 } from '@bkdash/contracts';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
@@ -79,6 +85,36 @@ export class TransfersController {
       throwRefusal(response.reason);
     }
     return { transfer: response.transfer };
+  }
+
+  /**
+   * The transfer list a finance screen reads (P0.6): one page, newest first,
+   * filtered by account, status and an inclusive date range.
+   */
+  @Get()
+  @RequirePermissions('finance:read')
+  @ApiOperation({
+    summary: 'List transfers, newest first',
+    description:
+      'Paged; filter by either account, status and an inclusive `transferDate` ' +
+      'range. `total` counts the filtered rows.',
+  })
+  async list(
+    @Query(new ZodValidationPipe(financeTransfersListMessageSchema))
+    query: FinanceTransfersListMessage,
+  ): Promise<Omit<FinanceTransfersListResponse, 'ok'>> {
+    const response = await this.rpc.call<FinanceTransfersListResponse>({
+      queue: FINANCE_TRANSFERS_LIST_RPC,
+      request: financeTransfersListMessageSchema,
+      payload: query,
+      response: financeTransfersListResponseSchema,
+    });
+    return {
+      transfers: response.transfers,
+      total: response.total,
+      limit: response.limit,
+      offset: response.offset,
+    };
   }
 
   @Get(':transferId')

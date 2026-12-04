@@ -26,6 +26,14 @@ export const GATEWAY_ACCESS_TOKEN_TTL = Symbol(
 );
 
 /**
+ * The minimum seconds between two OTP sends — auth's own policy, published in
+ * `/v1/config` so the client counts down the seconds the server enforces.
+ */
+export const OTP_RESEND_INTERVAL = Symbol(
+  'bkdash.gateway.otp-resend-interval',
+);
+
+/**
  * The gateway→auth RPC port the identity routes call (M1.9). Resolved to the
  * `AuthRpcClient` adapter; the controllers inject the token, never the class.
  */

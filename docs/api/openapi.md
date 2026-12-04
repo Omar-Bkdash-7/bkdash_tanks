@@ -19,9 +19,16 @@ the money representation, and the versioning and deprecation policy.
 
 1. `GET /v1/config` — **public, no token**. The deployment's bootstrap facts:
    base and secondary currency, the factory time zone, the money and pagination
-   limits, the access-token lifetime, and `orderStates` (the order state
-   matrix, below). Read it once at startup and cache it; it changes only with
-   a deployment.
+   limits, the access-token lifetime, the OTP resend interval
+   (`auth.otpResendIntervalSeconds`, the seconds between two requests for a
+   code — optional in the schema, always sent, like the `Idempotency-Key`
+   ADR-084 made optional; absent means a gateway older than the field), and
+   `orderStates` (the order state matrix, below). Read it once at
+   startup and cache it; it changes only with    a deployment. It answers with an `ETag` and `Cache-Control: public, max-age=0,
+   must-revalidate`, so the client revalidates with `If-None-Match` and gets a
+   `304` with no body until the deployment changes. There is deliberately no
+   `serverTime` in the body: a clock would change the ETag on every request and
+   defeat the 304, and nothing reads it yet.
 2. `POST /v1/auth/otp/request` then `POST /v1/auth/otp/verify` — the login. The
    verify answer is the token pair.
 3. `GET /v1/me` — who the token belongs to: `{ user, customer }`. `customer`
@@ -616,6 +623,27 @@ Allowed, non-breaking changes include:
 - adding a new response status (e.g. documenting a retryable 429 on a route
   that previously only returned 200/400/401);
 - adding examples or descriptions.
+
+## Models live in `components.schemas`
+
+Every request body and every response body of the document is a `$ref` into
+`components.schemas`; an operation never carries an inline object, and no
+`$ref` names a component that does not exist.
+
+A model takes its name from the `@bkdash/contracts` export it came from:
+`orderSnapshotSchema` → `OrderSnapshot`, `orderGetResponseSchema` →
+`OrderGetResponse`, `financeExchangeRateSetMessageSchema` (masked by the route)
+→ `FinanceExchangeRateSetMessageRequest`. A schema that is nested inside a
+response — the order snapshot inside `OrderGetResponse`, the line inside the
+snapshot — is replaced by a `$ref` to the same export's component, so the
+client gets ONE `OrderSnapshot` instead of a copy per response that embeds it.
+What keeps a per-operation name (`<operationId>_request`/`_response`, 49 of
+303 today) is a schema a controller defines locally, not a contract export:
+`ConfigController_get_response` is the gateway's own composition.
+
+The gates are in `apps/gateway/test/openapi.generate.e2e-spec.ts`: a document
+with one inline body, or one `$ref` to a missing component, fails generation.
+Today: **303** components, **0** inline bodies, **0** dangling refs.
 
 The `Contract check` job enforces this automatically for the fields it can
 detect statically (see `.github/workflows/contract-check.yml` and

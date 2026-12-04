@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Controller, Get, Headers, HttpStatus, Inject, Res } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { z } from 'zod';
 import { CONFIG, type AppConfig } from '@bkdash/common';
@@ -133,6 +133,12 @@ export class ConfigController {
       'once at startup and send `If-None-Match` with the `ETag` you kept; a ' +
       'matching tag answers 304 with no body. It changes only with a ' +
       'deployment.',
+  })
+  @ApiHeader({
+    name: 'If-None-Match',
+    required: false,
+    description: 'The `ETag` of the answer already cached; a match answers 304.',
+    schema: { type: 'string', example: '"gk3Q9m0oT1n5V0wJ0m8bW7R2pQk"' },
   })
   @ApiResponse({
     status: 200,

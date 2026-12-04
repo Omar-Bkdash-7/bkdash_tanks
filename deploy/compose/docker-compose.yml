@@ -308,6 +308,10 @@ services:
       GATEWAY_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       GATEWAY_RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-admin}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       GATEWAY_CORS_ORIGINS: ${GATEWAY_CORS_ORIGINS:-}
+      # auth's own variable, not a GATEWAY_* copy: /v1/config publishes the
+      # resend cooldown the auth service enforces, and two defaults would
+      # disagree the first time one of them changed.
+      AUTH_OTP_RESEND_INTERVAL_SECONDS: ${AUTH_OTP_RESEND_INTERVAL_SECONDS:-60}
     ports:
       # The only published application port: everything enters through here.
       - "${GATEWAY_PORT:-8080}:3000"

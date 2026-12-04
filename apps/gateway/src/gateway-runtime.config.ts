@@ -23,6 +23,17 @@ export interface GatewayRuntimeConfig {
    * validity of any token minted before the revocation.
    */
   readonly accessTokenTtlSeconds: number;
+  /**
+   * The minimum seconds between two OTP sends to the same identity — auth's
+   * `AUTH_OTP_RESEND_INTERVAL_SECONDS` (docs/design/04-auth.md rule 1). It is
+   * published in `GET /v1/config` so the client counts down exactly the
+   * seconds the server enforces: a second default on the client told the user
+   * "resend now" while auth still refused with a 429.
+   *
+   * The gateway reads the `AUTH_*` name rather than a `GATEWAY_*` copy on
+   * purpose: one variable, one value, in both services of a deployment.
+   */
+  readonly otpResendIntervalSeconds: number;
   /** The rate limits, keyed per scope (`rl:{scope}:{key}`). */
   readonly rateLimit: GatewayRateLimitConfig;
   /**
@@ -72,6 +83,18 @@ const gatewayRuntimeSchema = z.object({
     .default(900)
     .describe(
       'Auth access-token lifetime (rule 4: 600-900s) — the TTL of revocation keys',
+    ),
+  // auth's own variable, not a `GATEWAY_*` copy: the number the client reads
+  // from `/v1/config` has to be the number auth enforces, and a second name
+  // with its own default is how the two drift apart.
+  AUTH_OTP_RESEND_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(86_400)
+    .default(60)
+    .describe(
+      'Minimum seconds between two OTP sends (rule 1), published in /v1/config',
     ),
   GATEWAY_RATE_LIMIT_IP: z.coerce
     .number()
@@ -148,6 +171,7 @@ export function loadGatewayRuntimeConfig(
       ? { rabbitUrl: variables.GATEWAY_RABBITMQ_URL }
       : {}),
     accessTokenTtlSeconds: variables.GATEWAY_ACCESS_TOKEN_TTL_SECONDS,
+    otpResendIntervalSeconds: variables.AUTH_OTP_RESEND_INTERVAL_SECONDS,
     rateLimit: Object.freeze({
       ipLimit: variables.GATEWAY_RATE_LIMIT_IP,
       userLimit: variables.GATEWAY_RATE_LIMIT_USER,

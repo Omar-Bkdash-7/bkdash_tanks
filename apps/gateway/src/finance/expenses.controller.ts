@@ -7,20 +7,26 @@ import {
   Inject,
   Param,
   Post,
+  Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   FINANCE_EXPENSES_CREATE_RPC,
   FINANCE_EXPENSES_GET_RPC,
+  FINANCE_EXPENSES_LIST_RPC,
   financeExpenseCreateMessageSchema,
   financeExpenseCreateResponseSchema,
   financeExpenseGetMessageSchema,
   financeExpenseGetResponseSchema,
+  financeExpensesListMessageSchema,
+  financeExpensesListResponseSchema,
   type AccessTokenClaims,
   type FinanceExpenseCreateMessage,
   type FinanceExpenseCreateResponse,
   type FinanceExpenseGetResponse,
+  type FinanceExpensesListMessage,
+  type FinanceExpensesListResponse,
   type ExpenseSnapshot,
 } from '@bkdash/contracts';
 import { CurrentUser } from '../auth/current-user.decorator.js';
@@ -78,6 +84,37 @@ export class ExpensesController {
       throwRefusal(response.reason);
     }
     return { expense: response.expense };
+  }
+
+  /**
+   * The expense list a finance screen reads (P0.6): one page, newest first,
+   * with the filters the ledger has — category, account, status, an inclusive
+   * date range. `total` is the filtered count, so a pager can show real pages.
+   */
+  @Get()
+  @RequirePermissions('finance:read')
+  @ApiOperation({
+    summary: 'List expenses, newest first',
+    description:
+      'Paged; filter by category, account, status and an inclusive date range. ' +
+      '`total` counts the filtered rows.',
+  })
+  async list(
+    @Query(new ZodValidationPipe(financeExpensesListMessageSchema))
+    query: FinanceExpensesListMessage,
+  ): Promise<Omit<FinanceExpensesListResponse, 'ok'>> {
+    const response = await this.rpc.call<FinanceExpensesListResponse>({
+      queue: FINANCE_EXPENSES_LIST_RPC,
+      request: financeExpensesListMessageSchema,
+      payload: query,
+      response: financeExpensesListResponseSchema,
+    });
+    return {
+      expenses: response.expenses,
+      total: response.total,
+      limit: response.limit,
+      offset: response.offset,
+    };
   }
 
   @Get(':expenseId')
