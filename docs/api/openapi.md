@@ -56,16 +56,26 @@ bare root are infrastructure, not contract, and are excluded from
 
 ## Base URLs (`servers`)
 
-`openapi.json` names the origin that generated it in `servers`:
+`openapi.json` lists every deployment it is published for in `servers`:
 
 ```json
-"servers": [{ "url": "https://api.example.com", "description": "..." }]
+"servers": [
+  { "url": "https://api.example.com", "description": "Production" },
+  { "url": "https://api.staging.example.com", "description": "Staging" }
+]
 ```
 
 - The URL is the **origin only**; every path in the document already carries
   `/v1`, so a client appends the path to the server, not `/v1` + path.
-- It is set by `GATEWAY_PUBLIC_URL` when the file is generated. A local
-  generation without that variable documents `http://localhost:3000`.
+- The list comes from configuration: `GATEWAY_PUBLIC_URLS` is a comma-separated
+  list of `url` or `url|description` entries, one per environment the contract
+  is published for. `GATEWAY_PUBLIC_URL` (one origin) is still honoured.
+- With neither variable set, the file documents `http://localhost:3000` and its
+  description says the generation ran without a configured origin. That is the
+  truth for a laptop run, and the OpenAPI linter warns about it on purpose: the
+  warning disappears only when the committed contract names a real origin.
+- `docs/openapi/openapi.json` is currently generated without a staging or
+  production origin, because the staging environment (P0.9) does not exist yet.
 - Environment selection is a client configuration concern: a staging build
   points its base URL at the staging origin, which is expected to serve the
   same frozen contract. The contract does not branch per environment.
@@ -112,6 +122,17 @@ Every operation declares `x-permission`, the permission strings the caller's
 ### Request and response bodies
 
 - Request bodies are JSON (`application/json`).
+- **Every request body and every success response is a named component** in
+  `components.schemas`, referenced with `$ref`; no operation carries an inline
+  object body. The name comes from the contract schema the route validates
+  with — `orderCreateMessageSchema` → `OrderCreateRequest`,
+  `orderCreateResponseSchema` → `OrderCreateResponse` — so a DTO used by two
+  endpoints is ONE class in the generated client (ADR-086).
+- Generation fails when an operation has no model, when a `$ref` does not
+  resolve, or when a documented operation has no gateway route, so the naming
+  rule cannot rot silently.
+- Examples live on the media type, not inside the schema, so a component is a
+  shape and every use keeps its own example.
 - Collection reads return a page object, not a bare array (see Pagination).
 - Single-resource reads wrap the resource in a named field, e.g.
   `{ "customer": {...} }`, `{ "invoice": {...} }`. This keeps the contract
@@ -255,6 +276,47 @@ backend will accept instead of hardcoding a copy:
 - an order id that belongs to someone else is `404`, never `403`: the scope is
   `not_found`, so the answer leaks nothing about who owns it.
 
+## The `/me/*` state matrix
+
+A signed-in customer is in one of four states, and each `/me/*` route answers
+differently. `GET /v1/me` reports the state as a pair:
+
+| `provisioning` | `customer.status` | state | what the app shows |
+|---|---|---|---|
+| `PENDING` | (customer is `null`) | **not provisioned** | "setting up your account", retry with backoff |
+| `READY` | `PENDING_APPROVAL` | **pending approval** | "waiting for approval" |
+| `READY` | `ACTIVE` | **active** | the app |
+| `READY` | `BLOCKED` | **blocked** | "contact support" |
+
+`provisioning` answers ONE question — does the sales customer record exist.
+It does not fold in approval: a record waiting for staff is provisioned, and a
+blocked record is provisioned. A `MERGED` tombstone reads as the blocked row.
+
+What each route does per state (the refusal code is the `code` of the error
+envelope):
+
+| route | not provisioned | `PENDING_APPROVAL` | `ACTIVE` | `BLOCKED` |
+|---|---|---|---|---|
+| `GET /me` | 200, `customer: null` | 200 | 200 | 200 |
+| `GET /me/catalog` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders` | `404 not_found` | 200 | 200 | 200 |
+| `GET /me/orders/{orderId}` | `404 not_found` | own orders only, else `404 not_found` | same | same |
+| `GET /me/statement` | `404 not_found` | 200 | 200 | 200 |
+| `POST /me/orders` | `404 not_found` | `409 customer_inactive` | 201 | `409 customer_inactive` |
+| `POST /me/orders/{orderId}/cancel` | `404 not_found` | order state decides (`409 not_cancellable`) | same | same |
+
+Two rules produce the whole table:
+
+- **reads are scoped, not gated**: every `/me/*` route except `GET /me` needs a
+  customer to scope to, and answers `404 not_found` without one. A pending or
+  blocked customer still reads their own data — refusing a customer sight of
+  their own orders is not a security control, it is a support load.
+- **writing an order needs an `ACTIVE` customer**: placing an order answers
+  `409 customer_inactive` otherwise. Cancelling an existing order is NOT
+  gated on customer status; the order's own state decides.
+
+A foreign id is always `404`, never `403`: the scope is `not_found`.
+
 ## Idempotency-Key
 
 | operation | header |
@@ -315,8 +377,9 @@ HTTP status still matters for flow control (retry, back off, re-authenticate):
 ### Status rules
 
 - **400** — the request was malformed: body, query, path or header failed its
-  schema. Codes: `body_validation`, `query_validation`, `path_validation`,
-  `header_validation`.
+  schema. Top-level codes: `body_validation`, `query_validation`,
+  `path_validation`, `header_validation`. Each entry of `details.issues` also
+  carries a per-field `code` (the rows below marked "field issue").
 - **401 / 403** — no token, a bad or revoked token, or a permission the caller
   does not hold.
 - **404** — the addressed resource does not exist (`*_not_found`).
@@ -338,10 +401,20 @@ wire, the reference Arabic translation for the app, and the situation.
 
 | code | status | English message | Arabic message | notes |
 |---|---|---|---|---|
-| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | `details.issues` lists `{ path, message }`. |
+| `body_validation` | 400 | Body failed schema validation | فشل جسم الطلب في التحقق | `details.issues` lists `{ path, code, message }`. |
 | `query_validation` | 400 | Query failed schema validation | فشل معاملات الاستعلام في التحقق | Includes an unknown query parameter (strict schemas). |
 | `path_validation` | 400 | A path parameter is invalid | معامل مسار غير صالح | Mostly a malformed UUID. |
 | `header_validation` | 400 | A required header is missing or invalid | عنوان مطلوب مفقود أو غير صالح | E.g. missing `Idempotency-Key`. |
+| `required` | 400 | A required field is missing | حقل مطلوب مفقود | Field issue: the key was absent. |
+| `invalid_type` | 400 | The value has the wrong type | قيمة من نوع غير صحيح | Field issue: e.g. a number where a decimal string is expected. |
+| `too_small` | 400 | The value is below the minimum | القيمة أقل من الحد الأدنى | Field issue: length, size or numeric floor. |
+| `too_big` | 400 | The value is above the maximum | القيمة أعلى من الحد الأقصى | Field issue: length, size or numeric ceiling. |
+| `invalid_string` | 400 | The text does not match the required format | النص لا يطابق الصيغة المطلوبة | Field issue: pattern, UUID, date or E.164 format. |
+| `not_multiple_of` | 400 | The value is not a permitted multiple | القيمة ليست من مضاعفات مسموحة | Field issue: a step constraint. |
+| `unrecognized_keys` | 400 | The object has fields this request does not accept | يحتوي الكائن على حقول لا يقبلها الطلب | Field issue: an unknown key in a strict object. |
+| `invalid_union` | 400 | The value matches none of the accepted shapes | القيمة لا تطابق أي شكل مقبول | Field issue: a discriminated body or the error envelope itself. |
+| `invalid_value` | 400 | The value is not one of the accepted values | القيمة ليست من القيم المقبولة | Field issue: a literal or enum mismatch; also the field-code fallback. |
+| `custom` | 400 | A field rule refused the value | رفضت قاعدة الحقل القيمة | Field issue: a `.refine()` rule, e.g. `from` after `to`. |
 
 ### Identity and rate limiting
 
@@ -376,6 +449,10 @@ wire, the reference Arabic translation for the app, and the situation.
 | `user_not_found` | 404 | User not found | المستخدم غير موجود | Identity administration. |
 | `period_not_found` | 404 | Payroll period not found | فترة الرواتب غير موجودة | |
 | `unknown_customer` | 404 | Unknown customer | عميل غير معروف | An order or read naming a customer that does not exist. |
+| `run_not_found` | 404 | No such production run | لا يوجد تشغيل إنتاج بهذا المعرّف | |
+| `recipe_not_found` | 404 | No such recipe | لا توجد وصفة بهذا المعرّف | A BOM/recipe id that does not exist. |
+| `equipment_not_found` | 404 | No such equipment | لا توجد معدة بهذا المعرّف | |
+| `fuel_item_not_found` | 404 | No such fuel item | لا يوجد صنف وقود بهذا المعرّف | The fuel item id is not a stocked item. |
 
 ### Conflict (409)
 
@@ -431,6 +508,44 @@ wire, the reference Arabic translation for the app, and the situation.
 | `invalid_currency` | 422 | Invalid currency | عملة غير صالحة | Currency not in the allowed set. |
 | `invalid_line` | 422 | A document line is invalid | سطر مستند غير صالح | |
 | `invalid_amount` | 422 | Invalid amount | مبلغ غير صالح | |
+| `forbidden_field` | 422 | A field in this request is set by the server | حقل في هذا الطلب تحدده الخدمة فقط | E.g. `fxRate`, `discountAmount` or `taxAmount` on a customer order; `details` names it. |
+| `archived` | 422 | The record is archived and cannot change | السجل مؤرشف ولا يمكن تعديله | |
+| `merged_customer` | 422 | The customer was merged into another customer | تم دمج العميل في عميل آخر | |
+| `self_merge` | 422 | A customer cannot be merged into itself | لا يمكن دمج العميل في نفسه | |
+| `target_has_user` | 422 | The target customer already has a login | العميل الهدف لديه حساب دخول بالفعل | Merge target selection. |
+| `target_not_available` | 422 | The target customer cannot be merged into | لا يمكن الدمج في العميل الهدف | Already merged or blocked. |
+| `empty_invoice` | 422 | An invoice needs at least one line | الفاتورة تحتاج بندًا واحدًا على الأقل | |
+| `empty_return` | 422 | A return needs at least one line | المرتجع يحتاج بندًا واحدًا على الأقل | |
+| `nothing_to_invoice` | 422 | There is nothing left to invoice | لا يوجد ما يمكن فوترته | Every ordered quantity is already invoiced. |
+| `order_not_invoiceable` | 422 | The order cannot be invoiced in its current state | لا يمكن فوترة الطلب في حالته الحالية | |
+| `order_not_confirmed` | 422 | The order is not confirmed | الطلب غير مؤكد | |
+| `invoice_not_confirmed` | 422 | The invoice is not confirmed | الفاتورة غير مؤكدة | |
+| `over_invoiced` | 422 | The quantity exceeds what the order allows | الكمية تتجاوز ما يسمح به الطلب | |
+| `unknown_order` | 422 | Unknown order | طلب غير معروف | |
+| `unknown_price_list` | 422 | Unknown price list | قائمة أسعار غير معروفة | |
+| `unknown_line` | 422 | Unknown line | بند غير معروف | |
+| `lines_not_allowed` | 422 | This request does not take lines | هذا الطلب لا يقبل بنودًا | |
+| `duplicate_item_tier` | 422 | The item already has a tier for this quantity | للصنف شريحة لهذه الكمية بالفعل | Price-list tiers. |
+| `currency_mismatch` | 422 | The currency does not match the document | العملة لا تطابق المستند | |
+| `customer_mismatch` | 422 | The record belongs to another customer | السجل يخص عميلًا آخر | A `/me` route asked for a foreign document. |
+| `tank_spec_required` | 422 | A tank needs its specification | الخزان يحتاج مواصفاته | |
+| `tank_spec_not_allowed` | 422 | Only a tank takes a specification | المواصفات للخزانات فقط | |
+| `duplicate_line` | 422 | The same line appears more than once | البند نفسه متكرر | |
+| `duplicate_material` | 422 | The same input material appears more than once | المادة الداخلة نفسها متكررة | |
+| `duplicate_output` | 422 | The same output appears more than once | الناتج نفسه متكرر | |
+| `invalid_quantity` | 422 | The quantity is invalid | الكمية غير صالحة | |
+| `not_planned` | 422 | The run is not in the planned state | التشغيل ليس في حالة التخطيط | |
+| `not_editable` | 422 | The document is not editable in its current state | المستند غير قابل للتعديل في حالته الحالية | |
+| `not_completable` | 422 | The run cannot be completed in its current state | لا يمكن إكمال التشغيل في حالته الحالية | |
+| `not_registered` | 422 | The consumption is not registered yet | الاستهلاك غير مسجل بعد | |
+| `not_resendable` | 422 | The run cannot be re-sent in its current state | لا يمكن إعادة إرسال التشغيل في حالته الحالية | |
+| `not_reversible` | 422 | The run cannot be reversed in its current state | لا يمكن عكس التشغيل في حالته الحالية | |
+| `not_voidable` | 422 | The document cannot be voided in its current state | لا يمكن إلغاء المستند في حالته الحالية | Fuel log void. |
+| `recipe_not_active` | 422 | The recipe is not active | الوصفة غير مفعّلة | |
+| `unknown_account` | 422 | Unknown account | حساب غير معروف | |
+| `inactive_account` | 422 | The account is not active | الحساب غير مفعّل | |
+| `same_account` | 422 | The source and destination accounts are the same | حساب المصدر والوجهة نفسه | |
+| `unknown_material` | 422 | Unknown material | مادة غير معروفة | |
 | `invalid_fx_rate` | 422 | Invalid exchange rate | سعر صرف غير صالح | |
 | `invalid_allocation` | 422 | Invalid payment allocation | تخصيص دفعة غير صالح | |
 | `allocation_exceeds_outstanding` | 422 | The allocation exceeds the outstanding amount | التخصيص يتجاوز المبلغ المتبقي | |

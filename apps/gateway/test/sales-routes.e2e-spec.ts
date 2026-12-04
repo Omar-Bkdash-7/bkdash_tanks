@@ -55,6 +55,8 @@ const config: AppConfig = {
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
   payrollOvertimeCoefficient: 1.5,
+  money: { amountDecimals: 2, priceDecimals: 6, quantityDecimals: 3 },
+  pagination: { defaultLimit: 50, maxLimit: 200 },
 };
 
 /**
@@ -935,6 +937,43 @@ describe('gateway sales routes (e2e)', () => {
       });
     expect(priced.status).toBe(403);
 
+    // Nor are the rate, the day, the discount, the tax, the delivery fee or
+    // the staff note: the server owns them, and a customer sending one is told
+    // which field it was instead of having it silently dropped (P0.5).
+    for (const field of [
+      'fxRate',
+      'orderDate',
+      'discountAmount',
+      'taxAmount',
+      'deliveryFee',
+      'internalNote',
+    ]) {
+      const refused = await http()
+        .post('/v1/me/orders')
+        .set('authorization', `Bearer ${meToken}`)
+        .send({
+          currency: 'SYP',
+          deliveryMethod: 'PICKUP',
+          [field]: field === 'orderDate' ? '2026-12-01' : '1',
+          lines: [{ itemId: state.itemId, quantity: '1' }],
+        });
+      expect(refused.status, field).toBe(422);
+      expect(refused.body.code, field).toBe('forbidden_field');
+      expect(String(refused.body.message), field).toContain(field);
+    }
+
+    // A line discount is the same rule, one level down.
+    const lineDiscount = await http()
+      .post('/v1/me/orders')
+      .set('authorization', `Bearer ${meToken}`)
+      .send({
+        currency: 'SYP',
+        deliveryMethod: 'PICKUP',
+        lines: [{ itemId: state.itemId, quantity: '1', discountAmount: '5' }],
+      });
+    expect(lineDiscount.status).toBe(422);
+    expect(lineDiscount.body.code).toBe('forbidden_field');
+
     // A signed-in user with no customer record has no account here.
     const unlinked = await http()
       .get('/v1/me/catalog')
@@ -956,6 +995,9 @@ describe('gateway sales routes (e2e)', () => {
         permissions: [],
       },
       customer: { customerId: state.meCustomerId, code: 'E2E-C-ME' },
+      // P0.5: the record exists, so provisioning is READY — readiness is not
+      // the same fact as approval or usability.
+      provisioning: 'READY',
     });
     // The HTTP body is a view of the reply, not the RPC envelope.
     expect(linked.body).not.toHaveProperty('ok');
@@ -968,6 +1010,9 @@ describe('gateway sales routes (e2e)', () => {
       .expect(200);
     expect(unlinked.body.user).toMatchObject({ role: 'STAFF' });
     expect(unlinked.body.customer).toBeNull();
+    // No sales record yet: the app retries with backoff instead of guessing
+    // from a null customer (P0.5).
+    expect(unlinked.body.provisioning).toBe('PENDING');
 
     // And the route is authenticated: no token, no profile.
     const anonymous = await http().get('/v1/me');

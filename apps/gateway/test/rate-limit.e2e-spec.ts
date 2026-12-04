@@ -69,6 +69,8 @@ const config: AppConfig = {
   secondaryCurrency: 'USD',
   factoryTimezone: 'Asia/Damascus',
   payrollOvertimeCoefficient: 1.5,
+  money: { amountDecimals: 2, priceDecimals: 6, quantityDecimals: 3 },
+  pagination: { defaultLimit: 50, maxLimit: 200 },
 };
 
 /** The shared runtime: 5/IP + 2/user per 2s window, 1/OTP-route per 2s. */

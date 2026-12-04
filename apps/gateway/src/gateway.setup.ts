@@ -43,8 +43,18 @@ const ERROR_ENVELOPE_SCHEMA = {
     details: {
       type: 'object',
       additionalProperties: true,
-      description: 'Optional, code-specific (details.issues for validation).',
-      example: { issues: [{ path: ['lines', 0], message: 'Unknown item' }] },
+      description:
+        'Optional, code-specific. For a validation failure: one entry per field, ' +
+        '{ path (dotted), code, message } — `code` is a catalogued field code.',
+      example: {
+        issues: [
+          {
+            path: 'lines.0.quantity',
+            code: 'too_small',
+            message: 'Too small: expected string to have >=1 characters',
+          },
+        ],
+      },
     },
     correlationId: {
       type: 'string',
@@ -55,23 +65,57 @@ const ERROR_ENVELOPE_SCHEMA = {
 };
 
 /**
- * The deployment(s) this document describes. `GATEWAY_PUBLIC_URL` is the
- * origin of the deployment that generated the file (staging, production); a
- * local run without it documents the local origin. The `/v1` prefix is part
- * of every path, so a server URL never carries it.
+ * The deployment(s) this document describes, from configuration (P0.1).
+ *
+ * `GATEWAY_PUBLIC_URLS` lists every environment this contract is published
+ * for, comma separated, each entry `url` or `url|description` — the
+ * production, staging and local origins explicitly, instead of whichever host
+ * happened to run the generator. `GATEWAY_PUBLIC_URL` stays supported as the
+ * single-origin form. With neither set, the document names the local origin
+ * and says so, which is the truth for a laptop run.
+ *
+ * The `/v1` prefix is part of every path, so a server URL never carries it.
  */
 function serversOf(): { url: string; description: string }[] {
-  const configured = process.env['GATEWAY_PUBLIC_URL']?.trim();
-  const url =
-    configured === undefined || configured === ''
-      ? 'http://localhost:3000'
-      : configured.replace(/\/+$/, '');
+  const normalize = (url: string): string => url.trim().replace(/\/+$/, '');
+
+  const listed = process.env['GATEWAY_PUBLIC_URLS']?.trim() ?? '';
+  const entries = listed
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '')
+    .map((entry) => {
+      const [url, ...rest] = entry.split('|').map((part) => part.trim());
+      const description = rest.join('|');
+      return {
+        url: normalize(url ?? ''),
+        description:
+          description === ''
+            ? 'A deployment serving this document; paths already include /v1.'
+            : description,
+      };
+    })
+    .filter((entry) => entry.url !== '');
+  if (entries.length > 0) return entries;
+
+  const single = process.env['GATEWAY_PUBLIC_URL']?.trim();
+  if (single !== undefined && single !== '') {
+    return [
+      {
+        url: normalize(single),
+        description:
+          'The deployment that generated this document (GATEWAY_PUBLIC_URL); ' +
+          'paths already include /v1.',
+      },
+    ];
+  }
+
   return [
     {
-      url,
+      url: 'http://localhost:3000',
       description:
-        'The deployment serving this document (set GATEWAY_PUBLIC_URL when ' +
-        'generating); paths already include /v1.',
+        'The local development origin: this document was generated without ' +
+        'GATEWAY_PUBLIC_URL(S). Paths already include /v1.',
     },
   ];
 }
@@ -164,6 +208,7 @@ export function buildOpenApiDocument(app: INestApplication) {
           'Start with GET /v1/config and GET /v1/me.',
       )
       .setVersion(CONTRACT_VERSION)
+      .setLicense('UNLICENSED', 'https://github.com/Omar-Bkdash-7/bkdash_tanks_backend')
       .addBearerAuth(
         { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
         'authAccessToken',

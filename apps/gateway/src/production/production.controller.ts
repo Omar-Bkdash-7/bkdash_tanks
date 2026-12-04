@@ -85,10 +85,13 @@ import {
   runsListMessageSchema,
   runsListResponseSchema,
   type AccessTokenClaims,
+  type BomCreateResponse,
   type BomsListMessage,
   type BomsListResponse,
+  type EquipmentCreateResponse,
   type EquipmentListMessage,
   type EquipmentListResponse,
+  type FuelCreateResponse,
   type FuelLogsListMessage,
   type FuelLogsListResponse,
   type RunsListMessage,
@@ -184,7 +187,7 @@ const fuelCreateBody = fuelCreateMessageSchema.omit({ actor: true });
 const fuelVoidBody = fuelVoidMessageSchema.omit({ actor: true, usageId: true });
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('equipment')
 export class EquipmentController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -223,17 +226,16 @@ export class EquipmentController {
     @Body(new ZodValidationPipe(equipmentCreateBody))
     body: z.infer<typeof equipmentCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      equipment?: unknown;
-      reason?: string;
-    }>({
+    // The reply is validated against `equipmentCreateResponseSchema`, whose
+    // failure branch REQUIRES `reason`, so it is total: no fallback code can
+    // reach a client (P0.2).
+    const response = await this.rpc.call<EquipmentCreateResponse>({
       queue: PRODUCTION_EQUIPMENT_CREATE_RPC,
       request: equipmentCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: equipmentCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { equipment: response.equipment };
   }
 
@@ -282,7 +284,7 @@ export class EquipmentController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('boms')
 export class BomsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -318,17 +320,13 @@ export class BomsController {
     @Body(new ZodValidationPipe(bomCreateBody))
     body: z.infer<typeof bomCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      bom?: unknown;
-      reason?: string;
-    }>({
+    const response = await this.rpc.call<BomCreateResponse>({
       queue: PRODUCTION_BOMS_CREATE_RPC,
       request: bomCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: bomCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { bom: response.bom };
   }
 
@@ -397,7 +395,7 @@ export class BomsController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('production-runs')
 export class ProductionRunsController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -503,6 +501,7 @@ export class ProductionRunsController {
   @Post(':runId/start')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('production:write')
+  @ApiOperation({ summary: 'Start a run' })
   async start(
     @CurrentUser() user: AccessTokenClaims,
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
@@ -540,6 +539,7 @@ export class ProductionRunsController {
   @Post(':runId/cancel')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('production:write')
+  @ApiOperation({ summary: 'Cancel a run' })
   async cancel(
     @CurrentUser() user: AccessTokenClaims,
     @Param('runId', new ZodValidationPipe(idParam)) runId: string,
@@ -596,7 +596,7 @@ export class ProductionRunsController {
 }
 
 @ApiTags('production')
-@ApiBearerAuth()
+@ApiBearerAuth('authAccessToken')
 @Controller('fuel-usage')
 export class FuelUsageController {
   constructor(@Inject(DOMAIN_RPC) private readonly rpc: DomainRpcPort) {}
@@ -631,22 +631,19 @@ export class FuelUsageController {
     @Body(new ZodValidationPipe(fuelCreateBody))
     body: z.infer<typeof fuelCreateBody>,
   ) {
-    const response = await this.rpc.call<{
-      ok: boolean;
-      log?: unknown;
-      reason?: string;
-    }>({
+    const response = await this.rpc.call<FuelCreateResponse>({
       queue: PRODUCTION_FUEL_CREATE_RPC,
       request: fuelCreateMessageSchema,
       payload: { ...body, actor: actorOf(user) },
       response: fuelCreateResponseSchema,
     });
-    if (!response.ok) throwRefusal(response.reason ?? 'invalid');
+    if (!response.ok) throwRefusal(response.reason);
     return { log: response.log };
   }
 
   @Get(':usageId')
   @RequirePermissions('production:read')
+  @ApiOperation({ summary: 'One fuel log' })
   async get(@Param('usageId', new ZodValidationPipe(idParam)) usageId: string) {
     const response = await this.rpc.call<{
       ok: boolean;

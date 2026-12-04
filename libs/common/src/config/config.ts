@@ -17,6 +17,26 @@ export interface AppConfig {
    * deployment; 1.5 is the common rate.
    */
   payrollOvertimeCoefficient: number;
+  /**
+   * Decimal scales of the money contract (P0.4). They were controller
+   * literals, which meant an operator could not lower them for a currency
+   * with no minor unit without a code change. The maxima are the contract's
+   * own: an amount has at most 2 decimals and a price at most 6 on the wire
+   * (`docs/api/openapi.md` Money), so configuration may only go down.
+   */
+  money: {
+    amountDecimals: number;
+    priceDecimals: number;
+    quantityDecimals: number;
+  };
+  /**
+   * Page limits (P0.4). `maxLimit` is the hard cap every list route enforces,
+   * so it may not exceed the 200 the contract documents.
+   */
+  pagination: {
+    defaultLimit: number;
+    maxLimit: number;
+  };
 }
 
 export function isValidTimeZone(tz: string): boolean {
@@ -77,10 +97,51 @@ export const envSchema = z
       .describe(
         'Multiplier on an hour of overtime when a payroll is calculated',
       ),
+    // The maxima are the contract's decimal patterns, not policy: raising one
+    // here would publish a value the OpenAPI schemas refuse.
+    MONEY_AMOUNT_DECIMALS: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(2)
+      .default(2)
+      .describe('Decimals of a money amount on the wire (0-2)'),
+    MONEY_PRICE_DECIMALS: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(6)
+      .default(6)
+      .describe('Decimals of a unit price on the wire (0-6)'),
+    MONEY_QUANTITY_DECIMALS: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(3)
+      .default(3)
+      .describe('Decimals of a quantity on the wire (0-3)'),
+    PAGINATION_DEFAULT_LIMIT: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(200)
+      .default(50)
+      .describe('Page size a list route uses when the client sends none'),
+    PAGINATION_MAX_LIMIT: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(200)
+      .default(200)
+      .describe('Hard cap on a list route page size (1-200)'),
   })
   .refine((env) => env.BASE_CURRENCY !== env.SECONDARY_CURRENCY, {
     message: 'BASE_CURRENCY and SECONDARY_CURRENCY must differ',
     path: ['SECONDARY_CURRENCY'],
+  })
+  .refine((env) => env.PAGINATION_DEFAULT_LIMIT <= env.PAGINATION_MAX_LIMIT, {
+    message: 'PAGINATION_DEFAULT_LIMIT must not exceed PAGINATION_MAX_LIMIT',
+    path: ['PAGINATION_DEFAULT_LIMIT'],
   });
 
 export type ValidatedEnv = z.infer<typeof envSchema>;
@@ -115,5 +176,14 @@ export function loadConfig(
     secondaryCurrency: env2.SECONDARY_CURRENCY,
     factoryTimezone: env2.FACTORY_TIMEZONE,
     payrollOvertimeCoefficient: env2.PAYROLL_OVERTIME_COEFFICIENT,
+    money: {
+      amountDecimals: env2.MONEY_AMOUNT_DECIMALS,
+      priceDecimals: env2.MONEY_PRICE_DECIMALS,
+      quantityDecimals: env2.MONEY_QUANTITY_DECIMALS,
+    },
+    pagination: {
+      defaultLimit: env2.PAGINATION_DEFAULT_LIMIT,
+      maxLimit: env2.PAGINATION_MAX_LIMIT,
+    },
   } satisfies AppConfig);
 }
