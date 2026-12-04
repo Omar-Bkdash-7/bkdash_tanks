@@ -14,24 +14,30 @@ import {
   ApiCreatedResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
   FINANCE_EXCHANGE_RATES_CURRENT_RPC,
+  FINANCE_EXCHANGE_RATES_HISTORY_RPC,
   FINANCE_EXCHANGE_RATES_SET_RPC,
+  exchangeRateHistoryRowSchema,
   exchangeRateSnapshotSchema,
   financeCurrencySchema,
   financeExchangeRateSetMessageSchema,
   financeExchangeRateSetResponseSchema,
   financeExchangeRatesCurrentMessageSchema,
   financeExchangeRatesCurrentResponseSchema,
+  financeExchangeRatesHistoryMessageSchema,
+  financeExchangeRatesHistoryResponseSchema,
   type AccessTokenClaims,
   type ExchangeRateSnapshot,
   type FinanceExchangeRateSetMessage,
   type FinanceExchangeRateSetResponse,
   type FinanceExchangeRatesCurrentResponse,
+  type FinanceExchangeRatesHistoryResponse,
 } from '@bkdash/contracts';
 import { CurrentUser } from '../auth/current-user.decorator.js';
 import { RequirePermissions } from '../auth/permissions.decorator.js';
@@ -67,6 +73,14 @@ const currentResponseSchema = z
   })
   .strict();
 
+const historyResponseSchema = z
+  .object({
+    baseCurrency: financeCurrencySchema,
+    rates: z.array(exchangeRateHistoryRowSchema),
+    nextCursor: z.string().nullable(),
+  })
+  .strict();
+
 const setResponseSchema = z.object({ rate: exchangeRateSnapshotSchema }).strict();
 
 const RATE_EXAMPLE = {
@@ -87,10 +101,55 @@ export class ExchangeRatesController {
   @Get()
   @RequirePermissions('finance:read')
   @ApiOperation({
+    summary: 'The rate log, newest first, keyset-paged',
+    description:
+      'Every recorded rate, newest `effectiveAt` first, including a row whose ' +
+      'instant is still in the future (a queued rate is a fact the finance ' +
+      'screen must show; `current` is the route that filters to now). ' +
+      '`from`/`to` bound `effectiveAt` inclusively, `currency` narrows to one ' +
+      'currency, `limit` is capped at 200. `nextCursor: null` means the last ' +
+      'page; otherwise send the cursor back as `cursor`. The cursor is a ' +
+      'keyset (`effectiveAt`, then id), not an offset, so a rate entered ' +
+      'between two pages can neither duplicate nor skip a row. `from` after ' +
+      '`to` or a cursor this route did not issue is `400 body_validation`.',
+  })
+  @ApiQuery({ name: 'currency', required: false, description: 'Only this currency.' })
+  @ApiQuery({ name: 'from', required: false, description: 'Inclusive lower bound on `effectiveAt` (ISO 8601).' })
+  @ApiQuery({ name: 'to', required: false, description: 'Inclusive upper bound on `effectiveAt` (ISO 8601).' })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+  })
+  @ApiQuery({ name: 'cursor', required: false, description: 'The `nextCursor` of the previous page.' })
+  @ApiOkResponse({ schema: zodBodySchema(historyResponseSchema) })
+  async history(
+    @Query(new ZodValidationPipe(financeExchangeRatesHistoryMessageSchema))
+    query: z.infer<typeof financeExchangeRatesHistoryMessageSchema>,
+  ): Promise<Omit<FinanceExchangeRatesHistoryResponse, 'ok'>> {
+    const response = await this.rpc.call<FinanceExchangeRatesHistoryResponse>({
+      queue: FINANCE_EXCHANGE_RATES_HISTORY_RPC,
+      request: financeExchangeRatesHistoryMessageSchema,
+      payload: query,
+      response: financeExchangeRatesHistoryResponseSchema,
+    });
+    return {
+      baseCurrency: response.baseCurrency,
+      rates: response.rates,
+      nextCursor: response.nextCursor,
+    };
+  }
+
+  @Get('current')
+  @RequirePermissions('finance:read')
+  @ApiOperation({
     summary: 'Read the current official exchange rate per currency',
     description:
       'Base units per one unit of each non-base currency, with the base ' +
-      'currency named so the caller never has to guess what 1 means.',
+      'currency named so the caller never has to guess what 1 means. ' +
+      '`current` is the latest row that has taken effect; a future-dated rate ' +
+      'is visible in the history below but does not price anything until its ' +
+      'instant arrives.',
   })
   @ApiOkResponse({ schema: zodBodySchema(currentResponseSchema) })
   async current(

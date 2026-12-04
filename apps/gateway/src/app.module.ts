@@ -45,6 +45,7 @@ import { WageAdjustmentsController } from './hr/wage-adjustments.controller.js';
 import { PayrollController } from './hr/payroll.controller.js';
 import { CustomersController } from './sales/customers.controller.js';
 import { PriceListsController } from './sales/price-lists.controller.js';
+import { SalesReportsController } from './sales/reports.controller.js';
 import { OrdersController } from './sales/orders.controller.js';
 import { InvoicesController } from './sales/invoices.controller.js';
 import { SalesPaymentsController } from './sales/payments.controller.js';
@@ -272,6 +273,7 @@ export class AppModule implements NestModule {
         SupplierPaymentsController,
         CustomersController,
         PriceListsController,
+        SalesReportsController,
         OrdersController,
         InvoicesController,
         SalesPaymentsController,

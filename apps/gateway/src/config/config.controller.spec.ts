@@ -52,7 +52,7 @@ const baseConfig = loadConfig({
 /** Calls the route the way Nest would, returning the fake response. */
 function call(ifNoneMatch: string | undefined, config = baseConfig, ttl = 900): FakeResponse {
   const res = new FakeResponse();
-  new ConfigController(config, ttl).get(ifNoneMatch, res.asResponse());
+  new ConfigController(config, ttl, 60).get(ifNoneMatch, res.asResponse());
   return res;
 }
 
@@ -122,13 +122,14 @@ describe('GET /v1/config reads its values from configuration (P0.4)', () => {
     const body = call(undefined, config, 600).body as {
       money: Record<string, number>;
       pagination: Record<string, number>;
-      auth: { accessTokenTtlSeconds: number };
+      auth: { accessTokenTtlSeconds: number; otpResendIntervalSeconds: number };
       currencies: string[];
       factoryTimezone: string;
     };
     expect(body.money).toEqual({ amountDecimals: 0, priceDecimals: 4, quantityDecimals: 2 });
     expect(body.pagination).toEqual({ defaultLimit: 25, maxLimit: 100 });
     expect(body.auth.accessTokenTtlSeconds).toBe(600);
+    expect(body.auth.otpResendIntervalSeconds).toBe(60);
     expect(body.currencies).toEqual(['SYP', 'USD']);
     expect(body.factoryTimezone).toBe('Asia/Damascus');
   });

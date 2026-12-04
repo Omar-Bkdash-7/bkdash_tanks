@@ -1,12 +1,14 @@
 import {
   parseFinanceExchangeRateSetMessage,
   parseFinanceExchangeRatesCurrentMessage,
+  parseFinanceExchangeRatesHistoryMessage,
   parseFinanceTransferCreateMessage,
   parseFinanceTransferGetMessage,
   parseFinanceTransferVoidMessage,
   parseFinanceTransfersListMessage,
   type FinanceExchangeRateSetResponse,
   type FinanceExchangeRatesCurrentResponse,
+  type FinanceExchangeRatesHistoryResponse,
   type FinanceTransferCreateResponse,
   type FinanceTransferGetResponse,
   type FinanceTransferVoidResponse,
@@ -33,6 +35,13 @@ export class RatesTransfersRpcHandlers {
     raw: unknown,
   ): Promise<FinanceExchangeRatesCurrentResponse> {
     return this.rates.current(parseFinanceExchangeRatesCurrentMessage(raw));
+  }
+
+  /** P0.3: the rate log behind `GET /v1/exchange-rates`. */
+  async handleRatesHistory(
+    raw: unknown,
+  ): Promise<FinanceExchangeRatesHistoryResponse> {
+    return this.rates.history(parseFinanceExchangeRatesHistoryMessage(raw));
   }
 
   async handleTransferCreate(

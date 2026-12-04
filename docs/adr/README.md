@@ -175,6 +175,7 @@ from.
 |-----|-------|---------|
 | 085 | Self-service account deletion | `DELETE /v1/me` anonymises the auth user and the sales customer in place, revokes every session, refuses on a non-zero balance or an open order, and retains the ledger/documents as the financial record |
 | 086 | Named contract schemas | Every DTO is a `components.schemas` entry named after its contract export (`orderCreateMessageSchema` → `OrderCreateRequest`), referenced with `$ref`; generation fails on an inline body, a dangling `$ref` or an undocumented route |
+| 087 | Customer order pricing | The server converts a customer order with the official rate current at pricing time and stores it; the client sends no `fxRate` (`422 forbidden_field`), so a client cannot price itself. No customer-scoped rate route |
 
 ## Cross-Cutting Themes
 

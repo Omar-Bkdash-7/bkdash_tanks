@@ -1,10 +1,14 @@
 import type {
+  ExchangeRateHistoryRow,
   ExchangeRateSnapshot,
   FinanceExchangeRateSetMessage,
   FinanceExchangeRateSetResponse,
   FinanceExchangeRatesCurrentMessage,
   FinanceExchangeRatesCurrentResponse,
+  FinanceExchangeRatesHistoryMessage,
+  FinanceExchangeRatesHistoryResponse,
 } from '@bkdash/contracts';
+import { decodeRateCursor, encodeRateCursor } from '@bkdash/contracts';
 import {
   FINANCE_EXCHANGE_RATE_UPDATED_EVENT,
   makeEventEnvelope,
@@ -126,6 +130,63 @@ export class RatesService {
       rates: [...latest.values()],
     };
   }
+
+  /**
+   * The rate log, newest first (P0.3). Keyset, not offset: `(effectiveAt, id)`
+   * is the sort key, so a rate entered between two pages cannot duplicate or
+   * hide a row. The extra row read tells us whether another page exists
+   * without a second `count` query.
+   *
+   * Future-dated rows are INCLUDED: a queued rate is a fact the finance screen
+   * must show, and `current` is the route that filters to `effectiveAt <= now`.
+   */
+  async history(
+    message: FinanceExchangeRatesHistoryMessage,
+  ): Promise<FinanceExchangeRatesHistoryResponse> {
+    const cursor =
+      message.cursor === undefined ? null : decodeRateCursor(message.cursor);
+
+    const effectiveAt: Prisma.DateTimeFilter = {};
+    if (message.from !== undefined) effectiveAt.gte = new Date(message.from);
+    if (message.to !== undefined) effectiveAt.lte = new Date(message.to);
+
+    const rows = await this.prisma.exchangeRate.findMany({
+      where: {
+        ...(message.currency === undefined
+          ? {}
+          : { currency: message.currency }),
+        ...(message.from === undefined && message.to === undefined
+          ? {}
+          : { effectiveAt }),
+        ...(cursor === null
+          ? {}
+          : {
+              OR: [
+                { effectiveAt: { lt: new Date(cursor.effectiveAt) } },
+                {
+                  effectiveAt: new Date(cursor.effectiveAt),
+                  id: { lt: cursor.id },
+                },
+              ],
+            }),
+      },
+      orderBy: [{ effectiveAt: 'desc' }, { id: 'desc' }],
+      take: message.limit + 1,
+    });
+
+    const page = rows.slice(0, message.limit).map(toHistoryRow);
+    const last = page[page.length - 1];
+
+    return {
+      ok: true,
+      baseCurrency: this.baseCurrency,
+      rates: page,
+      nextCursor:
+        rows.length > message.limit && last !== undefined
+          ? encodeRateCursor(last)
+          : null,
+    };
+  }
 }
 
 type RateRow = Prisma.ExchangeRateGetPayload<object>;
@@ -136,4 +197,8 @@ function toSnapshot(row: RateRow): ExchangeRateSnapshot {
     rate: row.rate.toString(),
     effectiveAt: row.effectiveAt.toISOString(),
   };
+}
+
+function toHistoryRow(row: RateRow): ExchangeRateHistoryRow {
+  return { ...toSnapshot(row), id: row.id };
 }

@@ -324,6 +324,90 @@ Two rules produce the whole table:
 
 A foreign id is always `404`, never `403`: the scope is `not_found`.
 
+## Read models the apps need (P0.6)
+
+| route | permission | answers |
+|---|---|---|
+| `GET /expenses` | `finance:read` | paged expenses: date range, account, status |
+| `GET /transfers` | `finance:read` | paged transfers: date range, account, status |
+| `GET /customers/{id}/exposure` | `sales:read` | the customer's credit exposure in base |
+| `GET /reports/receivables-aging` | `reports:read` | open invoices by aging bucket, as of a date |
+
+Every one of them is a READ of a computation a service already owns — the
+gateway publishes it rather than recomputing it, because a second definition
+of "outstanding" or "overdue" is a number that disagrees with the ledger.
+
+### Exposure: currency and as-of
+
+`GET /customers/{id}/exposure` answers the balances per currency, converted to
+base with **the gateway's cached official rate for the secondary currency** —
+not a query parameter. The answer echoes the rate in `fxRate` (`null` when no
+secondary balance exists, so nobody has to guess whether a conversion
+happened). `exposureBase` is the balances in base, `creditLimitBase -
+exposureBase` is the headroom (`null` = no limit, `0` = cash only), and
+`overLimit` is the same verdict the order guard applies.
+
+*As of now*: the ledger is read at the moment of the call. Two callers cannot
+get different answers for the same ledger, and a payment that lands between two
+calls changes the figure — which is the point of reading the ledger, not the
+report cache.
+
+If the gateway holds no official rate and the customer has a secondary-currency
+balance, the call is `422 missing_fx_rate`: it does not guess a rate.
+
+### Receivables aging: the day matters
+
+`GET /reports/receivables-aging?asOf=&currency=&customerId=` returns every
+invoice that still owes something with its `daysOverdue` and `bucket`, plus
+totals per currency and per bucket. `asOf` defaults to today and is **echoed in
+the answer**: the same call tomorrow buckets the same invoice differently, so
+the response always says which day it is about.
+
+The rows are not paginated: aging is a total, and a page would make the totals
+lie. `currency` and `customerId` narrow the report, they do not page it.
+
+## Exchange rates and customer pricing (P0.3)
+
+| route | permission | answers |
+|---|---|---|
+| `GET /exchange-rates/current` | `finance:read` | one row per currency: the latest rate that has taken effect |
+| `GET /exchange-rates` | `finance:read` | the rate log, newest first, keyset-paged |
+| `POST /exchange-rates` | `rates:write` | records a rate from `effectiveAt` (default now) |
+
+A rate is **base units per one unit of the currency**, and the base currency
+has no row — it is worth one of itself, which is why setting one is `422
+base_currency`.
+
+`current` filters `effectiveAt <= now`. The log does **not**: a future-dated
+rate is a queued fact the finance screen must show, and it prices nothing
+until its instant arrives.
+
+### Paging the log
+
+`GET /exchange-rates?currency=&from=&to=&limit=&cursor=`. `from`/`to` bound
+`effectiveAt` inclusively, `limit` defaults to 50 and is capped at 200, and
+`from` after `to` is `400 body_validation`.
+
+The cursor is **keyset**, not an offset: it encodes the last row's
+`(effectiveAt, id)`, so a rate entered between two pages can neither be
+returned twice nor skipped. `nextCursor: null` means the last page; the
+client sends the previous `nextCursor` back as `cursor`. A cursor this route
+did not issue is `400 body_validation` rather than a silently empty page.
+
+### Who prices a customer order
+
+**The server.** `POST /me/orders` refuses `fxRate` with `422
+forbidden_field`, and the order is converted with the official rate that is
+current when it is priced; the rate used is stored on the order. The app never
+sends one. The decision and its alternatives are ADR-087.
+
+Consequence for the client: a price shown before saving is an estimate. The
+converted total is authoritative only after the order is recorded, and the app
+should label it that way instead of treating a draft as a quote.
+
+These routes are back-office: a sales reader does not need them, because the
+rate it cares about is embedded in the priced documents it already reads.
+
 ## Idempotency-Key
 
 | operation | header |
