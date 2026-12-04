@@ -7,6 +7,7 @@ import {
   AUTH_REFRESH_RPC,
   AUTH_REGISTER_RPC,
   AUTH_USER_CREATE_RPC,
+  AUTH_USER_DELETE_RPC,
   AUTH_USER_SET_PERMISSIONS_RPC,
   AUTH_USER_SET_STATUS_RPC,
   AUTH_USERS_BY_PERMISSION_RPC,
@@ -39,6 +40,7 @@ import { OtpService } from '../otp/otp.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TokenService } from '../token/token.service.js';
 import { OtpRpcHandlers, type OtpCommandPublisher } from './otp-rpc.handlers.js';
+import { AccountRpcHandlers } from './account-rpc.handlers.js';
 import { RegisterRpcHandlers } from './register-rpc.handlers.js';
 import { SessionRpcHandlers } from './session-rpc.handlers.js';
 import { UserAdminRpcHandlers } from './user-admin-rpc.handlers.js';
@@ -154,6 +156,12 @@ export class AuthRpcRunner {
       outbox,
       ...(this.logger ? { logger: this.logger } : {}),
     });
+    const accountHandlers = new AccountRpcHandlers({
+      prisma: this.prisma,
+      sessions,
+      outbox,
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
 
     const server = new RpcServer(channel);
     consumerTags.push(
@@ -179,6 +187,11 @@ export class AuthRpcRunner {
     consumerTags.push(
       await server.serve(AUTH_LOGOUT_RPC, (raw, ctx) =>
         sessionHandlers.handleLogout(raw, ctx),
+      ),
+    );
+    consumerTags.push(
+      await server.serve(AUTH_USER_DELETE_RPC, (raw, ctx) =>
+        accountHandlers.handleDelete(raw, ctx),
       ),
     );
     consumerTags.push(
@@ -240,6 +253,7 @@ export class AuthRpcRunner {
           AUTH_REGISTER_RPC,
           AUTH_REFRESH_RPC,
           AUTH_LOGOUT_RPC,
+          AUTH_USER_DELETE_RPC,
           AUTH_USER_CREATE_RPC,
           AUTH_USER_SET_PERMISSIONS_RPC,
           AUTH_USER_SET_STATUS_RPC,

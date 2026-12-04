@@ -34,6 +34,8 @@ export const SALES_CUSTOMERS_MERGE_RPC = 'sales.customers.merge';
  * addressable on someone else's behalf.
  */
 export const SALES_CUSTOMERS_ME_RPC = 'sales.customers.me';
+/** P0.8: may this account be erased, or does money/open orders say no? */
+export const SALES_CUSTOMERS_DELETION_CHECK_RPC = 'sales.customers.deletion-check';
 export const SALES_PRICE_LISTS_CREATE_RPC = 'sales.price-lists.create';
 export const SALES_PRICE_LISTS_UPDATE_RPC = 'sales.price-lists.update';
 export const SALES_PRICE_LISTS_GET_RPC = 'sales.price-lists.get';
@@ -2318,6 +2320,48 @@ export const customerMeResponseSchema = z.union([
 ]);
 
 export type CustomerMeResponse = z.infer<typeof customerMeResponseSchema>;
+
+/**
+ * P0.8: the pre-flight check behind `DELETE /v1/me`. The account may go only
+ * when the customer owes nothing in EVERY currency and has no order still
+ * moving. The response names the blocker so the app can explain it; the
+ * route's stable codes are `balance_not_zero` and `open_orders`.
+ */
+export const customerDeletionCheckMessageSchema = z.object({ userId: z.uuid() }).strict();
+
+export type CustomerDeletionCheckMessage = z.infer<typeof customerDeletionCheckMessageSchema>;
+
+export const customerDeletionBalanceSchema = z
+  .object({
+    currency: z.string().length(3),
+    /** Signed ledger sum; positive = the customer owes. */
+    amount: z.string(),
+  })
+  .strict();
+
+export type CustomerDeletionBalance = z.infer<typeof customerDeletionBalanceSchema>;
+
+export const customerDeletionCheckResponseSchema = z.union([
+  z
+    .object({
+      ok: z.literal(true),
+      /** `null` = the user has no customer record; the auth row still goes. */
+      customerId: z.uuid().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      reason: z.enum(['balance_not_zero', 'open_orders']),
+      /** The non-zero currencies that block deletion (empty for open_orders). */
+      balances: z.array(customerDeletionBalanceSchema),
+      /** Orders in DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. */
+      openOrders: z.int().min(0),
+    })
+    .strict(),
+]);
+
+export type CustomerDeletionCheckResponse = z.infer<typeof customerDeletionCheckResponseSchema>;
 
 /** `sales.catalog.items`: the customer's price list, read back (M4.11). */
 export const SALES_CATALOG_ITEMS_RPC = 'sales.catalog.items';

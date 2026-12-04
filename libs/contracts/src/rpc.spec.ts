@@ -6,6 +6,7 @@ import {
   AUTH_REFRESH_RPC,
   AUTH_REGISTER_RPC,
   AUTH_USER_CREATE_RPC,
+  AUTH_USER_DELETE_RPC,
   AUTH_USER_SET_PERMISSIONS_RPC,
   AUTH_USER_SET_STATUS_RPC,
   AUTH_USERS_BY_PERMISSION_RPC,
@@ -22,6 +23,8 @@ import {
   authRegisterResponseSchema,
   authUserCreateMessageSchema,
   authUserCreateResponseSchema,
+  authUserDeleteMessageSchema,
+  authUserDeleteResponseSchema,
   authUserSetPermissionsMessageSchema,
   authUserSetPermissionsResponseSchema,
   authUserSetStatusMessageSchema,
@@ -35,10 +38,12 @@ import {
 import {
   AUTH_SESSION_REVOKED_EVENT,
   AUTH_USER_CREATED_EVENT,
+  AUTH_USER_DELETED_EVENT,
   AUTH_USER_REGISTERED_EVENT,
   AUTH_USER_STATUS_CHANGED_EVENT,
   authSessionRevokedDataSchema,
   authUserCreatedDataSchema,
+  authUserDeletedDataSchema,
   authUserRegisteredDataSchema,
   authUserStatusChangedDataSchema,
 } from './events.js';
@@ -373,6 +378,7 @@ describe('auth user-management RPC messages (M1.6)', () => {
     expect(AUTH_USER_CREATE_RPC).toBe('auth.user.create');
     expect(AUTH_USER_SET_PERMISSIONS_RPC).toBe('auth.user.set-permissions');
     expect(AUTH_USER_SET_STATUS_RPC).toBe('auth.user.set-status');
+    expect(AUTH_USER_DELETE_RPC).toBe('auth.user.delete');
     expect(AUTH_USERS_LIST_RPC).toBe('auth.users.list');
     expect(AUTH_USERS_BY_PERMISSION_RPC).toBe('auth.users.by-permission');
   });
@@ -599,12 +605,53 @@ describe('auth user-management RPC messages (M1.6)', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('account deletion is self-scoped: userId plus audit context, no actor', () => {
+    const parsed = authUserDeleteMessageSchema.parse({
+      userId: TARGET_ID,
+      ip: '203.0.113.7',
+      userAgent: 'bkdash-app/1.0',
+    });
+    expect(parsed.userId).toBe(TARGET_ID);
+
+    // A body carrying somebody else's id is not a shape this message has.
+    expect(
+      authUserDeleteMessageSchema.safeParse({
+        userId: TARGET_ID,
+        actor: ACTOR.actor,
+      }).success,
+    ).toBe(false);
+    expect(authUserDeleteMessageSchema.safeParse({ userId: TARGET_ID, extra: 1 }).success).toBe(
+      false,
+    );
+  });
+
+  it('the deletion response is ok, or the two typed refusals', () => {
+    expect(authUserDeleteResponseSchema.parse({ ok: true })).toEqual({
+      ok: true,
+    });
+    expect(authUserDeleteResponseSchema.parse({ ok: false, reason: 'forbidden' })).toEqual({
+      ok: false,
+      reason: 'forbidden',
+    });
+    expect(authUserDeleteResponseSchema.parse({ ok: false, reason: 'not_found' })).toEqual({
+      ok: false,
+      reason: 'not_found',
+    });
+    expect(
+      authUserDeleteResponseSchema.safeParse({
+        ok: false,
+        reason: 'balance_not_zero', // sales' refusal, not auth's
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe('auth catalog events (M1.6)', () => {
   it('the names follow the catalog rows', () => {
     expect(AUTH_USER_CREATED_EVENT).toBe('auth.user.created.v1');
     expect(AUTH_USER_STATUS_CHANGED_EVENT).toBe('auth.user.status-changed.v1');
+    expect(AUTH_USER_DELETED_EVENT).toBe('auth.user.deleted.v1');
   });
 
   it('auth.user.created data is exactly the invitation fields', () => {
@@ -641,6 +688,17 @@ describe('auth catalog events (M1.6)', () => {
     ).toBe(false);
     expect(
       authUserStatusChangedDataSchema.safeParse({ userId: TARGET_ID }).success,
+    ).toBe(false);
+  });
+
+  it('auth.user.deleted carries the id alone — never the erased data again', () => {
+    const data = { userId: TARGET_ID } as const;
+    expect(authUserDeletedDataSchema.parse(data)).toEqual(data);
+    expect(
+      authUserDeletedDataSchema.safeParse({
+        userId: TARGET_ID,
+        email: 'gone@example.com',
+      }).success,
     ).toBe(false);
   });
 });

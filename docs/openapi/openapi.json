@@ -6086,6 +6086,110 @@
           "me"
         ],
         "x-permission": []
+      },
+      "delete": {
+        "description": "Refused with `409 balance_not_zero` while the customer owes or is owed in any currency, and with `409 open_orders` while an order is still DRAFT/REQUESTED/CONFIRMED/PARTIALLY_INVOICED. On success the user row is anonymised and SUSPENDED, every session is revoked, the customer master row loses its PII and becomes BLOCKED, and every ledger entry, order, invoice and payment stays as the financial record. `403 account_not_deletable` for STAFF/ADMIN accounts, which are retired through user management. The same token answers 401 on the next request.",
+        "operationId": "MeController_deleteMe",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "The account is erased; the session is already revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                },
+                "example": {
+                  "ok": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Body, query, path or header failed schema validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked access token"
+          },
+          "403": {
+            "description": "account_not_deletable (a STAFF or ADMIN account)"
+          },
+          "409": {
+            "description": "balance_not_zero (the customer has a non-zero balance in some currency) or open_orders (an order is still in flight)"
+          },
+          "422": {
+            "description": "The request was well formed but a business rule refused it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; retry after the window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "An internal error occurred",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "A service did not answer"
+          },
+          "503": {
+            "description": "A dependent service did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "authAccessToken": []
+          }
+        ],
+        "summary": "Delete my account (anonymise it, keep the financial history)",
+        "tags": [
+          "me"
+        ],
+        "x-permission": []
       }
     },
     "/v1/me/catalog": {

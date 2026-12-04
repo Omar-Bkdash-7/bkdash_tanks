@@ -8,7 +8,7 @@ import { ORDER_STATE_MATRIX } from '@bkdash/contracts';
 import { Public } from '../auth/public.decorator.js';
 import { CONTRACT_VERSION } from '../gateway.setup.js';
 import { zodBodySchema } from '../http/api-schema.js';
-import { GATEWAY_ACCESS_TOKEN_TTL } from '../tokens.js';
+import { GATEWAY_ACCESS_TOKEN_TTL, OTP_RESEND_INTERVAL } from '../tokens.js';
 
 /**
  * The bootstrap configuration a client reads before it can render a screen
@@ -51,6 +51,14 @@ const bootstrapConfigSchema = z
     auth: z
       .object({
         accessTokenTtlSeconds: z.int().positive(),
+        /**
+         * The minimum seconds between two OTP sends. Optional in the schema —
+         * adding a required property to a published response is a breaking
+         * change — but always sent. It is auth's own variable, not a gateway
+         * copy, so the countdown cannot disagree with the 429 the server
+         * answers.
+         */
+        otpResendIntervalSeconds: z.int().positive().optional(),
       })
       .strict(),
     /**
@@ -121,6 +129,7 @@ export class ConfigController {
   constructor(
     @Inject(CONFIG) private readonly config: AppConfig,
     @Inject(GATEWAY_ACCESS_TOKEN_TTL) private readonly accessTokenTtlSeconds: number,
+    @Inject(OTP_RESEND_INTERVAL) private readonly otpResendIntervalSeconds: number,
   ) {}
 
   @Public()
@@ -195,6 +204,7 @@ export class ConfigController {
       },
       auth: {
         accessTokenTtlSeconds: this.accessTokenTtlSeconds,
+        otpResendIntervalSeconds: this.otpResendIntervalSeconds,
       },
       orderStates: ORDER_STATES,
     };

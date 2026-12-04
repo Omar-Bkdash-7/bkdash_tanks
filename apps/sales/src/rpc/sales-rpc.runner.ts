@@ -1,12 +1,14 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { LOGGER } from '@bkdash/common';
 import {
+  AUTH_USER_DELETED_EVENT,
   AUTH_USER_REGISTERED_EVENT,
   AUTH_USER_STATUS_CHANGED_EVENT,
   SALES_CASH_SALES_CREATE_RPC,
   SALES_CUSTOMERS_APPROVE_RPC,
   SALES_CATALOG_ITEMS_RPC,
   SALES_CUSTOMERS_CREATE_RPC,
+  SALES_CUSTOMERS_DELETION_CHECK_RPC,
   SALES_CUSTOMERS_GET_RPC,
   SALES_CUSTOMERS_ME_RPC,
   SALES_CUSTOMERS_LIST_RPC,
@@ -244,6 +246,7 @@ export class SalesRpcRunner {
       [SALES_CUSTOMERS_APPROVE_RPC, (raw) => customers.handleApprove(raw)],
       [SALES_CUSTOMERS_MERGE_RPC, (raw) => customers.handleMerge(raw)],
       [SALES_CUSTOMERS_ME_RPC, (raw) => customers.handleMe(raw)],
+      [SALES_CUSTOMERS_DELETION_CHECK_RPC, (raw) => customers.handleDeletionCheck(raw)],
       [SALES_CATALOG_ITEMS_RPC, (raw) => catalog.handleItems(raw)],
       [SALES_ORDERS_CREATE_RPC, (raw) => orders.handleCreate(raw)],
       [SALES_ORDERS_GET_RPC, (raw) => orders.handleGet(raw)],
@@ -312,7 +315,11 @@ export class SalesRpcRunner {
         {
           consumer: 'sales',
           producer: 'auth',
-          patterns: [AUTH_USER_REGISTERED_EVENT, AUTH_USER_STATUS_CHANGED_EVENT],
+          patterns: [
+            AUTH_USER_REGISTERED_EVENT,
+            AUTH_USER_STATUS_CHANGED_EVENT,
+            AUTH_USER_DELETED_EVENT,
+          ],
         },
       ],
     });

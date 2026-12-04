@@ -50,6 +50,13 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
+# The runtime entry is `node main.js`; it never runs npm, npx or corepack.
+# Removing the bundled CLI drops its dependency tree from the shipped image —
+# including the `tar` copy Trivy reports against npm itself (2026-12-03).
+RUN rm -rf /usr/local/lib/node_modules/npm \
+    /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
 RUN groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent \
        --no-create-home --shell /usr/sbin/nologin appuser

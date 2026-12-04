@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
@@ -103,6 +104,9 @@ export function throwRefusal(reason: string, message?: string): never {
 
   if (isNotFoundReason(reason) || catalogued === 404) {
     throw new NotFoundException({ code: reason, message: text });
+  }
+  if (catalogued === 403) {
+    throw new ForbiddenException({ code: reason, message: text });
   }
   if (CONFLICT.has(reason) || catalogued === 409) {
     throw new ConflictException({ code: reason, message: text });
