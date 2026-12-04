@@ -241,3 +241,33 @@ jobs:
             exit 1
           fi
           kubeconform -strict -ignore-missing-schemas -summary < /tmp/prod-like.yaml
+
+      # P0.9. The staging overlay carries the hostname and the TLS issuer as
+      # placeholders that `replacements` fill in. Two things must hold in the
+      # RENDER, not in the source: no Secret came along (the stage's store
+      # supplies them), and no placeholder survived a broken replacement — a
+      # certificate for `placeholder.bkdash.invalid` must never be rendered.
+      - name: Validate the staging overlay
+        run: |
+          kubectl kustomize deploy/k8s/overlays/staging > /tmp/staging.yaml
+          if grep -q '^kind: Secret$' /tmp/staging.yaml; then
+            echo "staging must not carry Secrets; the stage's secret store supplies them" >&2
+            exit 1
+          fi
+          if grep -qE 'placeholder\.bkdash\.invalid|placeholder-issuer' /tmp/staging.yaml; then
+            echo "staging rendered an unreplaced placeholder: host.yaml or the replacements broke" >&2
+            exit 1
+          fi
+          # The host must have reached BOTH objects that use it: the
+          # certificate's dnsNames and the redirect route's hostnames.
+          host="$(grep -m1 '^  HOST: ' /tmp/staging.yaml | awk '{print $2}')"
+          if [ -z "$host" ]; then
+            echo "the staging values ConfigMap carries no HOST" >&2
+            exit 1
+          fi
+          used="$(grep -c -- "- $host$" /tmp/staging.yaml)"
+          if [ "$used" -lt 2 ]; then
+            echo "the staging host '$host' reached $used object(s); the certificate and the redirect route both need it" >&2
+            exit 1
+          fi
+          kubeconform -strict -ignore-missing-schemas -summary < /tmp/staging.yaml

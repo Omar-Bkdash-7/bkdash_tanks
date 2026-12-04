@@ -1,0 +1,176 @@
+# staging — one replica and a small budget per service (P0.9).
+#
+# Staging is a RESETTABLE stage: a walk that leaves rows behind is wiped
+# nightly, so it does not need production's two replicas or its measured CPU.
+# What it does need is to look like production in the ways a client can
+# observe — the same images, the same migrations, the same TLS and hostname
+# rules — and to be cheap enough that nobody turns it off.
+#
+# One replica also means NO HorizontalPodAutoscaler and NO PodDisruptionBudget
+# here (both are prod-like's). A single-pod service cannot evict one pod and
+# keep serving; a budget of one would document a lie. The runbook says so.
+#
+# The gateway keeps a slightly larger budget than the domain services because
+# every phone call passes through it.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: gateway
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: auth
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: notification
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sales
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: sales
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: inventory
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              cpu: 300m
+              memory: 384Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: procurement
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: procurement
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: production
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: production
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hr
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: hr
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: finance
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi

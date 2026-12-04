@@ -1,0 +1,31 @@
+# The staging stage's three values (P0.9). This is the ONLY file in the
+# repository that names the staging host or the issuer that signs for it.
+#
+# Change a value here and re-render; `replacements` in kustomization.yaml push
+# it into the Certificate (`spec.dnsNames[0]`, `spec.issuerRef.name`) and the
+# HTTP→HTTPS redirect route (`spec.hostnames[0]`). Nothing else has to agree.
+#
+#   HOST            the public name the phones use, e.g. `staging.bkdash.app`.
+#                   It must resolve to the staging load balancer / tunnel, and
+#                   it must be the name on the certificate.
+#   TLS_ISSUER      who signs the certificate. `letsencrypt-prod` is right for
+#                   a public name with a reachable DNS-01 or HTTP-01 challenge;
+#                   an internal CA's ClusterIssuer name works the same way.
+#   TLS_ISSUER_KIND `ClusterIssuer` (cluster-wide, the default) or `Issuer`
+#                   (namespace-scoped, then the object must exist in
+#                   `bkdash-staging`).
+#
+# The placeholder is `example.invalid` on purpose: `.invalid` is reserved by
+# RFC 2606 and can never resolve, so a staging URL that still says it is
+# obviously unset rather than a name that silently belongs to someone else.
+# The CI check refuses a render that still carries it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bkdash-staging-values
+  labels:
+    app.kubernetes.io/part-of: bkdash
+data:
+  HOST: staging.example.invalid
+  TLS_ISSUER: letsencrypt-prod
+  TLS_ISSUER_KIND: ClusterIssuer
