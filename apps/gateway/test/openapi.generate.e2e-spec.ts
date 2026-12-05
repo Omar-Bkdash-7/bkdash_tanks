@@ -27,6 +27,7 @@ import {
   hoistInlineModels,
   inlineModelOperations,
   operationNameFor,
+  pruneUnusedSchemas,
   unresolvedRefs,
   type DocumentLike,
   type OperationModels,
@@ -439,6 +440,14 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     const contract = document as unknown as DocumentLike;
     const registry = hoistInlineModels(contract, models);
     console.log(`named models: ${registry.names.length} written to components.schemas`);
+
+    // P0.1: the document is the PUBLIC /v1 surface. The Swagger builder emits
+    // components for routes that were filtered out (the /health probes), so
+    // drop anything the published paths cannot reach. A clean contract has no
+    // unused component, which is what keeps Redocly at zero warnings apart
+    // from the server origin.
+    const pruned = pruneUnusedSchemas(contract);
+    if (pruned.length > 0) console.log(`unused components pruned: ${pruned.join(', ')}`);
 
     // The gate: a route without a request or response model is a route the
     // generated Dart client cannot call. Document it instead of shipping it.
