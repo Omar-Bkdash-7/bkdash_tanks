@@ -431,9 +431,10 @@ accepting connections; the same source and commands were used.
 
 ## P0.9 closure (2026-12-05)
 
-Branch `feat/p0.1-idempotency`. The code gap is closed; the acceptance walk is
-still blocked on outside inputs. Full evidence:
-[`p0.9-verification.md`](p0.9-verification.md).
+Branch `feat/p0-completion`, PR
+[#49](https://github.com/Omar-Bkdash-7/bkdash_tanks_backend/pull/49). The code
+gap is closed; the acceptance walk is still blocked on outside inputs. Full
+evidence: [`p0.9-verification.md`](p0.9-verification.md).
 
 | missing item | what now exists | local evidence |
 | --- | --- | --- |
@@ -441,12 +442,19 @@ still blocked on outside inputs. Full evidence:
 | last-run visibility + alert | Redis `staging:reset:last-success`/`last-failure`, hourly watchdog, optional webhook | empty Redis -> 1; fresh success -> 0; newer failure -> 1; no auth -> 2 |
 | idempotent role/demo seed | `scripts/seed-staging.mjs`: five STAFF sets, pending/active/blocked + disposable customers, go-live samples | `node --check` clean; not run against a live gateway |
 | smoke every role/state + `/v1/auth/me` | `scripts/smoke-staging.sh`: ADMIN, five STAFF sets, three customer states, order/cancel, `409 customer_inactive`, scoped 404, deletion | `bash -n` clean; not run against a stage |
-| reject the default host in CI | staging render step now rejects `staging.example.invalid` | guard pattern is present; render still contains the placeholder, so CI must fail until `host.yaml` is set |
+| reject the default host in CI | staging render step now rejects `staging.example.invalid` | CI Kustomize job fails only at the guard, as expected; render still contains the placeholder until `host.yaml` is set |
 
 Render: `kubectl kustomize deploy/k8s/overlays/staging` exits 0 with 4,873
 lines, 0 Secrets, 0 TLS placeholders, one reset CronJob, one watchdog CronJob,
 one `staging-maintenance` ServiceAccount (no token mount), and 18
 NetworkPolicies. `kubeconform` is not installed locally; CI runs it.
+
+PR #49 CI (2026-12-05): contract freshness, build, lint/typecheck, unit tests,
+the three integration shards, boot smoke, CodeQL, gitleaks, Trivy and npm audit
+all passed, as did `Deploy on kind` (21m53s). The Kustomize job failed only at
+the new default-host guard. The first security run caught the synthetic
+idempotency Redis password; `security/gitleaks.toml` now allows that test file
+with the reason, and the rerun passed.
 
 Still blocked: the real stage. `host.yaml` still names
 `staging.example.invalid`; the owner must supply the hostname, TLS issuer (or
