@@ -512,6 +512,69 @@ describe('gateway sales routes (e2e)', () => {
     expect(csv.body.csv).toContain('INVOICE');
   });
 
+  // P0.6: the exposure and the aging report were computed by sales but had no
+  // HTTP surface, so no customer screen or finance report could ask for them.
+  it('reads the customer exposure the order guard applies', async () => {
+    const response = await http()
+      .get(`/v1/customers/${state.customerId}/exposure`)
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(200);
+
+    expect(response.body.ok).toBeUndefined();
+    expect(response.body.fxRate).toBeNull();
+    const row = (
+      response.body.customers as Array<Record<string, unknown>>
+    ).find((customer) => customer['customerId'] === state.customerId);
+    expect(row).toMatchObject({
+      customerId: state.customerId,
+      balances: [{ currency: 'SYP', amount: '72000' }],
+      exposureBase: '72000',
+      creditLimitBase: null,
+      headroomBase: null,
+      overLimit: false,
+    });
+    expect(response.body.totalExposureBase).toBe('72000');
+
+    // The scope rule: a missing customer is a refusal, not an empty list.
+    await http()
+      .get('/v1/customers/018f0000-0000-7cc2-9d3e-0000000000ff/exposure')
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(404);
+  });
+
+  it('reports the open receivables by aging bucket, as of today', async () => {
+    const response = await http()
+      .get(`/v1/reports/receivables-aging?customerId=${state.customerId}&currency=SYP`)
+      .set('authorization', `Bearer ${adminToken}`)
+      .expect(200);
+
+    expect(response.body.ok).toBeUndefined();
+    expect(response.body.asOf).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    const row = (
+      response.body.rows as Array<Record<string, unknown>>
+    ).find((invoice) => invoice['invoiceId'] === state.invoiceId);
+    expect(row).toMatchObject({
+      invoiceId: state.invoiceId,
+      customerId: state.customerId,
+      currency: 'SYP',
+      outstanding: '72000',
+      // Payment terms are 30 days from today, so the invoice is not due yet.
+      bucket: 'NOT_DUE',
+    });
+    expect(response.body.totals).toEqual([{ currency: 'SYP', outstanding: '72000' }]);
+    expect(
+      (response.body.buckets as Array<{ bucket: string; outstanding: string }>).find(
+        (bucket) => bucket.bucket === 'NOT_DUE',
+      ),
+    ).toEqual({ bucket: 'NOT_DUE', outstanding: '72000' });
+
+    // Reading the report is reports:read, not sales:read.
+    await http()
+      .get('/v1/reports/receivables-aging')
+      .set('authorization', `Bearer ${readerToken}`)
+      .expect(403);
+  });
+
   it('hides the cost fields without costs:read', async () => {
     const hidden = await http()
       .get(`/v1/invoices/${state.invoiceId}`)

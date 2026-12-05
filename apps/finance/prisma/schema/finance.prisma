@@ -217,6 +217,8 @@ model AccountTransfer {
   updatedBy String?   @map("updated_by") @db.Uuid
 
   @@index([transferDate])
+  @@index([fromAccountId, transferDate(sort: Desc)])
+  @@index([toAccountId, transferDate(sort: Desc)])
   @@map("account_transfers")
 }
 
@@ -235,6 +237,7 @@ model ExchangeRate {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([currency, effectiveAt(sort: Desc)])
+  @@index([effectiveAt(sort: Desc), id(sort: Desc)])
   @@map("exchange_rates")
 }
 
