@@ -34,6 +34,11 @@ import {
 import { loadGatewayAuthConfig } from '../src/auth/gateway-auth.config.js';
 import { loadGatewayRuntimeConfig } from '../src/gateway-runtime.config.js';
 import { buildOpenApiDocument, configureGatewayApp } from '../src/gateway.setup.js';
+import {
+  IDEMPOTENCY_EXEMPTIONS,
+  documentsIdempotencyHeader,
+  idempotencyExemption,
+} from '../src/http/idempotency-policy.js';
 import { InMemoryRevocationStore } from '../src/revocation/revocation.store.js';
 import type { INestApplication } from '@nestjs/common';
 import type { OperationObject } from '@nestjs/swagger';
@@ -442,6 +447,88 @@ describe.skipIf(!OUTPUT)('the /v1 contract is generated from the gateway', () =>
     expect(securityDeclared, 'every operation declares x-permission').toBe(operationsSeen);
     expect(failuresDeclared, 'every operation documents 400/429/500/503').toBe(operationsSeen);
     expect(document.servers?.length, 'the document names its deployment').toBeGreaterThan(0);
+
+    // P0.1: every mutation documents `Idempotency-Key`, except the reasoned
+    // exemptions of idempotency-policy.ts. A new mutation gets the header by
+    // convention, so this inventory only fails when a route is added to the
+    // exemption table without also being a real, bare mutation.
+    const mutations: Array<{
+      id: string;
+      parameters: unknown[];
+      pathParameters: unknown[];
+    }> = [];
+    for (const [path, item] of Object.entries(document.paths)) {
+      for (const method of ['post', 'put', 'patch', 'delete'] as const) {
+        const operation = item[method];
+        if (operation === undefined) continue;
+        mutations.push({
+          id: operation.operationId ?? `${method} ${path}`,
+          parameters: operation.parameters ?? [],
+          pathParameters: (item.parameters ?? []) as unknown[],
+        });
+      }
+    }
+    const hasHeader = (mutation: {
+      parameters: unknown[];
+      pathParameters: unknown[];
+    }): boolean =>
+      documentsIdempotencyHeader(mutation.parameters) ||
+      documentsIdempotencyHeader(mutation.pathParameters);
+    const headerCount = (parameters: unknown[]): number =>
+      (
+        parameters as Array<{
+          $ref?: unknown;
+          in?: unknown;
+          name?: unknown;
+        }>
+      ).filter(
+        (parameter) =>
+          parameter.$ref === undefined &&
+          parameter.in === 'header' &&
+          typeof parameter.name === 'string' &&
+          parameter.name.toLowerCase() === 'idempotency-key',
+      ).length;
+
+    const guardedWithoutHeader = mutations
+      .filter(
+        (mutation) =>
+          !hasHeader(mutation) && idempotencyExemption(mutation.id) === undefined,
+      )
+      .map((mutation) => mutation.id)
+      .sort();
+    const exemptionIds = mutations
+      .filter((mutation) => idempotencyExemption(mutation.id) !== undefined)
+      .map((mutation) => mutation.id)
+      .sort();
+    const bareExemptions = mutations
+      .filter((mutation) => !hasHeader(mutation))
+      .map((mutation) => mutation.id)
+      .filter((id) => idempotencyExemption(id) !== undefined)
+      .sort();
+    const duplicateHeaders = mutations
+      .filter((mutation) => headerCount(mutation.parameters) > 1)
+      .map((mutation) => mutation.id);
+
+    expect(
+      guardedWithoutHeader,
+      'every guarded mutation documents Idempotency-Key',
+    ).toEqual([]);
+    expect(
+      bareExemptions,
+      'every reasoned exemption is a mutation that deliberately omits the header',
+    ).toEqual(exemptionIds);
+    expect(
+      duplicateHeaders,
+      'no mutation documents Idempotency-Key twice',
+    ).toEqual([]);
+    expect(
+      exemptionIds,
+      'every entry in IDEMPOTENCY_EXEMPTIONS is a real mutation of this contract',
+    ).toEqual(Object.keys(IDEMPOTENCY_EXEMPTIONS).sort());
+    expect(exemptionIds).toHaveLength(6);
+    console.log(
+      `idempotency headers: ${String(mutations.length - bareExemptions.length)}/${String(mutations.length)} mutations documented; ${String(bareExemptions.length)} reasoned exemptions`,
+    );
     expect(
       document.components?.schemas?.['ErrorEnvelope'],
       'the shared error envelope is one component schema',
