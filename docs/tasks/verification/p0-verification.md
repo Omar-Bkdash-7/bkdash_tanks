@@ -1,9 +1,10 @@
 # P0 — mobile-readiness gate audit: verification record
 
-Date: 2026-12-04. Backend `main` at `ea7044f`, the squash merge of PR
-[#47](https://github.com/Omar-Bkdash-7/bkdash_tanks_backend/pull/47)
-(`feat(p0): complete the mobile-readiness gates`). The gate definitions are
-the platform plan's `docs/platform/docs/tasks/p0.md` (P0.1–P0.9).
+Date: 2026-12-04, updated 2026-12-05. Backend `main` at `d863fab`, the squash
+merge of PR
+[#48](https://github.com/Omar-Bkdash-7/bkdash_tanks_backend/pull/48). The P0.1
+idempotency closure is on branch `feat/p0.1-idempotency`. The gate definitions
+are the platform plan's `docs/platform/docs/tasks/p0.md` (P0.1–P0.9).
 
 The plan's first line says P0 work happens in the **backend repository** and
 follows its conventions, verification record included. The frontend
@@ -19,19 +20,19 @@ missing before the merge. Read the verdict table first, then the update.
 
 | gate | status | short reason |
 | --- | --- | --- |
-| P0.1 — generated, enforced OpenAPI | **partial** | 151 operations and 153 named components; every request body and success response is a `$ref`, and the generator rejects unnamed bodies. `Idempotency-Key` still covers 13 of 82 mutations, `servers` is one localhost origin, and Redocly has two unused health components plus that server warning. |
+| P0.1 — generated, enforced OpenAPI | **done** | 151 operations and 151 named components; every request body and success response is a `$ref`, and the generator rejects unnamed bodies and prunes unreferenced components. `Idempotency-Key` covers 76 of 82 mutations; the six exemptions are the five auth/session routes and the read-only stock-availability POST, each with a written reason, and the inventory test fails on an uncovered mutation. The header is optional on already-published operations (`/v1` compatibility, ADR-084). Redocly has 0 errors and one warning: the localhost `servers` origin, which stays until P0.9 supplies a real host. |
 | P0.2 — stable localisable errors | **done** | 150 catalogued codes, validation issues carry `{path, code, message}`, the enumeration test walks every contract reason, and the three `invalid` fallbacks are closed. The 409-vs-422 classification is an open product decision, not an uncatalogued code. |
-| P0.3 — exchange-rate routes | **implemented, evidence gaps** | server-side FX pricing (ADR-087), `/current` alias and keyset `/history`. Deviations: sales readers still need `finance:read`; the history route has no e2e; no `EXPLAIN` was recorded. |
+| P0.3 — exchange-rate routes | **done** | server-side FX pricing (ADR-087), `/current` alias and keyset `/history`, with e2e for forwarding, reversed ranges, a foreign cursor and the 403. The history sort is measured and indexed (see P0.6). Deviation: sales readers still need `finance:read`, recorded in ADR-087. |
 | P0.4 — config and version endpoint | **done as scoped** | strong ETag/304, config-owned money and pagination scales, and `auth.otpResendIntervalSeconds` published and consumed by mobile. Fields with no consumer are deliberately deferred. |
 | P0.5 — customer order hardening | **done** | privileged order fields are refused with `422 forbidden_field`, `/me` carries `provisioning`, and the per-state `/me/*` matrix is published and tested. |
-| P0.6 — read models | **implemented, evidence gaps** | expenses, transfers, customer exposure and receivables aging are in the contract; expenses/transfers have e2e, exposure/aging do not, and no `EXPLAIN` was recorded. The optional `/me` invoice/payment history was not added. |
+| P0.6 — read models | **done** | expenses, transfers, customer exposure and receivables aging are in the contract; exposure/aging now have e2e, and `EXPLAIN (ANALYZE, BUFFERS)` is recorded with the new finance indexes (transfers by either account, rate history). The optional `/me` invoice/payment history was not added. |
 | P0.7 — push channel | **not implemented** | no device registry or push provider. The gate is explicitly deferred/optional. |
 | P0.8 — customer account deletion | **done** | `DELETE /v1/me`, anonymisation, full session revocation, ledger retention and both refusals are covered by unit, integration and e2e tests, all green in #47. |
-| P0.9 — staging for mobile | **partial — code exists, acceptance missing** | staging overlay, host/TLS replacements, render gate, smoke script and runbook exist. No nightly reset, no seeded role accounts or demo data, the smoke does not cover every role/state or `/v1/auth/me`, CI still accepts the default `staging.example.invalid` host, and nothing has run against a real stage. |
+| P0.9 - staging for mobile | **partial - code complete, acceptance blocked** | Overlay, host/TLS replacements, CI default-host guard, nightly reset + Redis heartbeat + hourly watchdog, idempotent STAFF/customer/demo seed, five-STAFF-set + pending/active/blocked smoke with `/v1/auth/me`, and the runbook exist. Scripts and render were exercised locally. Nothing has run against a real stage: the host, TLS, Secrets, mailbox and image digests are still owner inputs, and the CI manifests job is expected to fail on the default host. |
 
-P0.2, P0.4, P0.5 and P0.8 are done. P0.3 and P0.6 are implemented but need the
-listed evidence before they can be called fully verified. P0.1 and P0.9 remain
-open; P0.7 is deferred/optional.
+P0.1–P0.6 and P0.8 are done. P0.9 remains open, and its missing host is the
+one outside input P0.1's `servers` list still waits on; P0.7 is
+deferred/optional.
 
 ## Post-#47 update
 
@@ -42,21 +43,54 @@ squash commit is `ea7044f`.
 
 | item | after #47 |
 | --- | --- |
-| contract | 151 operations, 114 paths, 153 named components, 0 inline request bodies, 0 inline success responses, 0 dangling `$ref`s |
+| contract | 151 operations, 114 paths, 151 named components after the prune, 0 inline request bodies, 0 inline success responses, 0 dangling `$ref`s (#47 shipped 153; the generator removed the two unused health components) |
 | errors | 150 codes in `error-codes.json`; the docs table has the same 150 |
-| idempotency | 13 of 82 mutations document `Idempotency-Key`; all 13 are sales/finance |
-| lint | Redocly 0 errors / 3 warnings: the localhost `servers` entry and two unused `HealthController_ready_*` components |
+| idempotency | at #47: 13 of 82 mutations documented `Idempotency-Key`, all sales/finance. Closed on 2026-12-05 to **76 of 82**, with six reasoned exemptions (see [P0.1 closure](#p01-closure-2026-12-05)) |
+| lint | Redocly 0 errors / 1 warning: the localhost `servers` entry; the generator prunes the two unused `HealthController_ready_*` components |
 | config | `auth.otpResendIntervalSeconds` is published; mobile PR #23 consumes it |
 | customer orders | `422 forbidden_field` for every server-owned field; `/me` provisioning; per-state matrix tested |
 | deletion | `DELETE /v1/me` with anonymisation, revocation, ledger retention and both refusals; e2e green |
 | staging | 4,594-line render with 0 Secrets, 0 TLS placeholders, 89 namespace assignments and 15 inherited CronJobs; no staging reset |
 
-The remaining P0.1 work is bounded: either wire `Idempotency-Key` on every
-mutation or get the owner to accept a documented exception list, then remove
-the two unused health components and fill `servers` when a real host exists.
-The remaining P0.9 work is the nightly reset, role/demo seeding, extended
-smoke and a real staging walk; the last item needs owner-supplied hostname,
-TLS issuer, secrets, mailbox and image digests.
+The remaining P0.1 work is a single outside input: `servers` gains a real
+origin when P0.9 supplies one. The two unused `HealthController_ready_*`
+components are pruned by the generator, and the header coverage and its gate
+are closed. The P0.9 reset, role/demo seeding and extended smoke were closed on
+2026-12-05; the remaining P0.9 item is the real staging walk, which needs
+owner-supplied hostname, TLS issuer, secrets, mailbox and image digests.
+
+## P0.1 closure (2026-12-05)
+
+Branch `feat/p0.1-idempotency`, based on `d863fab`. The full record with
+commands is [`p0.1-verification.md`](p0.1-verification.md#idempotency-closure-2026-12-05);
+the decision is [ADR-088](../adr/088-gateway-idempotency-replay.md).
+
+- A global gateway interceptor now owns the replay guarantee for every
+  mutation, before pipes and the handler. It uses the shared Redis (the same
+  dependency as rate limiting and revocation), with a 24-hour TTL, an atomic
+  insert-first claim, and the shared canonical `sha256(method, path, body)`
+  hash.
+- The runtime guard and the OpenAPI generator read one policy file. New
+  mutations are guarded by default; the six exemptions carry a reason. The
+  contract inventory test fails if a mutation is neither covered nor exempt,
+  and if an exemption names an operation that no longer exists.
+- Wire behaviour matches the API that already existed: same key + same body
+  replays the stored status and body, a different body is `409 key_conflict`,
+  a live claim is `409 request_in_progress`, a non-2xx or thrown handler
+  releases the key, and an unavailable store is `503 service_unavailable`.
+- The 13 sales/finance routes keep their service-side transaction claim
+  (ADR-045/048/049); the gateway guard runs in front without changing the
+  observable rules.
+
+Contract after regeneration: **114 paths, 151 operations, 82 mutations, 76
+documented headers, 6 exemptions, 151 schemas**. The diff is purely additive:
+every operation object is byte-identical apart from its `parameters` array.
+
+Evidence: typecheck and lint clean; `npm test` 92 files passed / 1 skipped,
+**728 tests passed / 1 skipped**; the real-Redis store spec 6/6; the HTTP e2e
+6/6; the gateway e2e directory 15 files green; OpenAPI generation 1/1;
+Redocly 0 errors / **1 warning** (the localhost server; the generator now
+prunes the two unused health components).
 
 ## Pre-#47 audit detail (historical)
 
@@ -320,25 +354,18 @@ TLS placeholder, asserts the host reached both users and runs `kubeconform`.
 and disposable-customer deletion. `docs/runbooks/staging.md` covers deploy,
 reset, OTP retrieval, seeding, secret rotation, rollback and limitations.
 
-The gate is **not** satisfied yet:
+The code gaps listed in this section were closed on 2026-12-05: the nightly
+reset and watchdog, the idempotent STAFF/customer/demo seed, the full smoke and
+the default-host guard now exist. See
+[P0.9 closure](#p09-closure-2026-12-05) below. The stage itself is still not
+walked: `host.yaml` still names the reserved default host, and there is no
+cluster deployment, TLS, mailbox run or image-digest set.
 
-- no nightly reset CronJob; the runbook's reset is manual, and the render's 15
-  CronJobs are all inherited from the base (retention, backups and monitors);
-- only ADMIN is seeded automatically; the sales, warehouse, production,
-  HR/payroll and finance STAFF permission sets and the pending/active/blocked
-  customers are manual;
-- no go-live/demo dataset is wired into the seed procedure;
-- the smoke does not log in every role, does not call `GET /v1/auth/me` per
-  account, and does not exercise the pending/active/blocked matrix;
-- CI rejects `placeholder.bkdash.invalid` but still accepts the default
-  `staging.example.invalid` host, so an unset hostname renders green;
-- nothing has been deployed or walked against a real stage, and deterministic
-  OTP through the staging mailbox has not been exercised.
-
-Every task that says "verify against staging" remains blocked until those
-items exist and the owner supplies the hostname, TLS issuer, the three Secrets
-(`bkdash-db` 25 keys, `bkdash-infra` 4 keys, `bkdash-auth` 7 keys), a
-Mailpit-compatible mailbox and image digests.
+Every task that says "verify against staging" remains blocked until the owner
+supplies the hostname, TLS issuer, the three Secrets (`bkdash-db` 25 keys,
+`bkdash-infra` 4 keys + optional webhook, `bkdash-auth` 7 keys), a
+Mailpit-compatible mailbox and image digests, and the smoke runs against that
+stage.
 
 ## Commands run for this audit
 
@@ -359,7 +386,7 @@ Post-#47 re-run on `main` @ `ea7044f`:
 | --- | --- |
 | `npm run openapi:check` | pass, 1 test |
 | `npm run errors:check` | pass, 1 test |
-| `python3` contract count | 114 paths, 151 operations, 82 mutations, 13 with `Idempotency-Key`, 153 schemas |
+| `python3` contract count | 114 paths, 151 operations, 82 mutations, 13 with `Idempotency-Key`, 153 schemas at #47 (151 after the prune) |
 | `npx @redocly/cli@2.87.0 lint docs/openapi/openapi.json` | 0 errors, 3 warnings (localhost `servers`, two unused `HealthController_ready_*`) |
 | error catalogue vs docs table | 150 codes on both sides, no missing or extra row |
 | `kubectl kustomize deploy/k8s/overlays/staging` | 4,594 lines, 0 Secrets, 0 TLS placeholders, 89 `bkdash-staging` namespace assignments, 15 inherited CronJobs |
@@ -384,24 +411,47 @@ accepting connections; the same source and commands were used.
 - **Load, latency and rate-limit behaviour were not re-measured**; the M7
   verification records remain the evidence for those.
 - **Arabic error copy was checked for presence, not for translation quality.**
-- **The P0.3 history route and the P0.6 exposure/aging routes have no e2e**;
-  the record says so instead of implying otherwise.
-- **No `EXPLAIN`/index measurement** exists for the new read models.
+- **The read-model plans are one warm-cache run on a seeded scratch database**,
+  not throughput budgets; the numbers are in
+  [`p0.6-read-models-verification.md`](p0.6-read-models-verification.md).
 
 ## Next work this audit points at
 
-1. P0.1: cover the remaining mutations with `Idempotency-Key` or get the owner
-   to accept a documented exception list; remove or reference the two unused
-   `HealthController_ready_*` components; fill `servers` once a real host
-   exists. The rest of P0.1 (named schemas, generator gate, lint errors) is
-   done.
-2. P0.3: add an e2e for `/exchange-rates/history` (paging, bounds, future-dated
-   rows) and settle the sales-reader `finance:read` deviation with the owner.
-3. P0.6: add e2e for customer exposure and receivables aging, then record
-   `EXPLAIN (ANALYZE, BUFFERS)` plans and any missing index.
-4. P0.9: nightly reset with last-run visibility and an alert; idempotent
-   role/demo seeding; deterministic OTP through the staging mailbox; extend the
-   smoke to every role/state and `/v1/auth/me`; reject the default host in CI;
-   then deploy and walk a real stage.
+1. P0.1: only the environment tail remains — fill `servers` once a real host
+   exists. The unused health components are pruned. Header coverage, the
+   inventory gate and the replay guard are closed (ADR-088).
+2. P0.3: the history e2e and its plan are recorded; only the sales-reader
+   `finance:read` deviation is left for the owner to settle.
+3. P0.6: e2e and the `EXPLAIN (ANALYZE, BUFFERS)` plans are recorded, with the
+   finance transfer/rate indexes in
+   `apps/finance/prisma/migrations/20261205120000_read_model_indexes`.
+4. P0.9: code is complete (nightly reset + watchdog, idempotent role/demo seed, extended smoke, default-host guard); the remaining work is the real stage, blocked on the owner's hostname, TLS issuer, Secrets, mailbox and image digests.
 5. P0.7 remains deferred/optional; do not implement it without an explicit
    product decision.
+
+## P0.9 closure (2026-12-05)
+
+Branch `feat/p0.1-idempotency`. The code gap is closed; the acceptance walk is
+still blocked on outside inputs. Full evidence:
+[`p0.9-verification.md`](p0.9-verification.md).
+
+| missing item | what now exists | local evidence |
+| --- | --- | --- |
+| nightly reset | `scripts/reset-staging.mjs`, `staging-reset` CronJob at 02:00 UTC | guard exits 1; `node --check` clean; render carries the Job |
+| last-run visibility + alert | Redis `staging:reset:last-success`/`last-failure`, hourly watchdog, optional webhook | empty Redis -> 1; fresh success -> 0; newer failure -> 1; no auth -> 2 |
+| idempotent role/demo seed | `scripts/seed-staging.mjs`: five STAFF sets, pending/active/blocked + disposable customers, go-live samples | `node --check` clean; not run against a live gateway |
+| smoke every role/state + `/v1/auth/me` | `scripts/smoke-staging.sh`: ADMIN, five STAFF sets, three customer states, order/cancel, `409 customer_inactive`, scoped 404, deletion | `bash -n` clean; not run against a stage |
+| reject the default host in CI | staging render step now rejects `staging.example.invalid` | guard pattern is present; render still contains the placeholder, so CI must fail until `host.yaml` is set |
+
+Render: `kubectl kustomize deploy/k8s/overlays/staging` exits 0 with 4,873
+lines, 0 Secrets, 0 TLS placeholders, one reset CronJob, one watchdog CronJob,
+one `staging-maintenance` ServiceAccount (no token mount), and 18
+NetworkPolicies. `kubeconform` is not installed locally; CI runs it.
+
+Still blocked: the real stage. `host.yaml` still names
+`staging.example.invalid`; the owner must supply the hostname, TLS issuer (or
+external TLS decision), `bkdash-db` (25 keys), `bkdash-infra` (4 keys + optional
+webhook), `bkdash-auth` (7 keys), a Mailpit-compatible mailbox and the image
+digests. Until then the nightly reset, seed, smoke and watchdog are code and
+render evidence, not stage evidence, and this record must not call P0.9
+accepted.
