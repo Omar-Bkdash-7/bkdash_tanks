@@ -66,6 +66,21 @@ import { zodBodySchema } from '../http/api-schema.js';
 
 const createBodySchema = financeExchangeRateSetMessageSchema.omit({ actor: true });
 
+/**
+ * `limit` arrives as a query string. The contract schema keeps `z.int()` (a
+ * JSON number on the RPC wire), so coerce just that field and let the contract
+ * validate everything else, including the two cross-field refinements.
+ */
+const historyQuerySchema = z.preprocess((value) => {
+  if (value !== null && typeof value === 'object' && 'limit' in value) {
+    const raw = (value as Record<string, unknown>)['limit'];
+    if (typeof raw === 'string') {
+      return { ...(value as Record<string, unknown>), limit: Number(raw) };
+    }
+  }
+  return value;
+}, financeExchangeRatesHistoryMessageSchema);
+
 const currentResponseSchema = z
   .object({
     baseCurrency: financeCurrencySchema,
@@ -131,7 +146,7 @@ export class ExchangeRatesController {
   @ApiQuery({ name: 'cursor', required: false, description: 'The `nextCursor` of the previous page.' })
   @ApiOkResponse({ schema: zodBodySchema(historyResponseSchema) })
   async history(
-    @Query(new ZodValidationPipe(financeExchangeRatesHistoryMessageSchema))
+    @Query(new ZodValidationPipe(historyQuerySchema))
     query: z.infer<typeof financeExchangeRatesHistoryMessageSchema>,
   ): Promise<Omit<FinanceExchangeRatesHistoryResponse, 'ok'>> {
     const response = await this.rpc.call<FinanceExchangeRatesHistoryResponse>({

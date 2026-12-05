@@ -51,6 +51,16 @@ const expenseIdSchema = z.uuid();
 
 const createBodySchema = financeExpenseCreateMessageSchema.omit({ actor: true });
 
+/**
+ * HTTP query numbers arrive as strings. The RPC message keeps `z.int()` (it is
+ * a JSON number on the wire), so the route coerces the two paging fields here
+ * and forwards the parsed numbers; sending `limit=20` must not be a 400.
+ */
+const listQuerySchema = financeExpensesListMessageSchema.extend({
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
 @ApiTags('finance')
 @ApiBearerAuth('authAccessToken')
 @Controller('expenses')
@@ -100,7 +110,7 @@ export class ExpensesController {
       '`total` counts the filtered rows.',
   })
   async list(
-    @Query(new ZodValidationPipe(financeExpensesListMessageSchema))
+    @Query(new ZodValidationPipe(listQuerySchema))
     query: FinanceExpensesListMessage,
   ): Promise<Omit<FinanceExpensesListResponse, 'ok'>> {
     const response = await this.rpc.call<FinanceExpensesListResponse>({

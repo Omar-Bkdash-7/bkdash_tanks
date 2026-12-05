@@ -16,6 +16,8 @@ import {
   FINANCE_CATEGORIES_LIST_RPC,
   FINANCE_EXPENSES_CREATE_RPC,
   FINANCE_EXPENSES_LIST_RPC,
+  FINANCE_EXCHANGE_RATES_CURRENT_RPC,
+  FINANCE_EXCHANGE_RATES_HISTORY_RPC,
   FINANCE_TRANSFERS_CREATE_RPC,
   FINANCE_TRANSFERS_GET_RPC,
   FINANCE_TRANSFERS_LIST_RPC,
@@ -95,6 +97,7 @@ const USD_ACCOUNT_ID = '0190f0aa-0000-7000-8000-0000000000c3';
 const CATEGORY_ID = '0190f0aa-0000-7000-8000-0000000000c4';
 const EXPENSE_ID = '0190f0aa-0000-7000-8000-0000000000c5';
 const TRANSFER_ID = '0190f0aa-0000-7000-8000-0000000000c6';
+const RATE_ID = '0190f0aa-0000-7000-8000-0000000000c7';
 
 const account = {
   accountId: ACCOUNT_ID,
@@ -131,8 +134,7 @@ const expense = {
 };
 
 const transfer = {
-  transferId: TRANSFER_ID,
-  docNo: 'TRF-2026-000001',
+  transferId: TRANSFER_ID,  docNo: 'TRF-2026-000001',
   fromAccountId: USD_ACCOUNT_ID,
   toAccountId: ACCOUNT_ID,
   fromCurrency: 'USD',
@@ -146,6 +148,14 @@ const transfer = {
   voidedAt: null,
   createdAt: '2026-11-22T08:10:00.000Z',
 };
+
+const rateSnapshot = {
+  currency: 'USD',
+  rate: '15000',
+  effectiveAt: '2026-12-01T00:00:00.000Z',
+};
+
+const rateHistoryRow = { ...rateSnapshot, id: RATE_ID };
 
 describe('gateway finance ledger routes (e2e)', () => {
   let gateway: INestApplication<App>;
@@ -267,7 +277,7 @@ describe('gateway finance ledger routes (e2e)', () => {
     }));
 
     const response = await http()
-      .get('/v1/expenses?status=CONFIRMED&categoryId=' + CATEGORY_ID)
+      .get('/v1/expenses?status=CONFIRMED&categoryId=' + CATEGORY_ID + '&limit=20&offset=10')
       .set('Authorization', `Bearer ${readerToken}`)
       .expect(200);
 
@@ -277,8 +287,8 @@ describe('gateway finance ledger routes (e2e)', () => {
     expect(transport.calls.at(-1)?.payload).toMatchObject({
       status: 'CONFIRMED',
       categoryId: CATEGORY_ID,
-      limit: 50,
-      offset: 0,
+      limit: 20,
+      offset: 10,
     });
   });
 
@@ -292,7 +302,7 @@ describe('gateway finance ledger routes (e2e)', () => {
     }));
 
     const response = await http()
-      .get(`/v1/transfers?fromAccountId=${transfer.fromAccountId}&status=CONFIRMED`)
+      .get(`/v1/transfers?fromAccountId=${transfer.fromAccountId}&status=CONFIRMED&limit=20&offset=5`)
       .set('Authorization', `Bearer ${readerToken}`)
       .expect(200);
 
@@ -301,9 +311,75 @@ describe('gateway finance ledger routes (e2e)', () => {
     expect(transport.calls.at(-1)?.payload).toMatchObject({
       fromAccountId: transfer.fromAccountId,
       status: 'CONFIRMED',
-      limit: 50,
-      offset: 0,
+      limit: 20,
+      offset: 5,
     });
+  });
+
+  it('reads the exchange-rate log with finance:read and forwards the keyset page', async () => {
+    transport.reply(FINANCE_EXCHANGE_RATES_HISTORY_RPC, () => ({
+      ok: true,
+      baseCurrency: 'SYP',
+      rates: [rateHistoryRow],
+      nextCursor: 'opaque-cursor',
+    }));
+
+    const response = await http()
+      .get('/v1/exchange-rates/history?currency=USD&limit=1')
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(200);
+
+    expect(response.body.baseCurrency).toBe('SYP');
+    expect(response.body.rates).toEqual([rateHistoryRow]);
+    expect(response.body.nextCursor).toBe('opaque-cursor');
+    expect(response.body.ok).toBeUndefined();
+    expect(transport.calls.at(-1)?.payload).toMatchObject({
+      currency: 'USD',
+      limit: 1,
+    });
+  });
+
+  it('refuses a reversed range or a foreign cursor before calling finance', async () => {
+    const callsBefore = transport.calls.length;
+
+    await http()
+      .get(
+        '/v1/exchange-rates/history?from=2026-12-02T00:00:00.000Z&to=2026-12-01T00:00:00.000Z',
+      )
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(400);
+
+    await http()
+      .get('/v1/exchange-rates/history?cursor=not-a-cursor')
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(400);
+
+    await http()
+      .get('/v1/exchange-rates/history')
+      .set('Authorization', `Bearer ${reportsToken}`)
+      .expect(403);
+
+    expect(transport.calls.length).toBe(callsBefore);
+  });
+
+  it('serves /current as the same answer as the collection path', async () => {
+    transport.reply(FINANCE_EXCHANGE_RATES_CURRENT_RPC, () => ({
+      ok: true,
+      baseCurrency: 'SYP',
+      rates: [rateSnapshot],
+    }));
+
+    const collection = await http()
+      .get('/v1/exchange-rates')
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(200);
+    const alias = await http()
+      .get('/v1/exchange-rates/current')
+      .set('Authorization', `Bearer ${readerToken}`)
+      .expect(200);
+
+    expect(alias.body).toEqual(collection.body);
+    expect(alias.body.rates).toEqual([rateSnapshot]);
   });
 
   it('lists the categories the expense form needs', async () => {
